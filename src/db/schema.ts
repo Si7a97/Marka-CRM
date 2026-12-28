@@ -100,7 +100,10 @@ export const authUsers = pgTable(
     name: text('name').notNull(),
     passwordHash: text('password_hash').notNull(),
     passwordSalt: text('password_salt').notNull(),
+    passwordSet: boolean('password_set').notNull().default(true),
     firebaseUid: text('firebase_uid'),
+    phone: text('phone'),
+    phoneVerified: boolean('phone_verified').notNull().default(false),
     role: text('role').notNull(),
     actorRole: text('actor_role').notNull(),
     tenantId: text('tenant_id').notNull(),
@@ -110,6 +113,8 @@ export const authUsers = pgTable(
     teamUserId: text('team_user_id'),
     avatarUrl: text('avatar_url'),
     status: text('status').notNull(),
+    activatedAt: text('activated_at'),
+    lastLoginAt: text('last_login_at'),
     createdAt: text('created_at').notNull(),
     updatedAt: text('updated_at').notNull(),
   },
@@ -118,7 +123,106 @@ export const authUsers = pgTable(
     uniqueIndex('auth_users_firebase_uid_uidx').on(t.firebaseUid),
     index('auth_users_tenant_idx').on(t.tenantId),
     index('auth_users_scope_idx').on(t.platformScope, t.actorRole),
+    index('auth_users_phone_idx').on(t.phone),
   ]
+);
+
+export const authIdentities = pgTable(
+  'auth_identities',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => authUsers.id, { onDelete: 'cascade' }),
+    provider: text('provider').notNull(), // 'password' | 'google'
+    providerSubject: text('provider_subject').notNull(),
+    providerEmail: text('provider_email').notNull(),
+    emailVerified: boolean('email_verified').notNull().default(false),
+    linkedAt: text('linked_at').notNull(),
+    lastUsedAt: text('last_used_at'),
+  },
+  (t) => [
+    uniqueIndex('auth_identities_provider_subject_uidx').on(t.provider, t.providerSubject),
+    uniqueIndex('auth_identities_user_provider_uidx').on(t.userId, t.provider),
+    index('auth_identities_user_idx').on(t.userId),
+  ]
+);
+
+export const userInvitations = pgTable(
+  'user_invitations',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => authUsers.id, { onDelete: 'cascade' }),
+    tenantId: text('tenant_id').notNull(),
+    email: text('email').notNull(),
+    tokenHash: text('token_hash').notNull(),
+    status: text('status').notNull(), // 'pending' | 'accepted' | 'revoked' | 'expired'
+    expiresAt: text('expires_at').notNull(),
+    createdByUserId: text('created_by_user_id').notNull(),
+    createdByName: text('created_by_name').notNull(),
+    sentVia: text('sent_via').notNull().default('none'),
+    deliveryStatus: text('delivery_status').notNull().default('not_configured'),
+    createdAt: text('created_at').notNull(),
+    lastSentAt: text('last_sent_at'),
+    acceptedAt: text('accepted_at'),
+    revokedAt: text('revoked_at'),
+  },
+  (t) => [
+    uniqueIndex('user_invitations_token_hash_uidx').on(t.tokenHash),
+    index('user_invitations_user_idx').on(t.userId),
+    index('user_invitations_email_idx').on(t.email),
+    index('user_invitations_tenant_idx').on(t.tenantId),
+  ]
+);
+
+export const passwordRecoveryCodes = pgTable(
+  'password_recovery_codes',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => authUsers.id, { onDelete: 'cascade' }),
+    channel: text('channel').notNull(), // 'email' | 'sms'
+    destinationHash: text('destination_hash').notNull(),
+    codeHash: text('code_hash').notNull(),
+    codeSalt: text('code_salt').notNull(),
+    attempts: integer('attempts').notNull().default(0),
+    maxAttempts: integer('max_attempts').notNull().default(5),
+    status: text('status').notNull(), // 'pending' | 'verified' | 'consumed' | 'invalidated' | 'expired'
+    resetTokenHash: text('reset_token_hash'),
+    expiresAt: text('expires_at').notNull(),
+    resetExpiresAt: text('reset_expires_at'),
+    createdAt: text('created_at').notNull(),
+    consumedAt: text('consumed_at'),
+    ipAddress: text('ip_address'),
+  },
+  (t) => [
+    index('password_recovery_user_idx').on(t.userId),
+    index('password_recovery_dest_idx').on(t.destinationHash),
+    uniqueIndex('password_recovery_reset_token_uidx').on(t.resetTokenHash),
+  ]
+);
+
+export const phoneVerificationCodes = pgTable(
+  'phone_verification_codes',
+  {
+    id: text('id').primaryKey(),
+    userId: text('user_id')
+      .notNull()
+      .references(() => authUsers.id, { onDelete: 'cascade' }),
+    phone: text('phone').notNull(),
+    codeHash: text('code_hash').notNull(),
+    codeSalt: text('code_salt').notNull(),
+    attempts: integer('attempts').notNull().default(0),
+    maxAttempts: integer('max_attempts').notNull().default(5),
+    status: text('status').notNull(), // 'pending' | 'verified' | 'expired' | 'invalidated'
+    expiresAt: text('expires_at').notNull(),
+    createdAt: text('created_at').notNull(),
+    verifiedAt: text('verified_at'),
+  },
+  (t) => [index('phone_verification_user_idx').on(t.userId)]
 );
 
 export const authSessions = pgTable(

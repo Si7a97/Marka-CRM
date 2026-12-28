@@ -4,20 +4,24 @@ import {
   Building2,
   Calendar,
   Check,
+  CheckCircle2,
   Eye,
   EyeOff,
   KeyRound,
+  Link2,
   Loader2,
   Lock,
   Mail,
   Shield,
+  Smartphone,
   Trash2,
   Upload,
   User,
   X,
 } from 'lucide-react';
-import type { AuthenticatedContext, HierarchyRole, RoleName, Tenant } from '../types.ts';
+import type { AuthProviderType, AuthenticatedContext, HierarchyRole, RoleName, Tenant } from '../types.ts';
 import { api } from '../lib/api.ts';
+import { signInWithGoogleIdentity } from '../lib/firebase.ts';
 import type { Lang } from '../lib/i18n.ts';
 import { Avatar } from './Avatar.tsx';
 
@@ -83,12 +87,113 @@ export function MyProfileSettingsPanel({
   const [passwordError, setPasswordError] = useState<string | null>(null);
   const [passwordSuccess, setPasswordSuccess] = useState<string | null>(null);
 
+  // Mobile Verification & Auth Methods State
+  const [authProviders, setAuthProviders] = useState<AuthProviderType[]>([]);
+  const [smsConfigured, setSmsConfigured] = useState(false);
+  const [phoneInput, setPhoneInput] = useState(currentUser?.phone || '');
+  const [phoneVerified, setPhoneVerified] = useState(Boolean(currentUser?.phoneVerified));
+  const [phoneCodeSent, setPhoneCodeSent] = useState(false);
+  const [phoneOtp, setPhoneOtp] = useState('');
+  const [phoneBusy, setPhoneBusy] = useState(false);
+  const [phoneError, setPhoneError] = useState<string | null>(null);
+  const [linkingGoogle, setLinkingGoogle] = useState(false);
+
   // Sync state if currentUser changes from parent
   useEffect(() => {
     if (currentUser?.name) {
       setName(currentUser.name);
     }
-  }, [currentUser?.name]);
+    if (currentUser?.phone !== undefined) {
+      setPhoneInput(currentUser.phone || '');
+    }
+    if (currentUser?.phoneVerified !== undefined) {
+      setPhoneVerified(Boolean(currentUser.phoneVerified));
+    }
+  }, [currentUser?.name, currentUser?.phone, currentUser?.phoneVerified]);
+
+  useEffect(() => {
+    api
+      .getMyProfile()
+      .then((res) => {
+        if (Array.isArray(res.authProviders)) setAuthProviders(res.authProviders);
+        if (typeof res.smsConfigured === 'boolean') setSmsConfigured(res.smsConfigured);
+        if (res.user.phone !== undefined) setPhoneInput(res.user.phone || '');
+        if (res.user.phoneVerified !== undefined) setPhoneVerified(Boolean(res.user.phoneVerified));
+      })
+      .catch(() => undefined);
+  }, []);
+
+  async function handleRequestPhoneOtp(e: FormEvent) {
+    e.preventDefault();
+    setPhoneError(null);
+    if (!phoneInput.trim()) {
+      setPhoneError(isAr ? 'أدخل رقم الجوال مع رمز الدولة.' : 'Enter your mobile number with country code.');
+      return;
+    }
+    setPhoneBusy(true);
+    try {
+      const res = await api.requestPhoneVerification(phoneInput.trim());
+      setPhoneInput(res.phone);
+      setPhoneVerified(false);
+      setPhoneCodeSent(true);
+      onToast(
+        isAr
+          ? 'تم إرسال رمز التحقق عبر رسالة SMS.'
+          : 'Verification code sent via SMS.'
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to send SMS verification code.';
+      setPhoneError(msg);
+      onToast(msg, 'err');
+    } finally {
+      setPhoneBusy(false);
+    }
+  }
+
+  async function handleVerifyPhoneOtp(e: FormEvent) {
+    e.preventDefault();
+    setPhoneError(null);
+    if (!/^\d{6}$/.test(phoneOtp.trim())) {
+      setPhoneError(isAr ? 'أدخل الرمز المكون من 6 أرقام.' : 'Enter the 6-digit verification code.');
+      return;
+    }
+    setPhoneBusy(true);
+    try {
+      const res = await api.verifyPhoneCode(phoneOtp.trim());
+      setPhoneVerified(true);
+      setPhoneCodeSent(false);
+      setPhoneOtp('');
+      onUserUpdated?.({ phone: res.user.phone, phoneVerified: true });
+      onToast(isAr ? 'تم توثيق رقم الجوال بنجاح.' : 'Mobile number verified successfully.');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Invalid verification code.';
+      setPhoneError(msg);
+    } finally {
+      setPhoneBusy(false);
+    }
+  }
+
+  async function handleLinkGoogle() {
+    setLinkingGoogle(true);
+    try {
+      const identity = await signInWithGoogleIdentity(currentUser?.email);
+      const res = await api.linkGoogleIdentity(identity.idToken);
+      setAuthProviders(res.authProviders);
+      onToast(
+        isAr
+          ? 'تم ربط حساب Google بنجاح.'
+          : 'Google account linked successfully.'
+      );
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        return;
+      }
+      onToast(err instanceof Error ? err.message : 'Failed to link Google account.', 'err');
+    } finally {
+      setLinkingGoogle(false);
+    }
+  }
 
   // Handle avatar file selection
   function handleAvatarFileChange(e: ChangeEvent<HTMLInputElement>) {
@@ -212,12 +317,14 @@ export function MyProfileSettingsPanel({
     setNameError(null);
   }
 
+  const hasPassword = authProviders.includes('password') || currentUser?.passwordSet !== false;
+
   async function handleChangePassword(e: FormEvent) {
     e.preventDefault();
     setPasswordError(null);
     setPasswordSuccess(null);
 
-    if (!currentPassword) {
+    if (hasPassword && !currentPassword) {
       setPasswordError(isAr ? 'يرجى إدخال كلمة المرور الحالية.' : 'Please enter your current password.');
       return;
     }
@@ -245,7 +352,7 @@ export function MyProfileSettingsPanel({
     setIsChangingPassword(true);
     try {
       const res = await api.changeMyPassword({
-        currentPassword,
+        currentPassword: hasPassword ? currentPassword : '',
         newPassword,
         confirmPassword,
       });
@@ -265,6 +372,8 @@ export function MyProfileSettingsPanel({
       setCurrentPassword('');
       setNewPassword('');
       setConfirmPassword('');
+      setAuthProviders((prev) => (prev.includes('password') ? prev : [...prev, 'password']));
+      onUserUpdated?.({ passwordSet: true });
 
       // Prompt re-login after a short pause so user sees confirmation
       if (res.requireRelogin && onRequireRelogin) {
@@ -688,12 +797,24 @@ export function MyProfileSettingsPanel({
               <div>
                 <h3 className="text-sm font-semibold flex items-center gap-2" style={{ color: 'var(--ar-text)' }}>
                   <KeyRound className="w-4 h-4" style={{ color: 'var(--ar-primary)' }} />
-                  <span>{isAr ? 'تغيير كلمة المرور' : 'Change Password'}</span>
+                  <span>
+                    {hasPassword
+                      ? isAr
+                        ? 'تغيير كلمة المرور'
+                        : 'Change Password'
+                      : isAr
+                        ? 'تعيين كلمة مرور للحساب'
+                        : 'Set Account Password'}
+                  </span>
                 </h3>
                 <p className="text-xs mt-0.5" style={{ color: 'var(--ar-text-muted)' }}>
-                  {isAr
-                    ? 'تحديث كلمة المرور. سيتم إنهاء كافة الجلسات النشطة لضمان الأمان.'
-                    : 'Update your account password. All active sessions will be revoked.'}
+                  {hasPassword
+                    ? isAr
+                      ? 'تحديث كلمة المرور. سيتم إنهاء كافة الجلسات النشطة لضمان الأمان.'
+                      : 'Update your account password. All active sessions will be revoked.'
+                    : isAr
+                      ? 'تم تفعيل حسابك عبر Google. يمكنك إضافة كلمة مرور للدخول بها مستقبلاً.'
+                      : 'Your account was activated with Google. Add a password as an optional backup sign-in method.'}
                 </p>
               </div>
             </div>
@@ -727,39 +848,41 @@ export function MyProfileSettingsPanel({
             )}
 
             <form onSubmit={handleChangePassword} className="space-y-4">
-              {/* Current Password */}
-              <div>
-                <label className="block text-xs font-semibold mb-1.5" style={{ color: 'var(--ar-text)' }}>
-                  {isAr ? 'كلمة المرور الحالية' : 'Current Password'}
-                </label>
-                <div className="relative">
-                  <input
-                    type={showCurrentPw ? 'text' : 'password'}
-                    value={currentPassword}
-                    onChange={(e) => {
-                      setCurrentPassword(e.target.value);
-                      setPasswordError(null);
-                    }}
-                    required
-                    placeholder="••••••••••••"
-                    className="ar-input w-full px-3.5 py-2.5 pe-10 rounded-lg text-sm border focus:outline-none focus:ring-2 focus:ring-[var(--ar-primary)]"
-                    style={{
-                      backgroundColor: 'var(--ar-bg)',
-                      borderColor: 'var(--ar-border)',
-                      color: 'var(--ar-text)',
-                    }}
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowCurrentPw((v) => !v)}
-                    className="absolute end-3 top-1/2 -translate-y-1/2 text-xs opacity-60 hover:opacity-100 cursor-pointer"
-                    style={{ color: 'var(--ar-text-muted)' }}
-                    tabIndex={-1}
-                  >
-                    {showCurrentPw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
+              {/* Current Password (only when password already exists) */}
+              {hasPassword && (
+                <div>
+                  <label className="block text-xs font-semibold mb-1.5" style={{ color: 'var(--ar-text)' }}>
+                    {isAr ? 'كلمة المرور الحالية' : 'Current Password'}
+                  </label>
+                  <div className="relative">
+                    <input
+                      type={showCurrentPw ? 'text' : 'password'}
+                      value={currentPassword}
+                      onChange={(e) => {
+                        setCurrentPassword(e.target.value);
+                        setPasswordError(null);
+                      }}
+                      required
+                      placeholder="••••••••••••"
+                      className="ar-input w-full px-3.5 py-2.5 pe-10 rounded-lg text-sm border focus:outline-none focus:ring-2 focus:ring-[var(--ar-primary)]"
+                      style={{
+                        backgroundColor: 'var(--ar-bg)',
+                        borderColor: 'var(--ar-border)',
+                        color: 'var(--ar-text)',
+                      }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowCurrentPw((v) => !v)}
+                      className="absolute end-3 top-1/2 -translate-y-1/2 text-xs opacity-60 hover:opacity-100 cursor-pointer"
+                      style={{ color: 'var(--ar-text-muted)' }}
+                      tabIndex={-1}
+                    >
+                      {showCurrentPw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
                 </div>
-              </div>
+              )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 {/* New Password */}
@@ -864,7 +987,7 @@ export function MyProfileSettingsPanel({
                   type="submit"
                   disabled={
                     isChangingPassword ||
-                    !currentPassword ||
+                    (hasPassword && !currentPassword) ||
                     !newPassword ||
                     newPassword.length < 8 ||
                     newPassword !== confirmPassword
@@ -876,10 +999,216 @@ export function MyProfileSettingsPanel({
                   ) : (
                     <KeyRound className="w-3.5 h-3.5" />
                   )}
-                  <span>{isAr ? 'تحديث كلمة المرور' : 'Update Password'}</span>
+                  <span>
+                    {hasPassword
+                      ? isAr
+                        ? 'تحديث كلمة المرور'
+                        : 'Update Password'
+                      : isAr
+                        ? 'حفظ كلمة المرور'
+                        : 'Set Password'}
+                  </span>
                 </button>
               </div>
             </form>
+          </div>
+
+          {/* Card: Mobile Number Verification */}
+          <div
+            className="rounded-xl border p-5 space-y-4"
+            style={{ backgroundColor: 'var(--ar-surface)', borderColor: 'var(--ar-border)' }}
+          >
+            <div className="flex items-center justify-between border-b pb-3" style={{ borderColor: 'var(--ar-border-subtle)' }}>
+              <div>
+                <h3 className="text-sm font-semibold flex items-center gap-2" style={{ color: 'var(--ar-text)' }}>
+                  <Smartphone className="w-4 h-4" style={{ color: 'var(--ar-primary)' }} />
+                  <span>{isAr ? 'رقم الجوال والتحقق' : 'Mobile Number & Verification'}</span>
+                </h3>
+                <p className="text-xs mt-0.5" style={{ color: 'var(--ar-text-muted)' }}>
+                  {isAr
+                    ? 'استخدم رقم جوال موثقاً لاستعادة كلمة المرور عبر الرسائل النصية.'
+                    : 'Verify a mobile number to enable SMS password recovery.'}
+                </p>
+              </div>
+              {phoneVerified && (
+                <span
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-semibold"
+                  style={{ backgroundColor: 'var(--ar-success-soft)', color: 'var(--ar-success)' }}
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <span>{isAr ? 'موثّق' : 'Verified'}</span>
+                </span>
+              )}
+            </div>
+
+            {!smsConfigured && (
+              <div
+                className="p-3 rounded-lg text-xs flex items-start gap-2 border"
+                style={{
+                  backgroundColor: 'var(--ar-warning-soft)',
+                  borderColor: 'var(--ar-warning)',
+                  color: 'var(--ar-warning)',
+                }}
+              >
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>
+                  {isAr
+                    ? 'مزود رسائل SMS غير مُعد حالياً على الخادم. يجب ضبط بيانات Twilio لتفعيل التحقق من رقم الجوال.'
+                    : 'SMS delivery is not configured on this server. Configure Twilio environment variables to verify mobile numbers.'}
+                </span>
+              </div>
+            )}
+
+            {phoneError && (
+              <div
+                className="p-3 rounded-lg text-xs flex items-start gap-2 border"
+                style={{
+                  backgroundColor: 'var(--ar-danger-soft)',
+                  borderColor: 'var(--ar-danger)',
+                  color: 'var(--ar-danger)',
+                }}
+              >
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{phoneError}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleRequestPhoneOtp} className="flex flex-col sm:flex-row gap-2.5">
+              <input
+                type="tel"
+                value={phoneInput}
+                onChange={(e) => {
+                  setPhoneInput(e.target.value);
+                  setPhoneVerified(false);
+                  setPhoneError(null);
+                }}
+                placeholder="+201000000000"
+                className="ar-input flex-1 rounded-lg px-3.5 py-2.5 text-sm font-mono"
+              />
+              <button
+                type="submit"
+                disabled={phoneBusy || !smsConfigured}
+                className="ar-btn-secondary px-4 py-2.5 rounded-lg text-xs font-semibold shrink-0 cursor-pointer disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
+              >
+                {phoneBusy && !phoneCodeSent && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>{isAr ? 'إرسال رمز SMS' : 'Send SMS Code'}</span>
+              </button>
+            </form>
+
+            {phoneCodeSent && (
+              <form onSubmit={handleVerifyPhoneOtp} className="flex flex-col sm:flex-row gap-2.5 pt-1">
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={6}
+                  value={phoneOtp}
+                  onChange={(e) => setPhoneOtp(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  placeholder="000000"
+                  className="ar-input flex-1 rounded-lg px-3.5 py-2.5 text-sm font-mono tracking-[0.3em] text-center"
+                />
+                <button
+                  type="submit"
+                  disabled={phoneBusy || phoneOtp.length !== 6}
+                  className="ar-btn-primary px-4 py-2.5 rounded-lg text-xs font-semibold shrink-0 cursor-pointer disabled:opacity-50 inline-flex items-center justify-center gap-1.5"
+                >
+                  {phoneBusy && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  <span>{isAr ? 'تأكيد الرقم' : 'Verify Number'}</span>
+                </button>
+              </form>
+            )}
+          </div>
+
+          {/* Card: Authentication Methods */}
+          <div
+            className="rounded-xl border p-5 space-y-4"
+            style={{ backgroundColor: 'var(--ar-surface)', borderColor: 'var(--ar-border)' }}
+          >
+            <div className="border-b pb-3" style={{ borderColor: 'var(--ar-border-subtle)' }}>
+              <h3 className="text-sm font-semibold flex items-center gap-2" style={{ color: 'var(--ar-text)' }}>
+                <Link2 className="w-4 h-4" style={{ color: 'var(--ar-primary)' }} />
+                <span>{isAr ? 'طرق تسجيل الدخول المرتبطة' : 'Authentication Methods'}</span>
+              </h3>
+              <p className="text-xs mt-0.5" style={{ color: 'var(--ar-text-muted)' }}>
+                {isAr
+                  ? 'عرض وربط طرق الدخول المصرح بها لحسابك بدون تغيير الدور أو الصلاحيات.'
+                  : 'View and link sign-in methods for your existing account. Roles remain admin-managed.'}
+              </p>
+            </div>
+
+            <div className="divide-y" style={{ borderColor: 'var(--ar-border-subtle)' }}>
+              <div className="flex items-center justify-between py-3 gap-3">
+                <div className="flex items-center gap-3">
+                  <KeyRound className="w-4 h-4" style={{ color: 'var(--ar-text-muted)' }} />
+                  <div>
+                    <div className="text-xs font-semibold" style={{ color: 'var(--ar-text)' }}>
+                      {isAr ? 'كلمة المرور' : 'Password'}
+                    </div>
+                    <div className="text-[11px]" style={{ color: 'var(--ar-text-muted)' }}>
+                      {authProviders.includes('password') || currentUser?.passwordSet
+                        ? isAr
+                          ? 'مفعّلة لهذا الحساب'
+                          : 'Configured for this account'
+                        : isAr
+                          ? 'لم تُعيّن بعد (يمكنك التعيين من استعادة كلمة المرور)'
+                          : 'Not set yet (use Forgot Password on sign-in screen to add one)'}
+                    </div>
+                  </div>
+                </div>
+                <span
+                  className="text-xs font-semibold"
+                  style={{
+                    color:
+                      authProviders.includes('password') || currentUser?.passwordSet
+                        ? 'var(--ar-success)'
+                        : 'var(--ar-text-muted)',
+                  }}
+                >
+                  {authProviders.includes('password') || currentUser?.passwordSet
+                    ? isAr
+                      ? 'مرتبط'
+                      : 'Active'
+                    : isAr
+                      ? 'غير مفعل'
+                      : 'Not set'}
+                </span>
+              </div>
+
+              <div className="flex items-center justify-between py-3 gap-3">
+                <div className="flex items-center gap-3">
+                  <Shield className="w-4 h-4" style={{ color: 'var(--ar-text-muted)' }} />
+                  <div>
+                    <div className="text-xs font-semibold" style={{ color: 'var(--ar-text)' }}>
+                      {isAr ? 'تسجيل الدخول عبر Google' : 'Google Sign-In'}
+                    </div>
+                    <div className="text-[11px]" style={{ color: 'var(--ar-text-muted)' }}>
+                      {authProviders.includes('google')
+                        ? isAr
+                          ? 'مرتبط ببريدك المعتمد'
+                          : `Linked to ${currentUser?.email}`
+                        : isAr
+                          ? 'اربط حساب Google المطابق لنفس البريد الإلكتروني'
+                          : 'Link your Google account matching this email address'}
+                    </div>
+                  </div>
+                </div>
+                {authProviders.includes('google') ? (
+                  <span className="inline-flex items-center gap-1 text-xs font-semibold" style={{ color: 'var(--ar-success)' }}>
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>{isAr ? 'مرتبط' : 'Linked'}</span>
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={linkingGoogle}
+                    onClick={handleLinkGoogle}
+                    className="ar-btn-secondary px-3 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    {linkingGoogle && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    <span>{isAr ? 'ربط Google' : 'Link Google'}</span>
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
         </div>
       </div>

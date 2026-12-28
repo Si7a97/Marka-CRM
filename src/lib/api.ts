@@ -14,6 +14,8 @@ import type {
   AccountAdmin,
   AdminScopeType,
   AuditLog,
+  AuthProviderType,
+  AuthPublicUser,
   AuthenticatedContext,
   Contact,
   Conversation,
@@ -37,6 +39,7 @@ import type {
   TeamUser,
   Tenant,
   TriggerLibraryCategory,
+  UserInvitationPublic,
   WebhookDeliveryLog,
   WebhookTriggerPublic,
   WhatsAppSession,
@@ -89,6 +92,40 @@ export interface AuthSessionPayload {
   token: string;
   user: AuthenticatedContext;
   tenant: Tenant;
+  redirectTo?: 'profile';
+}
+
+export interface AuthProvidersStatus {
+  googleSignInEnabled: boolean;
+  emailDeliveryConfigured: boolean;
+  emailProvider: 'resend' | 'sendgrid' | 'webhook' | 'none';
+  smsDeliveryConfigured: boolean;
+  smsProvider: 'twilio' | 'none';
+  invitationTtlHours: number;
+  recoveryTtlSeconds: number;
+}
+
+export interface InvitationInspectPayload {
+  valid: boolean;
+  reason?: string;
+  email?: string;
+  name?: string;
+  role?: RoleName;
+  workspaceName?: string;
+  expiresAt?: string;
+  googleConfigured?: boolean;
+}
+
+export interface DeliveryFeedback {
+  delivered: boolean;
+  status: 'sent' | 'not_configured' | 'failed';
+  provider: 'resend' | 'sendgrid' | 'webhook' | 'twilio' | 'none';
+  reason?: string;
+}
+
+export interface EnrichedAuthAccount extends AuthPublicUser {
+  authProviders?: AuthProviderType[];
+  latestInvitation?: UserInvitationPublic;
 }
 
 // Keep verified Bearer token strictly in memory (never stored in localStorage/sessionStorage or spoofed headers)
@@ -145,8 +182,48 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
-  login: (body: { email: string; password: string; tenantId?: string }) =>
+  getAuthProvidersStatus: () => request<AuthProvidersStatus>('/auth/providers/status', ''),
+  login: (body: { email: string; password: string; tenantId?: string; rememberMe?: boolean }) =>
     request<AuthSessionPayload>('/auth/login', '', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  googleLogin: (body: { idToken: string; tenantId?: string; rememberMe?: boolean }) =>
+    request<AuthSessionPayload>('/auth/google', '', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  inspectInvitation: (token: string) =>
+    request<InvitationInspectPayload>(
+      `/auth/invitations/inspect?token=${encodeURIComponent(token)}`,
+      ''
+    ),
+  activateWithPassword: (body: { token: string; password: string; confirmPassword: string }) =>
+    request<AuthSessionPayload>('/auth/invitations/activate-password', '', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  activateWithGoogle: (body: { token: string; idToken: string }) =>
+    request<AuthSessionPayload>('/auth/invitations/activate-google', '', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  requestRecovery: (body: { identifier: string; channel?: 'email' | 'sms' }) =>
+    request<{ ok: boolean; message: string; cooldownSeconds: number }>('/auth/recovery/request', '', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  verifyRecoveryCode: (body: { identifier: string; code: string }) =>
+    request<{ ok: boolean; resetToken: string }>('/auth/recovery/verify', '', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  resetPasswordWithToken: (body: {
+    resetToken: string;
+    newPassword: string;
+    confirmPassword: string;
+  }) =>
+    request<AuthSessionPayload>('/auth/recovery/reset', '', {
       method: 'POST',
       body: JSON.stringify(body),
     }),
@@ -163,7 +240,14 @@ export const api = {
       body: JSON.stringify({ currentPassword, newPassword }),
     }),
 
-  getMyProfile: () => request<{ user: AuthenticatedContext; tenant?: Tenant }>('/users/me', ''),
+  getMyProfile: () =>
+    request<{
+      user: AuthenticatedContext;
+      authProviders?: AuthProviderType[];
+      emailConfigured?: boolean;
+      smsConfigured?: boolean;
+      tenant?: Tenant;
+    }>('/users/me', ''),
   updateMyProfile: (body: { name: string }) =>
     request<{ ok: boolean; user: AuthenticatedContext; tenant?: Tenant }>('/users/me', '', {
       method: 'PATCH',
@@ -183,8 +267,70 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+  requestPhoneVerification: (phone: string) =>
+    request<{ ok: boolean; phone: string; expiresInSeconds: number }>(
+      '/users/me/phone/request-verification',
+      '',
+      {
+        method: 'POST',
+        body: JSON.stringify({ phone }),
+      }
+    ),
+  verifyPhoneCode: (code: string) =>
+    request<{ ok: boolean; user: AuthenticatedContext }>('/users/me/phone/verify', '', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    }),
+  linkGoogleIdentity: (idToken: string) =>
+    request<{ ok: boolean; authProviders: AuthProviderType[] }>('/users/me/link-google', '', {
+      method: 'POST',
+      body: JSON.stringify({ idToken }),
+    }),
 
-  getUsers: (tenantId: string) => request<{ users: TeamUser[] }>('/users', tenantId),
+  getUsers: (tenantId: string) =>
+    request<{
+      users: TeamUser[];
+      authAccounts?: EnrichedAuthAccount[];
+      emailDeliveryConfigured?: boolean;
+      emailProvider?: string;
+    }>('/users', tenantId),
+  inviteUser: (
+    tenantId: string,
+    body: { name: string; email: string; phone?: string; role: RoleName; title?: string }
+  ) =>
+    request<{
+      user: TeamUser;
+      authAccount: AuthPublicUser;
+      invitation: UserInvitationPublic;
+      delivery: DeliveryFeedback;
+      activationUrl: string;
+    }>('/users/invite', tenantId, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  resendInvitation: (tenantId: string, userId: string) =>
+    request<{
+      invitation: UserInvitationPublic;
+      delivery: DeliveryFeedback;
+      activationUrl: string;
+    }>(`/users/${userId}/invite/resend`, tenantId, { method: 'POST' }),
+  revokeInvitation: (tenantId: string, userId: string) =>
+    request<{ ok: boolean; revokedCount: number }>(`/users/${userId}/invite/revoke`, tenantId, {
+      method: 'POST',
+    }),
+  resetInvitation: (tenantId: string, userId: string) =>
+    request<{
+      user: TeamUser;
+      authAccount: AuthPublicUser;
+      invitation: UserInvitationPublic;
+      delivery: DeliveryFeedback;
+      activationUrl: string;
+    }>(`/users/${userId}/invite/reset`, tenantId, { method: 'POST' }),
+  setUserStatus: (tenantId: string, userId: string, status: 'active' | 'disabled') =>
+    request<{ user: TeamUser; authAccount: AuthPublicUser }>(`/users/${userId}/status`, tenantId, {
+      method: 'PATCH',
+      body: JSON.stringify({ status }),
+    }),
   createUser: (
     tenantId: string,
     body: { name: string; email: string; role?: RoleName; title?: string; password?: string }

@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   api,
   setAuthToken,
   setUnauthorizedHandler,
+  type AuthSessionPayload,
   type WorkspacePayload,
 } from './lib/api.ts';
 import type {
@@ -18,6 +19,7 @@ import { connectRealtime, disconnectRealtime } from './lib/realtime.ts';
 import { Sidebar } from './components/Sidebar.tsx';
 import { TopBar } from './components/TopBar.tsx';
 import { MarkaLogo } from './components/MarkaLogo.tsx';
+import { AuthPortal } from './components/AuthPortal.tsx';
 import { DashboardPage } from './pages/DashboardPage.tsx';
 import { ContactsPage } from './pages/ContactsPage.tsx';
 import { InboxPage } from './pages/InboxPage.tsx';
@@ -65,12 +67,13 @@ export default function App() {
   const [needsSetup, setNeedsSetup] = useState(false);
   const [bootstrapConfigured, setBootstrapConfigured] = useState(true);
   const [authUser, setAuthUser] = useState<AuthenticatedContext | null>(null);
-  const [authName, setAuthName] = useState('');
-  const [authEmail, setAuthEmail] = useState('');
-  const [authPassword, setAuthPassword] = useState('');
-  const [authSetupSecret, setAuthSetupSecret] = useState('');
-  const [authError, setAuthError] = useState<string | null>(null);
-  const [authSubmitting, setAuthSubmitting] = useState(false);
+  const [inviteToken, setInviteToken] = useState<string | null>(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (window.location.pathname === '/activate') {
+      return params.get('token');
+    }
+    return params.get('inviteToken');
+  });
 
   const [workspace, setWorkspace] = useState<WorkspacePayload | null>(null);
   const [dashboard, setDashboard] = useState<DashboardSummary | null>(null);
@@ -239,33 +242,31 @@ export default function App() {
     }
   }
 
-  async function handleAuthSubmit(e: FormEvent) {
-    e.preventDefault();
-    setAuthError(null);
-    setAuthSubmitting(true);
-    try {
-      const res = needsSetup
-        ? await api.setupOwner({
-            name: authName.trim(),
-            email: authEmail.trim(),
-            password: authPassword,
-            setupSecret: authSetupSecret,
-          })
-        : await api.login({
-            email: authEmail.trim(),
-            password: authPassword,
-          });
-      setAuthToken(res.token);
-      setNeedsSetup(false);
-      setAuthUser(res.user);
-      setTenantId(res.user.tenantId);
-      setAuthPassword('');
-      setAuthSetupSecret('');
+  const clearInviteToken = useCallback(() => {
+    setInviteToken(null);
+    const params = new URLSearchParams(window.location.search);
+    params.delete('token');
+    params.delete('inviteToken');
+    const nextSearch = params.toString();
+    const nextPath = window.location.pathname === '/activate' ? '/' : window.location.pathname;
+    window.history.replaceState({}, '', `${nextPath}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`);
+  }, []);
+
+  function handleAuthenticated(payload: AuthSessionPayload) {
+    setAuthToken(payload.token);
+    setNeedsSetup(false);
+    setAuthUser(payload.user);
+    setTenantId(payload.user.tenantId);
+    if (payload.redirectTo === 'profile') {
+      setSettingsInitialTab('profile');
+      setActivePage('settings');
+      showToast(
+        lang === 'ar'
+          ? 'مرحباً بك! تم تفعيل حسابك بنجاح — يمكنك إكمال ملفك الشخصي هنا.'
+          : 'Welcome! Your account is ready — review or complete your profile below.'
+      );
+    } else {
       setActivePage('dashboard');
-    } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Authentication failed.');
-    } finally {
-      setAuthSubmitting(false);
     }
   }
 
@@ -397,153 +398,18 @@ export default function App() {
   }
 
   if (!authUser) {
-    const isAr = lang === 'ar';
     return (
-      <div className="h-full flex items-center justify-center p-4" style={{ backgroundColor: 'var(--ar-bg)', color: 'var(--ar-text)' }}>
-        <div className="ar-surface ar-surface-brand w-full max-w-md rounded-2xl p-6 space-y-5 border" style={{ borderColor: 'var(--ar-text)' }}>
-          <div className="ar-halftone rounded-xl px-4 py-4 flex items-center justify-between gap-3 border" style={{ backgroundColor: 'var(--ar-primary-soft)', borderColor: 'var(--ar-border)' }}>
-            <MarkaLogo lang={lang} height={44} />
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
-                className="ar-btn-secondary px-2.5 py-1 rounded-md text-xs cursor-pointer"
-              >
-                {theme === 'light' ? 'Dark' : 'Light'}
-              </button>
-              <button
-                type="button"
-                onClick={() => setLang((l) => (l === 'en' ? 'ar' : 'en'))}
-                className="ar-btn-secondary px-2.5 py-1 rounded-md text-xs cursor-pointer"
-              >
-                {isAr ? 'EN' : 'العربية'}
-              </button>
-            </div>
-          </div>
-
-          <div>
-            <h1 className="font-display text-2xl leading-tight">
-              {needsSetup
-                ? isAr
-                  ? 'تهيئة حساب الأونر الرئيسي'
-                  : 'Initialize Root Owner Account'
-                : isAr
-                  ? 'تسجيل الدخول إلى MARKA CRM'
-                  : 'Sign In to MARKA CRM'}
-            </h1>
-            <span className="ar-accent-stripe mt-2" />
-            <p className="text-xs mt-2 leading-relaxed" style={{ color: 'var(--ar-text-muted)' }}>
-              {needsSetup
-                ? isAr
-                  ? 'أنشئ بيانات دخول الأونر لأول مرة لتفعيل المصادقة وعزل الشركات.'
-                  : 'Create the initial Root Owner credentials to enable authenticated tenant isolation.'
-                : isAr
-                  ? 'أدخل بريدك الإلكتروني وكلمة المرور للوصول إلى مساحة العمل الخاصة بك.'
-                  : 'Enter your verified email and password to access your authorized CRM workspace.'}
-            </p>
-          </div>
-
-          {needsSetup && !bootstrapConfigured && (
-            <div
-              className="rounded-lg px-3 py-2 text-xs border"
-              style={{
-                backgroundColor: 'var(--ar-danger-soft)',
-                borderColor: 'var(--ar-danger)',
-                color: 'var(--ar-danger)',
-              }}
-            >
-              {isAr
-                ? 'التهيئة مقفلة: يجب ضبط ROOT_OWNER_SETUP_SECRET على الخادم قبل إنشاء حساب الأونر.'
-                : 'Setup locked: configure ROOT_OWNER_SETUP_SECRET in the server runtime environment before claiming Root Owner.'}
-            </div>
-          )}
-
-          {authError && (
-            <div
-              className="rounded-lg px-3 py-2 text-xs border"
-              style={{
-                backgroundColor: 'var(--ar-danger-soft)',
-                borderColor: 'var(--ar-danger)',
-                color: 'var(--ar-danger)',
-              }}
-            >
-              {authError}
-            </div>
-          )}
-
-          <form onSubmit={handleAuthSubmit} className="space-y-3">
-            {needsSetup && (
-              <>
-                <div>
-                  <label className="block text-xs font-medium mb-1">
-                    {isAr ? 'رمز التهيئة لمرة واحدة' : 'One-Time Setup Secret'}
-                  </label>
-                  <input
-                    required
-                    type="password"
-                    autoComplete="off"
-                    value={authSetupSecret}
-                    onChange={(e) => setAuthSetupSecret(e.target.value)}
-                    placeholder={isAr ? 'أدخل رمز ROOT_OWNER_SETUP_SECRET' : 'Enter server ROOT_OWNER_SETUP_SECRET'}
-                    className="ar-input w-full rounded-lg px-3 py-2 text-sm"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium mb-1">{isAr ? 'الاسم الكامل' : 'Full Name'}</label>
-                  <input
-                    required
-                    type="text"
-                    value={authName}
-                    onChange={(e) => setAuthName(e.target.value)}
-                    placeholder="Mohamed Mahmoud"
-                    className="ar-input w-full rounded-lg px-3 py-2 text-sm"
-                  />
-                </div>
-              </>
-            )}
-            <div>
-              <label className="block text-xs font-medium mb-1">{isAr ? 'البريد الإلكتروني' : 'Email Address'}</label>
-              <input
-                required
-                type="email"
-                value={authEmail}
-                onChange={(e) => setAuthEmail(e.target.value)}
-                placeholder="name@company.com"
-                className="ar-input w-full rounded-lg px-3 py-2 text-sm"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium mb-1">{isAr ? 'كلمة المرور' : 'Password'}</label>
-              <input
-                required
-                type="password"
-                minLength={8}
-                value={authPassword}
-                onChange={(e) => setAuthPassword(e.target.value)}
-                placeholder="••••••••••••"
-                className="ar-input w-full rounded-lg px-3 py-2 text-sm"
-              />
-            </div>
-            <button
-              type="submit"
-              disabled={authSubmitting || (needsSetup && !bootstrapConfigured)}
-              className="ar-btn-primary w-full rounded-lg py-2.5 text-sm font-medium cursor-pointer disabled:opacity-50"
-            >
-              {authSubmitting
-                ? isAr
-                  ? 'جاري التحقق...'
-                  : 'Authenticating...'
-                : needsSetup
-                  ? isAr
-                    ? 'إنشاء حساب الأونر والدخول'
-                    : 'Create Owner Account & Sign In'
-                  : isAr
-                    ? 'تسجيل الدخول'
-                    : 'Sign In'}
-            </button>
-          </form>
-        </div>
-      </div>
+      <AuthPortal
+        lang={lang}
+        theme={theme}
+        needsSetup={needsSetup}
+        bootstrapConfigured={bootstrapConfigured}
+        initialInviteToken={inviteToken}
+        onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
+        onToggleLang={() => setLang((l) => (l === 'en' ? 'ar' : 'en'))}
+        onClearInviteToken={clearInviteToken}
+        onAuthenticated={handleAuthenticated}
+      />
     );
   }
 

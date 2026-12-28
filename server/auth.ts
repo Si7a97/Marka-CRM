@@ -284,9 +284,13 @@ export function hashPassword(password: string): { passwordHash: string; password
 
 export function verifyPassword(password: string, passwordHash: string, passwordSalt: string): boolean {
   if (!password || !passwordHash || !passwordSalt) return false;
+  const cleanHash = passwordHash.trim();
+  const cleanSalt = passwordSalt.trim();
+  if (!cleanHash || !cleanSalt) return false;
+  if (cleanHash.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(cleanHash)) return false;
   try {
-    const derived = crypto.scryptSync(password, passwordSalt, 64);
-    const expected = Buffer.from(passwordHash, 'hex');
+    const derived = crypto.scryptSync(password, cleanSalt, 64);
+    const expected = Buffer.from(cleanHash, 'hex');
     if (derived.length !== expected.length) return false;
     return crypto.timingSafeEqual(derived, expected);
   } catch {
@@ -312,6 +316,11 @@ export function toPublicAuthUser(user: AuthUserRecord, allowedTenantIds: string[
     platformScope: user.platformScope,
     subOwnerId: user.subOwnerId,
     avatarUrl: user.avatarUrl,
+    phone: user.phone,
+    phoneVerified: Boolean(user.phoneVerified),
+    passwordSet: user.passwordSet !== undefined ? user.passwordSet : Boolean(user.passwordHash && user.passwordSalt),
+    activatedAt: user.activatedAt,
+    lastLoginAt: user.lastLoginAt,
     createdAt: user.createdAt,
     permissions: getPermissionsForUser(user.role, user.platformScope, user.actorRole),
     status: user.status,
@@ -550,8 +559,12 @@ export function createAuthService(deps: AuthServiceDeps = {}) {
 
   function createSessionForUser(
     user: AuthUserRecord,
-    requestedTenantId?: string
+    requestedTenantId?: string,
+    options?: { ttlMs?: number }
   ): { token: string; session: AuthSessionRecord; auth: AuthenticatedContext } {
+    if (user.status === 'pending_activation') {
+      throw new Error('Account activation is required before signing in.');
+    }
     if (user.status !== 'active') {
       throw new Error('User account is disabled.');
     }
@@ -576,6 +589,7 @@ export function createAuthService(deps: AuthServiceDeps = {}) {
     const sessionId = `sess_${crypto.randomBytes(24).toString('hex')}`;
     const token = signSessionId(sessionId);
     const now = new Date();
+    const effectiveTtlMs = options?.ttlMs && options.ttlMs > 0 ? options.ttlMs : sessionTtlMs;
     const session: AuthSessionRecord = {
       id: sessionId,
       userId: user.id,
@@ -584,7 +598,7 @@ export function createAuthService(deps: AuthServiceDeps = {}) {
       role: user.role,
       actorRole: user.actorRole,
       createdAt: now.toISOString(),
-      expiresAt: new Date(now.getTime() + sessionTtlMs).toISOString(),
+      expiresAt: new Date(now.getTime() + effectiveTtlMs).toISOString(),
       lastUsedAt: now.toISOString(),
     };
 
@@ -912,8 +926,13 @@ export function createAuthService(deps: AuthServiceDeps = {}) {
     const store = storeGetter();
     const { authUsers } = ensureCollections(store);
     const emailNorm = email.trim().toLowerCase();
-    const user = authUsers.find((u) => u.email.toLowerCase() === emailNorm);
+    const matches = authUsers.filter((u) => u.email.trim().toLowerCase() === emailNorm);
+    const user =
+      matches.find((u) => u.status === 'active' && u.platformScope === 'platform' && u.actorRole === 'owner') ||
+      matches.find((u) => u.status === 'active') ||
+      matches[0];
     if (!user || user.status !== 'active') return null;
+    if (user.passwordSet === false || !user.passwordHash || !user.passwordSalt) return null;
     if (!verifyPassword(password, user.passwordHash, user.passwordSalt)) return null;
     return user;
   }

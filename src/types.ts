@@ -193,6 +193,7 @@ export interface TeamUser {
   tenantId: string;
   name: string;
   email: string;
+  phone?: string;
   role: RoleName;
   title: string;
   avatarUrl?: string;
@@ -243,12 +244,19 @@ export type AuthPermission =
 
 export type PlatformScope = 'platform' | 'sub_owner' | 'tenant';
 
+export type AuthUserStatus = 'active' | 'pending_activation' | 'disabled';
+export type AuthProviderType = 'password' | 'google';
+
 export interface AuthUserRecord {
   id: string;
   email: string;
   name: string;
   passwordHash: string;
   passwordSalt: string;
+  passwordSet?: boolean;
+  firebaseUid?: string;
+  phone?: string;
+  phoneVerified?: boolean;
   role: RoleName;
   actorRole: ActorRole;
   tenantId: string;
@@ -257,9 +265,88 @@ export interface AuthUserRecord {
   subOwnerId?: string;
   teamUserId?: string;
   avatarUrl?: string;
-  status: 'active' | 'disabled';
+  status: AuthUserStatus;
+  activatedAt?: string;
+  lastLoginAt?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface AuthIdentityRecord {
+  id: string;
+  userId: string;
+  provider: AuthProviderType;
+  providerSubject: string;
+  providerEmail: string;
+  emailVerified: boolean;
+  linkedAt: string;
+  lastUsedAt?: string;
+}
+
+export interface UserInvitationRecord {
+  id: string;
+  userId: string;
+  tenantId: string;
+  email: string;
+  tokenHash: string;
+  status: 'pending' | 'accepted' | 'revoked' | 'expired';
+  expiresAt: string;
+  createdByUserId: string;
+  createdByName: string;
+  sentVia: 'email' | 'manual_link' | 'none';
+  deliveryStatus: 'sent' | 'not_configured' | 'failed';
+  createdAt: string;
+  lastSentAt?: string;
+  acceptedAt?: string;
+  revokedAt?: string;
+}
+
+export interface UserInvitationPublic {
+  id: string;
+  userId: string;
+  tenantId: string;
+  email: string;
+  status: 'pending' | 'accepted' | 'revoked' | 'expired';
+  expiresAt: string;
+  createdByName: string;
+  sentVia: 'email' | 'manual_link' | 'none';
+  deliveryStatus: 'sent' | 'not_configured' | 'failed';
+  createdAt: string;
+  lastSentAt?: string;
+  acceptedAt?: string;
+  revokedAt?: string;
+}
+
+export interface PasswordRecoveryCodeRecord {
+  id: string;
+  userId: string;
+  channel: 'email' | 'sms';
+  destinationHash: string;
+  codeHash: string;
+  codeSalt: string;
+  attempts: number;
+  maxAttempts: number;
+  status: 'pending' | 'verified' | 'consumed' | 'invalidated' | 'expired';
+  resetTokenHash?: string;
+  expiresAt: string;
+  resetExpiresAt?: string;
+  createdAt: string;
+  consumedAt?: string;
+  ipAddress?: string;
+}
+
+export interface PhoneVerificationCodeRecord {
+  id: string;
+  userId: string;
+  phone: string;
+  codeHash: string;
+  codeSalt: string;
+  attempts: number;
+  maxAttempts: number;
+  status: 'pending' | 'verified' | 'expired' | 'invalidated';
+  expiresAt: string;
+  createdAt: string;
+  verifiedAt?: string;
 }
 
 export interface AuthSessionRecord {
@@ -287,9 +374,14 @@ export interface AuthPublicUser {
   platformScope: PlatformScope;
   subOwnerId?: string;
   avatarUrl?: string;
+  phone?: string;
+  phoneVerified?: boolean;
+  passwordSet?: boolean;
+  activatedAt?: string;
+  lastLoginAt?: string;
   createdAt?: string;
   permissions: AuthPermission[];
-  status: 'active' | 'disabled';
+  status: AuthUserStatus;
 }
 
 export interface AuthenticatedContext extends AuthPublicUser {
@@ -1038,6 +1130,10 @@ export interface AppStoreData {
   authUsers?: AuthUserRecord[];
   authSessions?: AuthSessionRecord[];
   authBootstrap?: AuthBootstrapRecord;
+  authIdentities?: AuthIdentityRecord[];
+  userInvitations?: UserInvitationRecord[];
+  passwordRecoveryCodes?: PasswordRecoveryCodeRecord[];
+  phoneVerificationCodes?: PhoneVerificationCodeRecord[];
   users: TeamUser[];
   sessions: WhatsAppSession[];
   tags: Tag[];

@@ -55,7 +55,11 @@ export const googleAuthProvider = new GoogleAuthProvider();
 for (const scope of GOOGLE_WORKSPACE_SCOPES) {
   googleAuthProvider.addScope(scope);
 }
+export const googleSignInProvider = new GoogleAuthProvider();
+googleSignInProvider.addScope('email');
+googleSignInProvider.addScope('profile');
 googleAuthProvider.setCustomParameters({ prompt: 'select_account' });
+googleSignInProvider.setCustomParameters({ prompt: 'select_account' });
 
 // Strictly in-memory OAuth access token cache (never stored in localStorage/sessionStorage).
 let cachedWorkspaceAccessToken: string | null = null;
@@ -88,6 +92,37 @@ export const connectGoogleWorkspace = async (): Promise<{ user: User; accessToke
   } finally {
     isSigningIn = false;
   }
+};
+
+/**
+ * Lightweight Google Sign-In for CRM authentication, first-time invitation activation,
+ * and identity linking. Does NOT request Gmail/Drive/Contacts Workspace scopes.
+ */
+export const signInWithGoogleIdentity = async (loginHint?: string): Promise<{
+  idToken: string;
+  email: string;
+  uid: string;
+  displayName?: string;
+}> => {
+  const provider = new GoogleAuthProvider();
+  provider.addScope('email');
+  provider.addScope('profile');
+  provider.setCustomParameters({
+    prompt: 'select_account',
+    ...(loginHint ? { login_hint: loginHint } : {}),
+  });
+  const result = await signInWithPopup(auth, provider);
+  const idToken = await result.user.getIdToken(true);
+  if (!idToken || !result.user.email) {
+    await signOut(auth).catch(() => undefined);
+    throw new Error('Could not retrieve a verified Google account identity.');
+  }
+  return {
+    idToken,
+    email: result.user.email.trim().toLowerCase(),
+    uid: result.user.uid,
+    displayName: result.user.displayName || undefined,
+  };
 };
 
 export const signInWithGoogle = async () => {

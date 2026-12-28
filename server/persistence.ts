@@ -143,7 +143,9 @@ export function verifyStoreIntegrity(store: AppStoreData): IntegrityCheckResult 
       errors.push(`Duplicate auth user email detected: ${emailNorm}`);
     }
     seenEmails.add(emailNorm);
-    if (!u.passwordHash || !u.passwordSalt) {
+    const requiresPassword =
+      u.status !== 'pending_activation' && u.passwordSet !== false && !u.firebaseUid;
+    if (requiresPassword && (!u.passwordHash || !u.passwordSalt)) {
       errors.push(`Auth user ${u.id} is missing password hash or salt.`);
     }
     if (u.platformScope === 'tenant' && u.tenantId && !tenantIds.has(u.tenantId)) {

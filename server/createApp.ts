@@ -19,6 +19,8 @@ import {
   getMediaBlobFromPostgres,
   isPostgresConfigured,
   listPostgresBackups,
+  loadAuthUserByEmailFromPostgres,
+  markAuthUserHashFromPostgres,
   saveMediaBlobToPostgres,
   verifyPostgresBackup,
 } from './postgresStore.ts';
@@ -205,6 +207,21 @@ import {
   type AuthService,
 } from './auth.ts';
 import { isEncryptionKeyConfigured } from './credentialCrypto.ts';
+import {
+  REMEMBER_ME_SESSION_TTL_MS,
+  STANDARD_SESSION_TTL_MS,
+  getLatestInvitationForUser,
+  getUserAuthProviders,
+  registerAuthOnboardingRoutes,
+} from './authOnboarding.ts';
+import {
+  getEmailProviderStatus,
+  getSmsProviderStatus,
+  type DeliveryResult,
+  type EmailMessage,
+  type SmsMessage,
+} from './authDelivery.ts';
+import type { VerifiedGoogleIdentity } from './googleIdentity.ts';
 import type {
   AIAgent,
   AIProviderConfig,
@@ -290,6 +307,10 @@ export interface CreateAppDeps {
   usePostgresMedia?: boolean;
   dispatcher?: ReturnType<typeof createOutgoingDispatcher>;
   encryptionKeyOverride?: string | Buffer | null;
+  verifyGoogleIdToken?: (idToken: string) => Promise<VerifiedGoogleIdentity>;
+  sendEmail?: (message: EmailMessage) => Promise<DeliveryResult>;
+  sendSms?: (message: SmsMessage) => Promise<DeliveryResult>;
+  googleConfiguredOverride?: boolean;
 }
 
 export function createCrmApp(deps: CreateAppDeps = {}): {
@@ -711,6 +732,24 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     auditLogger,
   });
 
+  // Invitation-only onboarding, activation, Google Sign-In, password recovery, and mobile verification.
+  registerAuthOnboardingRoutes(app, {
+    authService,
+    rateLimiter,
+    storeGetter,
+    storeSaver,
+    auditLogger,
+    getClientIp,
+    logSecurityEvent,
+    sendRateLimited,
+    setSessionCookie: (req, res, token, ttlMs) => setSessionCookie(req, res, token, ttlMs),
+    isCustomStore: Boolean(deps.getStore),
+    verifyGoogleIdToken: deps.verifyGoogleIdToken,
+    sendEmail: deps.sendEmail,
+    sendSms: deps.sendSms,
+    googleConfiguredOverride: deps.googleConfiguredOverride,
+  });
+
   registerGroupLiveReplyCompletedListener((ev) => {
     if (!ev.groupId) return;
     void emitGhlGroupEvent({
@@ -771,8 +810,8 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     });
   }
 
-  function setSessionCookie(req: Request, res: Response, token: string) {
-    setSessionCookieHeader(req, res, token, authService.getSessionTtlMs());
+  function setSessionCookie(req: Request, res: Response, token: string, ttlMs?: number) {
+    setSessionCookieHeader(req, res, token, ttlMs ?? authService.getSessionTtlMs());
   }
 
   function clearSessionCookie(req: Request, res: Response) {
@@ -2512,17 +2551,18 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     }
   });
 
-  app.post('/api/v1/auth/login', (req, res) => {
+  app.post('/api/v1/auth/login', async (req, res) => {
     if (authService.needsInitialSetup()) {
       return res.status(409).json({
         error: 'Initial owner setup has not been completed yet.',
         needsSetup: true,
       });
     }
-    const { email, password, tenantId } = (req.body || {}) as {
+    const { email, password, tenantId, rememberMe } = (req.body || {}) as {
       email?: string;
       password?: string;
       tenantId?: string;
+      rememberMe?: boolean;
     };
     if (!email?.trim() || !password) {
       return res.status(400).json({ error: 'Email and password are required.' });
@@ -2537,6 +2577,48 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       return sendRateLimited(res, rateCheck.retryAfterMs);
     }
 
+    // When PostgreSQL is the active backend, refresh the user record straight from
+    // auth_users so out-of-band SQL password/status/role updates take effect immediately.
+    if (!deps.getStore && isUsingPostgres()) {
+      try {
+        const freshUser = await loadAuthUserByEmailFromPostgres(emailNorm);
+        const store = storeGetter();
+        const { authUsers } = authService.ensureCollections(store);
+        if (freshUser) {
+          const existingIdx = authUsers.findIndex((u) => u.id === freshUser.id);
+          if (existingIdx >= 0) {
+            authUsers[existingIdx] = freshUser;
+          } else {
+            authUsers.push(freshUser);
+          }
+          markAuthUserHashFromPostgres(freshUser);
+        } else {
+          store.authUsers = authUsers.filter((u) => u.email.trim().toLowerCase() !== emailNorm);
+        }
+      } catch (err) {
+        logSecurityEvent('auth.login_db_refresh_failed', {
+          ip,
+          error: err instanceof Error ? err.message : 'database_error',
+        });
+        return res.status(503).json({
+          error: 'Authentication database is temporarily unavailable. Please try again.',
+        });
+      }
+    }
+
+    const storeBeforeAuth = storeGetter();
+    const matchedAccount = (storeBeforeAuth.authUsers || []).find(
+      (u) => u.email.trim().toLowerCase() === emailNorm
+    );
+    if (matchedAccount && matchedAccount.status === 'pending_activation') {
+      rateLimiter.recordFailure(rlKeys);
+      logSecurityEvent('auth.login_pending_activation', { ip, userId: matchedAccount.id });
+      return res.status(403).json({
+        error:
+          'Your account has not been activated yet. Please open the invitation link sent by your administrator.',
+      });
+    }
+
     const user = authService.authenticateCredentials(emailNorm, password);
     if (!user) {
       const failed = rateLimiter.recordFailure(rlKeys);
@@ -2545,13 +2627,19 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     }
 
     try {
-      const { token, auth } = authService.createSessionForUser(user, tenantId);
+      const ttlMs = rememberMe ? REMEMBER_ME_SESSION_TTL_MS : STANDARD_SESSION_TTL_MS;
+      user.lastLoginAt = new Date().toISOString();
+      user.updatedAt = user.lastLoginAt;
+      const { token, auth } = authService.createSessionForUser(user, tenantId, { ttlMs });
       rateLimiter.recordSuccess(rlKeys);
       const store = storeGetter();
       const tenant = store.tenants.find((t) => t.id === auth.tenantId)!;
       auditLogger(auth.tenantId, auth.name, 'Signed in', 'auth_session', auth.sessionId);
       storeSaver();
-      setSessionCookie(req, res, token);
+      if (!deps.getStore && isUsingPostgres()) {
+        await flushStore();
+      }
+      setSessionCookie(req, res, token, ttlMs);
       res.json({
         token,
         user: auth,
@@ -2637,7 +2725,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     });
   });
 
-  app.post('/api/v1/auth/change-password', requireAuth, (req, res) => {
+  app.post('/api/v1/auth/change-password', requireAuth, async (req, res) => {
     const auth = req.auth!;
     const ip = getClientIp(req);
     const rlKeys = [`pw:user:${auth.id}`, `pw:ip:${ip}`];
@@ -2675,6 +2763,9 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     const revokedOtherCount = authService.revokeUserSessions(user.id, { exceptSessionId: auth.sessionId });
     auditLogger(auth.tenantId, auth.name, 'Changed account password', 'auth', user.id);
     storeSaver();
+    if (!deps.getStore && isUsingPostgres()) {
+      await flushStore();
+    }
     res.json({ ok: true, revokedOtherSessions: revokedOtherCount });
   });
 
@@ -2715,8 +2806,13 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     const allowedTenants = authService.resolveAllowedTenants(store, user);
     const publicUser = toPublicAuthUser(user, allowedTenants);
     const tenant = store.tenants.find((t) => t.id === auth.tenantId);
+    const emailStatus = getEmailProviderStatus();
+    const smsStatus = getSmsProviderStatus();
     res.json({
       user: publicUser,
+      authProviders: getUserAuthProviders(store, user.id),
+      emailConfigured: emailStatus.configured,
+      smsConfigured: smsStatus.configured,
       tenant: tenant
         ? {
             ...tenant,
@@ -2912,7 +3008,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     });
   });
 
-  app.post('/api/v1/users/me/change-password', requireAuth, (req, res) => {
+  app.post('/api/v1/users/me/change-password', requireAuth, async (req, res) => {
     const auth = req.auth!;
     const ip = getClientIp(req);
     const rlKeys = [`pw:user:${auth.id}`, `pw:ip:${ip}`];
@@ -2928,8 +3024,28 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       confirmPassword?: string;
     };
 
-    if (!currentPassword || !newPassword) {
-      return res.status(400).json({ error: 'Current password and new password are required.' });
+    const store = storeGetter();
+    const user = (store.authUsers || []).find((u) => u.id === auth.id);
+    if (!user) {
+      return res.status(404).json({ error: 'User account not found.' });
+    }
+
+    const hasExistingPassword =
+      user.passwordSet !== false && Boolean(user.passwordHash && user.passwordSalt);
+
+    if (hasExistingPassword) {
+      if (!currentPassword) {
+        return res.status(400).json({ error: 'Current password and new password are required.' });
+      }
+      if (!verifyPassword(currentPassword, user.passwordHash, user.passwordSalt)) {
+        rateLimiter.recordFailure(rlKeys);
+        logSecurityEvent('auth.password_verify_failed', { userId: auth.id, ip });
+        return res.status(401).json({ error: 'Current password is incorrect.' });
+      }
+    }
+
+    if (!newPassword) {
+      return res.status(400).json({ error: 'New password is required.' });
     }
     if (confirmPassword !== undefined && newPassword !== confirmPassword) {
       return res.status(400).json({ error: 'New password and confirmation do not match.' });
@@ -2939,29 +3055,47 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       return res.status(400).json({ error: pwErr });
     }
 
-    const store = storeGetter();
-    const user = (store.authUsers || []).find((u) => u.id === auth.id);
-    if (!user) {
-      return res.status(404).json({ error: 'User account not found.' });
-    }
-
-    if (!verifyPassword(currentPassword, user.passwordHash, user.passwordSalt)) {
-      rateLimiter.recordFailure(rlKeys);
-      logSecurityEvent('auth.password_verify_failed', { userId: auth.id, ip });
-      return res.status(401).json({ error: 'Current password is incorrect.' });
-    }
-
     rateLimiter.recordSuccess(rlKeys);
     const { passwordHash, passwordSalt } = hashPassword(newPassword);
+    const nowIso = new Date().toISOString();
     user.passwordHash = passwordHash;
     user.passwordSalt = passwordSalt;
-    user.updatedAt = new Date().toISOString();
+    user.passwordSet = true;
+    user.updatedAt = nowIso;
+
+    if (!Array.isArray(store.authIdentities)) store.authIdentities = [];
+    const existingPwIdent = store.authIdentities.find(
+      (i) => i.userId === user.id && i.provider === 'password'
+    );
+    if (!existingPwIdent) {
+      store.authIdentities.push({
+        id: `ident_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+        userId: user.id,
+        provider: 'password',
+        providerSubject: user.email.toLowerCase(),
+        providerEmail: user.email.toLowerCase(),
+        emailVerified: true,
+        linkedAt: nowIso,
+        lastUsedAt: nowIso,
+      });
+    } else {
+      existingPwIdent.lastUsedAt = nowIso;
+    }
 
     // Revoke ALL active sessions for this account to enforce re-authentication
     authService.revokeUserSessions(user.id);
     clearSessionCookie(req, res);
-    auditLogger(auth.tenantId, auth.name, 'Changed own account password', 'auth', user.id);
+    auditLogger(
+      auth.tenantId,
+      auth.name,
+      hasExistingPassword ? 'Changed own account password' : 'Set initial account password',
+      'auth',
+      user.id
+    );
     storeSaver();
+    if (!deps.getStore && isUsingPostgres()) {
+      await flushStore();
+    }
 
     res.json({
       ok: true,
@@ -2977,9 +3111,19 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     const store = storeGetter();
     const teamUsers = store.users.filter((u) => u.tenantId === auth.tenantId);
     const authAccounts = (store.authUsers || [])
-      .filter((u) => u.platformScope !== 'platform' && (u.tenantId === auth.tenantId || u.allowedTenantIds.includes(auth.tenantId)))
-      .map((u) => toPublicAuthUser(u, u.allowedTenantIds));
-    res.json({ users: teamUsers, authAccounts });
+      .filter((u) => u.tenantId === auth.tenantId || u.allowedTenantIds.includes(auth.tenantId))
+      .map((u) => ({
+        ...toPublicAuthUser(u, u.allowedTenantIds),
+        authProviders: getUserAuthProviders(store, u.id),
+        latestInvitation: getLatestInvitationForUser(store, u.id),
+      }));
+    const emailStatus = getEmailProviderStatus();
+    res.json({
+      users: teamUsers,
+      authAccounts,
+      emailDeliveryConfigured: emailStatus.configured,
+      emailProvider: emailStatus.provider,
+    });
   });
 
   app.post('/api/v1/users', requireAuth, requirePermission('users:manage'), (req, res) => {
@@ -3107,18 +3251,29 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     if (name?.trim()) target.name = name.trim();
     if (title?.trim()) target.title = title.trim();
     if (role && ['Owner', 'Admin', 'Manager', 'Agent', 'Viewer'].includes(role)) target.role = role;
-    if (status === 'active' || status === 'invited' || status === 'disabled') target.status = status;
+    if (status === 'active' || status === 'invited' || status === 'disabled') {
+      if (status === 'active' && linkedAuth?.status === 'pending_activation') {
+        target.status = 'invited';
+      } else {
+        target.status = status;
+      }
+    }
 
     if (linkedAuth && !authService.isRootOwnerUserId(linkedAuth.id)) {
       if (role) linkedAuth.role = target.role;
       if (name?.trim()) linkedAuth.name = target.name;
-      if (status) linkedAuth.status = status === 'disabled' ? 'disabled' : 'active';
+      if (status === 'disabled') {
+        linkedAuth.status = 'disabled';
+      } else if (status === 'active' && linkedAuth.status !== 'pending_activation') {
+        linkedAuth.status = 'active';
+      }
       if (password) {
         const pwErr = validatePasswordStrength(password);
         if (pwErr) return res.status(400).json({ error: pwErr });
         const { passwordHash, passwordSalt } = hashPassword(password);
         linkedAuth.passwordHash = passwordHash;
         linkedAuth.passwordSalt = passwordSalt;
+        linkedAuth.passwordSet = true;
         authService.revokeUserSessions(linkedAuth.id);
       }
       linkedAuth.updatedAt = new Date().toISOString();
@@ -3169,6 +3324,18 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       authService.revokeUserSessions(linkedAuth.id);
       if (store.authSessions) {
         store.authSessions = store.authSessions.filter((s) => s.userId !== linkedAuth.id);
+      }
+      if (store.authIdentities) {
+        store.authIdentities = store.authIdentities.filter((i) => i.userId !== linkedAuth.id);
+      }
+      if (store.userInvitations) {
+        store.userInvitations = store.userInvitations.filter((i) => i.userId !== linkedAuth.id);
+      }
+      if (store.passwordRecoveryCodes) {
+        store.passwordRecoveryCodes = store.passwordRecoveryCodes.filter((c) => c.userId !== linkedAuth.id);
+      }
+      if (store.phoneVerificationCodes) {
+        store.phoneVerificationCodes = store.phoneVerificationCodes.filter((c) => c.userId !== linkedAuth.id);
       }
       if (store.authUsers) {
         store.authUsers = store.authUsers.filter((u) => u.id !== linkedAuth.id);

@@ -46,16 +46,15 @@ import type {
 } from '../types.ts';
 import { api } from '../lib/api.ts';
 import { PLAN_TIERS, getPlanActionLimit, type AIActionLimit } from '../lib/aiCatalog.ts';
-import { canRemoveTeamUser } from '../lib/hierarchyCatalog.ts';
 import { formatCurrency, formatRelativeTime } from '../lib/format.ts';
 import type { Lang } from '../lib/i18n.ts';
-import { Avatar } from '../components/Avatar.tsx';
 import { AISettingsPanel } from '../components/AISettingsPanel.tsx';
 import { GoHighLevelSettingsPanel } from '../components/GoHighLevelSettingsPanel.tsx';
 import { SocialMediaSettingsPanel } from '../components/SocialMediaSettingsPanel.tsx';
 import { GoogleWorkspaceSettingsPanel } from '../components/GoogleWorkspaceSettingsPanel.tsx';
 import { MyProfileSettingsPanel } from '../components/MyProfileSettingsPanel.tsx';
 import { SnippetsSettingsPanel } from '../components/SnippetsSettingsPanel.tsx';
+import { TeamManagementPanel } from '../components/TeamManagementPanel.tsx';
 
 export type SettingsTab = 'profile' | 'snippets' | 'whatsapp' | 'integrations' | 'company' | 'team' | 'schema' | 'ai' | 'platform' | 'audit';
 type QuickAddKind = 'tag' | 'opportunity' | 'stage';
@@ -214,8 +213,6 @@ export function SettingsPage({
   const [startingLiveWA, setStartingLiveWA] = useState(false);
   const [confirmDisconnectWA, setConfirmDisconnectWA] = useState(false);
   const [confirmForceResetWA, setConfirmForceResetWA] = useState(false);
-  const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<string | null>(null);
-  const [deletingUserId, setDeletingUserId] = useState<string | null>(null);
   const [liveConnected, setLiveConnected] = useState(false);
   const [syncingWA, setSyncingWA] = useState(false);
   const [showImportModal, setShowImportModal] = useState(false);
@@ -1206,123 +1203,17 @@ export function SettingsPage({
         </form>
       )}
 
-      {tab === 'team' && (() => {
-        const showTeamActions = Boolean(
-          onDeleteUser && currentUser?.permissions.includes('users:manage')
-        );
-        return (
-          <div className="ar-surface rounded-xl overflow-hidden">
-            <div className="px-5 py-4 border-b" style={{ borderColor: 'var(--ar-border-subtle)' }}>
-              <h3 className="font-display font-semibold text-sm" style={{ color: 'var(--ar-text)' }}>
-                {isAr ? `أعضاء الفريق والصلاحيات (${users.length})` : `Team Members & RBAC Roles (${users.length})`}
-              </h3>
-            </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm">
-                <thead>
-                  <tr className="border-b text-[11px] font-medium" style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-text-muted)' }}>
-                    <th className="text-start px-5 py-3 font-medium">{isAr ? 'العضو' : 'User'}</th>
-                    <th className="text-start px-4 py-3 font-medium">{isAr ? 'البريد' : 'Email'}</th>
-                    <th className="text-start px-4 py-3 font-medium">{isAr ? 'الدور' : 'Role'}</th>
-                    <th className="text-start px-4 py-3 font-medium">{isAr ? 'الحالة' : 'Status'}</th>
-                    {showTeamActions && (
-                      <th className="text-end px-5 py-3 font-medium">{isAr ? 'إجراء' : 'Action'}</th>
-                    )}
-                  </tr>
-                </thead>
-                <tbody className="divide-y" style={{ borderColor: 'var(--ar-border-subtle)' }}>
-                  {users.map((u) => {
-                    const isSelf = Boolean(
-                      currentUser && u.email.toLowerCase() === currentUser.email.toLowerCase()
-                    );
-                    const canDelete = showTeamActions && canRemoveTeamUser(currentUser, u);
-                    const isConfirming = confirmDeleteUserId === u.id;
-                    const isDeleting = deletingUserId === u.id;
-                    return (
-                      <tr key={u.id}>
-                        <td className="px-5 py-3">
-                          <div className="flex items-center gap-2.5">
-                            <Avatar name={u.name} src={u.avatarUrl} size="sm" />
-                            <div>
-                              <div className="font-medium text-[13px]" style={{ color: 'var(--ar-text)' }}>{u.name}</div>
-                              <div className="text-[11px]" style={{ color: 'var(--ar-text-muted)' }}>{u.title}</div>
-                            </div>
-                          </div>
-                        </td>
-                        <td className="px-4 py-3 font-mono text-xs" style={{ color: 'var(--ar-text-secondary)' }}>{u.email}</td>
-                        <td className="px-4 py-3 text-xs font-medium" style={{ color: 'var(--ar-text)' }}>{u.role}</td>
-                        <td className="px-4 py-3 text-xs" style={{ color: u.status === 'disabled' ? 'var(--ar-danger)' : 'var(--ar-success)' }}>{u.status}</td>
-                        {showTeamActions && (
-                          <td className="px-5 py-3 text-end">
-                            {isSelf ? (
-                              <span className="text-[11px]" style={{ color: 'var(--ar-text-muted)' }}>
-                                {isAr ? 'أنت' : 'You'}
-                              </span>
-                            ) : canDelete ? (
-                              isConfirming ? (
-                                <div className="inline-flex items-center gap-1.5">
-                                  <button
-                                    type="button"
-                                    disabled={isDeleting}
-                                    onClick={async () => {
-                                      setDeletingUserId(u.id);
-                                      try {
-                                        await onDeleteUser!(u.id);
-                                        setConfirmDeleteUserId(null);
-                                      } catch {
-                                        // Toast already shown by parent handler
-                                      } finally {
-                                        setDeletingUserId(null);
-                                      }
-                                    }}
-                                    className="px-2.5 py-1 rounded-md text-[11px] font-medium cursor-pointer disabled:opacity-60"
-                                    style={{ backgroundColor: 'var(--ar-danger)', color: '#fff' }}
-                                  >
-                                    {isDeleting
-                                      ? isAr
-                                        ? 'جاري...'
-                                        : '...'
-                                      : isAr
-                                        ? 'تأكيد الحذف'
-                                        : 'Confirm'}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={isDeleting}
-                                    onClick={() => setConfirmDeleteUserId(null)}
-                                    className="ar-btn-secondary px-2 py-1 rounded-md text-[11px] cursor-pointer"
-                                  >
-                                    {isAr ? 'إلغاء' : 'Cancel'}
-                                  </button>
-                                </div>
-                              ) : (
-                                <button
-                                  type="button"
-                                  onClick={() => setConfirmDeleteUserId(u.id)}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-medium cursor-pointer hover:opacity-80"
-                                  style={{ color: 'var(--ar-danger)' }}
-                                  aria-label={isAr ? `حذف ${u.name}` : `Remove ${u.name}`}
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                  <span>{isAr ? 'حذف' : 'Remove'}</span>
-                                </button>
-                              )
-                            ) : (
-                              <span className="text-[11px]" style={{ color: 'var(--ar-text-muted)' }}>
-                                {isAr ? 'محمي' : 'Protected'}
-                              </span>
-                            )}
-                          </td>
-                        )}
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        );
-      })()}
+      {tab === 'team' && (
+        <TeamManagementPanel
+          currentUser={currentUser || null}
+          tenant={tenant}
+          users={users}
+          lang={lang}
+          onToast={onToast}
+          onDeleteUser={onDeleteUser}
+          onReloadWorkspace={onReloadWorkspace}
+        />
+      )}
 
       {tab === 'schema' && (
         <div className="space-y-6">

@@ -9,6 +9,7 @@ import type {
   AppStoreData,
   AuditLog,
   AuthBootstrapRecord,
+  AuthIdentityRecord,
   AuthSessionRecord,
   AuthUserRecord,
   Contact,
@@ -30,6 +31,7 @@ import type {
   Task,
   TeamUser,
   Tenant,
+  UserInvitationRecord,
   WhatsAppSession,
   Workflow,
   WorkflowExecution,
@@ -87,6 +89,170 @@ export function resetPostgresPersistSkipCache(): void {
   persistedTableHashes.clear();
 }
 
+function mapAuthUserRow(u: typeof schema.authUsers.$inferSelect): AuthUserRecord {
+  return {
+    id: u.id,
+    email: u.email,
+    name: u.name,
+    passwordHash: u.passwordHash,
+    passwordSalt: u.passwordSalt,
+    passwordSet: u.passwordSet,
+    ...(u.firebaseUid ? { firebaseUid: u.firebaseUid } : {}),
+    ...(u.phone ? { phone: u.phone } : {}),
+    phoneVerified: u.phoneVerified,
+    role: u.role as AuthUserRecord['role'],
+    actorRole: u.actorRole as AuthUserRecord['actorRole'],
+    tenantId: u.tenantId,
+    allowedTenantIds: (u.allowedTenantIdsJson || []) as string[],
+    platformScope: u.platformScope as AuthUserRecord['platformScope'],
+    ...(u.subOwnerId ? { subOwnerId: u.subOwnerId } : {}),
+    ...(u.teamUserId ? { teamUserId: u.teamUserId } : {}),
+    ...(u.avatarUrl ? { avatarUrl: u.avatarUrl } : {}),
+    status: u.status as AuthUserRecord['status'],
+    ...(u.activatedAt ? { activatedAt: u.activatedAt } : {}),
+    ...(u.lastLoginAt ? { lastLoginAt: u.lastLoginAt } : {}),
+    createdAt: u.createdAt,
+    updatedAt: u.updatedAt,
+  };
+}
+
+function mapAuthSessionRow(s: typeof schema.authSessions.$inferSelect): AuthSessionRecord {
+  return {
+    id: s.id,
+    userId: s.userId,
+    tokenHash: s.tokenHash,
+    activeTenantId: s.activeTenantId,
+    role: s.role as AuthSessionRecord['role'],
+    actorRole: s.actorRole as AuthSessionRecord['actorRole'],
+    createdAt: s.createdAt,
+    expiresAt: s.expiresAt,
+    ...(s.revokedAt ? { revokedAt: s.revokedAt } : {}),
+    ...(s.lastUsedAt ? { lastUsedAt: s.lastUsedAt } : {}),
+  };
+}
+
+function authUserFingerprint(u: AuthUserRecord): string {
+  return hashRow({
+    id: u.id,
+    email: u.email,
+    name: u.name,
+    passwordHash: u.passwordHash,
+    passwordSalt: u.passwordSalt,
+    passwordSet: u.passwordSet ?? Boolean(u.passwordHash && u.passwordSalt),
+    firebaseUid: u.firebaseUid ?? null,
+    phone: u.phone ?? null,
+    phoneVerified: Boolean(u.phoneVerified),
+    role: u.role,
+    actorRole: u.actorRole,
+    tenantId: u.tenantId,
+    allowedTenantIds: u.allowedTenantIds || [],
+    platformScope: u.platformScope,
+    subOwnerId: u.subOwnerId ?? null,
+    teamUserId: u.teamUserId ?? null,
+    avatarUrl: u.avatarUrl ?? null,
+    status: u.status,
+    activatedAt: u.activatedAt ?? null,
+    lastLoginAt: u.lastLoginAt ?? null,
+    createdAt: u.createdAt,
+    updatedAt: u.updatedAt,
+  });
+}
+
+function authSessionFingerprint(s: AuthSessionRecord): string {
+  return hashRow({
+    id: s.id,
+    userId: s.userId,
+    tokenHash: s.tokenHash,
+    activeTenantId: s.activeTenantId,
+    role: s.role,
+    actorRole: s.actorRole,
+    createdAt: s.createdAt,
+    expiresAt: s.expiresAt,
+    revokedAt: s.revokedAt ?? null,
+    lastUsedAt: s.lastUsedAt ?? null,
+  });
+}
+
+/**
+ * Updates the cached DB fingerprint for a single auth user row after refreshing it
+ * directly from PostgreSQL, so subsequent routine saves do not re-upsert it.
+ */
+export function markAuthUserHashFromPostgres(user: AuthUserRecord): void {
+  let map = persistedTableHashes.get('auth_users');
+  if (!map) {
+    map = new Map<string, string>();
+    persistedTableHashes.set('auth_users', map);
+  }
+  map.set(user.id, authUserFingerprint(user));
+}
+
+/**
+ * Fetches the authoritative auth_users row directly from PostgreSQL by normalized email.
+ * Ensures out-of-band SQL password/status/role updates take effect immediately on login.
+ */
+export async function loadAuthUserByEmailFromPostgres(email: string): Promise<AuthUserRecord | null> {
+  const emailNorm = email.trim().toLowerCase();
+  if (!emailNorm) return null;
+  try {
+    const rows = await db
+      .select()
+      .from(schema.authUsers)
+      .where(sql`lower(btrim(${schema.authUsers.email})) = ${emailNorm}`);
+    if (rows.length === 0) return null;
+    const mapped = rows.map(mapAuthUserRow);
+    return (
+      mapped.find((u) => u.status === 'active' && u.platformScope === 'platform' && u.actorRole === 'owner') ||
+      mapped.find((u) => u.status === 'active') ||
+      mapped[0]
+    );
+  } catch (err) {
+    throw sanitizeDbError('load_auth_user_by_email', err);
+  }
+}
+
+export async function loadAuthUserByIdFromPostgres(userId: string): Promise<AuthUserRecord | null> {
+  if (!userId) return null;
+  try {
+    const rows = await db
+      .select()
+      .from(schema.authUsers)
+      .where(eq(schema.authUsers.id, userId))
+      .limit(1);
+    return rows[0] ? mapAuthUserRow(rows[0]) : null;
+  } catch (err) {
+    throw sanitizeDbError('load_auth_user_by_id', err);
+  }
+}
+
+export async function loadAuthUserByGoogleUidFromPostgres(uid: string): Promise<AuthUserRecord | null> {
+  if (!uid) return null;
+  try {
+    const rows = await db
+      .select()
+      .from(schema.authUsers)
+      .where(eq(schema.authUsers.firebaseUid, uid))
+      .limit(1);
+    return rows[0] ? mapAuthUserRow(rows[0]) : null;
+  } catch (err) {
+    throw sanitizeDbError('load_auth_user_by_google_uid', err);
+  }
+}
+
+export async function loadAuthUserByVerifiedPhoneFromPostgres(normalizedPhone: string): Promise<AuthUserRecord | null> {
+  if (!normalizedPhone) return null;
+  try {
+    const rows = await db
+      .select()
+      .from(schema.authUsers)
+      .where(sql`regexp_replace(coalesce(${schema.authUsers.phone}, ''), '[^0-9+]', '', 'g') = ${normalizedPhone}`);
+    if (rows.length === 0) return null;
+    const mapped = rows.map(mapAuthUserRow);
+    return mapped.find((u) => u.phoneVerified && u.status === 'active') || null;
+  } catch (err) {
+    throw sanitizeDbError('load_auth_user_by_phone', err);
+  }
+}
+
 function sanitizeDbError(context: string, err: unknown): Error {
   console.error(`[PostgresStore] ${context}:`, err);
   return new Error(`Database operation failed (${context}). Please try again later.`, { cause: err });
@@ -111,6 +277,124 @@ function canonicalJsonStringify(value: unknown): string {
 
 export function isPostgresConfigured(): boolean {
   return isSqlEnvConfigured();
+}
+
+let authSchemaEnsured = false;
+
+export async function ensureAuthOnboardingSchema(): Promise<void> {
+  if (authSchemaEnsured) return;
+  try {
+    await db.execute(sql`ALTER TABLE auth_users ADD COLUMN IF NOT EXISTS password_set boolean NOT NULL DEFAULT true`);
+    await db.execute(sql`ALTER TABLE auth_users ADD COLUMN IF NOT EXISTS phone text`);
+    await db.execute(sql`ALTER TABLE auth_users ADD COLUMN IF NOT EXISTS phone_verified boolean NOT NULL DEFAULT false`);
+    await db.execute(sql`ALTER TABLE auth_users ADD COLUMN IF NOT EXISTS activated_at text`);
+    await db.execute(sql`ALTER TABLE auth_users ADD COLUMN IF NOT EXISTS last_login_at text`);
+    await db.execute(sql`CREATE INDEX IF NOT EXISTS auth_users_phone_idx ON auth_users (phone)`);
+
+    await db.execute(sql`
+      CREATE TABLE IF NOT EXISTS auth_identities (
+        id text PRIMARY KEY,
+        user_id text NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE,
+        provider text NOT NULL,
+        provider_subject text NOT NULL,
+        provider_email text NOT NULL,
+        email_verified boolean NOT NULL DEFAULT false,
+        linked_at text NOT NULL,
+        last_used_at text
+      )
+    `);
+    await db.execute(sql`CREATE UNIQUE INDEX IF NOT EXISTS auth_identities_provider_subject_uidx ON auth_identities (provider, provider_subject)`);
+    await db.execute(sql`CREATE UNIQUE INDEX IF NOT EXISTS auth_identities_user_provider_uidx ON auth_identities (user_id, provider)`);
+    await db.execute(sql`CREATE INDEX IF NOT EXISTS auth_identities_user_idx ON auth_identities (user_id)`);
+
+    await db.execute(sql`
+      CREATE TABLE IF NOT EXISTS user_invitations (
+        id text PRIMARY KEY,
+        user_id text NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE,
+        tenant_id text NOT NULL,
+        email text NOT NULL,
+        token_hash text NOT NULL,
+        status text NOT NULL,
+        expires_at text NOT NULL,
+        created_by_user_id text NOT NULL,
+        created_by_name text NOT NULL,
+        sent_via text NOT NULL DEFAULT 'none',
+        delivery_status text NOT NULL DEFAULT 'not_configured',
+        created_at text NOT NULL,
+        last_sent_at text,
+        accepted_at text,
+        revoked_at text
+      )
+    `);
+    await db.execute(sql`CREATE UNIQUE INDEX IF NOT EXISTS user_invitations_token_hash_uidx ON user_invitations (token_hash)`);
+    await db.execute(sql`CREATE INDEX IF NOT EXISTS user_invitations_user_idx ON user_invitations (user_id)`);
+    await db.execute(sql`CREATE INDEX IF NOT EXISTS user_invitations_email_idx ON user_invitations (email)`);
+    await db.execute(sql`CREATE INDEX IF NOT EXISTS user_invitations_tenant_idx ON user_invitations (tenant_id)`);
+
+    await db.execute(sql`
+      CREATE TABLE IF NOT EXISTS password_recovery_codes (
+        id text PRIMARY KEY,
+        user_id text NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE,
+        channel text NOT NULL,
+        destination_hash text NOT NULL,
+        code_hash text NOT NULL,
+        code_salt text NOT NULL,
+        attempts integer NOT NULL DEFAULT 0,
+        max_attempts integer NOT NULL DEFAULT 5,
+        status text NOT NULL,
+        reset_token_hash text,
+        expires_at text NOT NULL,
+        reset_expires_at text,
+        created_at text NOT NULL,
+        consumed_at text,
+        ip_address text
+      )
+    `);
+    await db.execute(sql`CREATE INDEX IF NOT EXISTS password_recovery_user_idx ON password_recovery_codes (user_id)`);
+    await db.execute(sql`CREATE INDEX IF NOT EXISTS password_recovery_dest_idx ON password_recovery_codes (destination_hash)`);
+    await db.execute(sql`CREATE UNIQUE INDEX IF NOT EXISTS password_recovery_reset_token_uidx ON password_recovery_codes (reset_token_hash)`);
+
+    await db.execute(sql`
+      CREATE TABLE IF NOT EXISTS phone_verification_codes (
+        id text PRIMARY KEY,
+        user_id text NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE,
+        phone text NOT NULL,
+        code_hash text NOT NULL,
+        code_salt text NOT NULL,
+        attempts integer NOT NULL DEFAULT 0,
+        max_attempts integer NOT NULL DEFAULT 5,
+        status text NOT NULL,
+        expires_at text NOT NULL,
+        created_at text NOT NULL,
+        verified_at text
+      )
+    `);
+    await db.execute(sql`CREATE INDEX IF NOT EXISTS phone_verification_user_idx ON phone_verification_codes (user_id)`);
+
+    await db.execute(sql`
+      INSERT INTO auth_identities (id, user_id, provider, provider_subject, provider_email, email_verified, linked_at)
+      SELECT
+        'ident_pw_' || id,
+        id,
+        'password',
+        id,
+        lower(btrim(email)),
+        true,
+        COALESCE(created_at, now()::text)
+      FROM auth_users
+      WHERE password_hash <> '' AND password_salt <> ''
+      ON CONFLICT (user_id, provider) DO NOTHING
+    `);
+    await db.execute(sql`
+      UPDATE auth_users
+      SET activated_at = COALESCE(activated_at, created_at)
+      WHERE status = 'active' AND activated_at IS NULL
+    `);
+
+    authSchemaEnsured = true;
+  } catch (err) {
+    throw sanitizeDbError('ensure_auth_onboarding_schema', err);
+  }
 }
 
 export async function checkPostgresHealth(): Promise<{
@@ -195,6 +479,8 @@ export async function getPostgresRecordCounts(): Promise<Record<string, number>>
 }
 
 export async function loadAppStoreFromPostgres(): Promise<AppStoreData | null> {
+  // Ensure additive auth onboarding columns/tables exist before selecting
+  await ensureAuthOnboardingSchema();
   // A fresh load makes the database the source of truth again; drop any cached
   // row fingerprints so the next persist performs a full reconciliation.
   persistedTableHashes.clear();
@@ -206,6 +492,8 @@ export async function loadAppStoreFromPostgres(): Promise<AppStoreData | null> {
       subOwnerRows,
       accountAdminRows,
       authUserRows,
+      authIdentityRows,
+      userInvitationRows,
       authSessionRows,
       teamUserRows,
       waSessionRows,
@@ -238,6 +526,8 @@ export async function loadAppStoreFromPostgres(): Promise<AppStoreData | null> {
       db.select().from(schema.subOwners),
       db.select().from(schema.accountAdmins),
       db.select().from(schema.authUsers),
+      db.select().from(schema.authIdentities),
+      db.select().from(schema.userInvitations),
       db.select().from(schema.authSessions),
       db.select().from(schema.teamUsers),
       db.select().from(schema.whatsappSessions),
@@ -376,40 +666,51 @@ export async function loadAppStoreFromPostgres(): Promise<AppStoreData | null> {
           createdAt: a.createdAt,
         })
       ),
-      authUsers: authUserRows.map(
-        (u): AuthUserRecord => ({
-          id: u.id,
-          email: u.email,
-          name: u.name,
-          passwordHash: u.passwordHash,
-          passwordSalt: u.passwordSalt,
-          role: u.role as AuthUserRecord['role'],
-          actorRole: u.actorRole as AuthUserRecord['actorRole'],
-          tenantId: u.tenantId,
-          allowedTenantIds: (u.allowedTenantIdsJson || []) as string[],
-          platformScope: u.platformScope as AuthUserRecord['platformScope'],
-          ...(u.subOwnerId ? { subOwnerId: u.subOwnerId } : {}),
-          ...(u.teamUserId ? { teamUserId: u.teamUserId } : {}),
-          ...(u.avatarUrl ? { avatarUrl: u.avatarUrl } : {}),
-          status: u.status as AuthUserRecord['status'],
-          createdAt: u.createdAt,
-          updatedAt: u.updatedAt,
+      authUsers: (() => {
+        const mappedUsers = authUserRows.map(mapAuthUserRow);
+        const userHashes = new Map<string, string>();
+        for (const u of mappedUsers) userHashes.set(u.id, authUserFingerprint(u));
+        persistedTableHashes.set('auth_users', userHashes);
+        return mappedUsers;
+      })(),
+      authIdentities: authIdentityRows.map(
+        (i): AuthIdentityRecord => ({
+          id: i.id,
+          userId: i.userId,
+          provider: i.provider as AuthIdentityRecord['provider'],
+          providerSubject: i.providerSubject,
+          providerEmail: i.providerEmail,
+          emailVerified: i.emailVerified,
+          linkedAt: i.linkedAt,
+          ...(i.lastUsedAt ? { lastUsedAt: i.lastUsedAt } : {}),
         })
       ),
-      authSessions: authSessionRows.map(
-        (s): AuthSessionRecord => ({
-          id: s.id,
-          userId: s.userId,
-          tokenHash: s.tokenHash,
-          activeTenantId: s.activeTenantId,
-          role: s.role as AuthSessionRecord['role'],
-          actorRole: s.actorRole as AuthSessionRecord['actorRole'],
-          createdAt: s.createdAt,
-          expiresAt: s.expiresAt,
-          ...(s.revokedAt ? { revokedAt: s.revokedAt } : {}),
-          ...(s.lastUsedAt ? { lastUsedAt: s.lastUsedAt } : {}),
+      userInvitations: userInvitationRows.map(
+        (inv): UserInvitationRecord => ({
+          id: inv.id,
+          userId: inv.userId,
+          tenantId: inv.tenantId,
+          email: inv.email,
+          tokenHash: inv.tokenHash,
+          status: inv.status as UserInvitationRecord['status'],
+          expiresAt: inv.expiresAt,
+          createdByUserId: inv.createdByUserId,
+          createdByName: inv.createdByName,
+          sentVia: inv.sentVia as UserInvitationRecord['sentVia'],
+          deliveryStatus: inv.deliveryStatus as UserInvitationRecord['deliveryStatus'],
+          createdAt: inv.createdAt,
+          ...(inv.lastSentAt ? { lastSentAt: inv.lastSentAt } : {}),
+          ...(inv.acceptedAt ? { acceptedAt: inv.acceptedAt } : {}),
+          ...(inv.revokedAt ? { revokedAt: inv.revokedAt } : {}),
         })
       ),
+      authSessions: (() => {
+        const mappedSessions = authSessionRows.map(mapAuthSessionRow);
+        const sessionHashes = new Map<string, string>();
+        for (const s of mappedSessions) sessionHashes.set(s.id, authSessionFingerprint(s));
+        persistedTableHashes.set('auth_sessions', sessionHashes);
+        return mappedSessions;
+      })(),
       users: teamUserRows.map(
         (u): TeamUser => ({
           id: u.id,
@@ -781,6 +1082,7 @@ export async function loadAppStoreFromPostgres(): Promise<AppStoreData | null> {
  * Never truncates tables; deletes only child rows explicitly absent from the current snapshot.
  */
 export async function saveAppStoreToPostgres(store: AppStoreData): Promise<void> {
+  await ensureAuthOnboardingSchema();
   const nowIso = new Date().toISOString();
   const committedHashes: Array<[string, Map<string, string>]> = [];
   const recordCommittedHashes = (table: string, hashes: Map<string, string>) => {
@@ -1012,9 +1314,19 @@ export async function saveAppStoreToPostgres(store: AppStoreData): Promise<void>
         await tx.delete(schema.accountAdmins);
       }
 
-      // 4. Auth Users & Auth Sessions (preserves exact passwordHash, passwordSalt, IDs, revocation states)
-      const authUsersList = store.authUsers || [];
+      // 4. Auth Users & Auth Sessions (fingerprint-tracked so routine saves never clobber
+      // out-of-band SQL password updates or session revocations in PostgreSQL).
+      const { rows: authUsersList, hasDuplicates: authUsersHasDupes } = dedupeRowsById(store.authUsers || []);
+      const prevAuthUserHashes = persistedTableHashes.get('auth_users');
+      const nextAuthUserHashes = new Map<string, string>();
+      const authUsersToDelete: string[] = [];
+
       for (const u of authUsersList) {
+        const fp = authUserFingerprint(u);
+        nextAuthUserHashes.set(u.id, fp);
+        if (prevAuthUserHashes && !authUsersHasDupes && prevAuthUserHashes.get(u.id) === fp) {
+          continue;
+        }
         await tx
           .insert(schema.authUsers)
           .values({
@@ -1023,6 +1335,10 @@ export async function saveAppStoreToPostgres(store: AppStoreData): Promise<void>
             name: u.name,
             passwordHash: u.passwordHash,
             passwordSalt: u.passwordSalt,
+            passwordSet: u.passwordSet ?? Boolean(u.passwordHash && u.passwordSalt),
+            firebaseUid: u.firebaseUid ?? null,
+            phone: u.phone ?? null,
+            phoneVerified: Boolean(u.phoneVerified),
             role: u.role,
             actorRole: u.actorRole,
             tenantId: u.tenantId,
@@ -1032,6 +1348,8 @@ export async function saveAppStoreToPostgres(store: AppStoreData): Promise<void>
             teamUserId: u.teamUserId ?? null,
             avatarUrl: u.avatarUrl ?? null,
             status: u.status,
+            activatedAt: u.activatedAt ?? null,
+            lastLoginAt: u.lastLoginAt ?? null,
             createdAt: u.createdAt,
             updatedAt: u.updatedAt,
           })
@@ -1042,6 +1360,10 @@ export async function saveAppStoreToPostgres(store: AppStoreData): Promise<void>
               name: u.name,
               passwordHash: u.passwordHash,
               passwordSalt: u.passwordSalt,
+              passwordSet: u.passwordSet ?? Boolean(u.passwordHash && u.passwordSalt),
+              firebaseUid: u.firebaseUid ?? null,
+              phone: u.phone ?? null,
+              phoneVerified: Boolean(u.phoneVerified),
               role: u.role,
               actorRole: u.actorRole,
               tenantId: u.tenantId,
@@ -1051,13 +1373,29 @@ export async function saveAppStoreToPostgres(store: AppStoreData): Promise<void>
               teamUserId: u.teamUserId ?? null,
               avatarUrl: u.avatarUrl ?? null,
               status: u.status,
+              activatedAt: u.activatedAt ?? null,
+              lastLoginAt: u.lastLoginAt ?? null,
               updatedAt: u.updatedAt,
             },
           });
       }
+      if (prevAuthUserHashes && !authUsersHasDupes) {
+        for (const prevId of prevAuthUserHashes.keys()) {
+          if (!nextAuthUserHashes.has(prevId)) authUsersToDelete.push(prevId);
+        }
+      }
+      recordCommittedHashes('auth_users', nextAuthUserHashes);
 
-      const authSessionsList = store.authSessions || [];
+      const { rows: authSessionsList, hasDuplicates: authSessionsHasDupes } = dedupeRowsById(store.authSessions || []);
+      const prevAuthSessionHashes = persistedTableHashes.get('auth_sessions');
+      const nextAuthSessionHashes = new Map<string, string>();
+
       for (const s of authSessionsList) {
+        const fp = authSessionFingerprint(s);
+        nextAuthSessionHashes.set(s.id, fp);
+        if (prevAuthSessionHashes && !authSessionsHasDupes && prevAuthSessionHashes.get(s.id) === fp) {
+          continue;
+        }
         await tx
           .insert(schema.authSessions)
           .values({
@@ -1084,16 +1422,33 @@ export async function saveAppStoreToPostgres(store: AppStoreData): Promise<void>
             },
           });
       }
-      if (authSessionsList.length > 0) {
+      if (prevAuthSessionHashes && !authSessionsHasDupes) {
+        const removedSessionIds: string[] = [];
+        for (const prevId of prevAuthSessionHashes.keys()) {
+          if (!nextAuthSessionHashes.has(prevId)) removedSessionIds.push(prevId);
+        }
+        for (let i = 0; i < removedSessionIds.length; i += CHUNKED_ID_QUERY_SIZE) {
+          await tx
+            .delete(schema.authSessions)
+            .where(inArray(schema.authSessions.id, removedSessionIds.slice(i, i + CHUNKED_ID_QUERY_SIZE)));
+        }
+      } else if (authSessionsList.length > 0) {
         await tx
           .delete(schema.authSessions)
           .where(notInArray(schema.authSessions.id, authSessionsList.map((x) => x.id)));
       } else {
         await tx.delete(schema.authSessions);
       }
+      recordCommittedHashes('auth_sessions', nextAuthSessionHashes);
 
-      // Now safe to delete removed authUsers (none removed in normal ops)
-      if (authUsersList.length > 0) {
+      // Now safe to delete removed authUsers (only IDs previously tracked in memory when incremental cache exists)
+      if (prevAuthUserHashes && !authUsersHasDupes) {
+        for (let i = 0; i < authUsersToDelete.length; i += CHUNKED_ID_QUERY_SIZE) {
+          await tx
+            .delete(schema.authUsers)
+            .where(inArray(schema.authUsers.id, authUsersToDelete.slice(i, i + CHUNKED_ID_QUERY_SIZE)));
+        }
+      } else if (authUsersList.length > 0) {
         await tx.delete(schema.authUsers).where(notInArray(schema.authUsers.id, authUsersList.map((x) => x.id)));
       }
 
