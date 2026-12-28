@@ -161,3 +161,34 @@ export async function authFetch(input: string, init: RequestInit = {}): Promise<
   }
   return fetch(input, { ...init, headers });
 }
+
+export function formatGoogleAuthError(err: unknown, lang: 'en' | 'ar'): string {
+  const isAr = lang === 'ar';
+  const code = (err as { code?: string } | null)?.code || '';
+  const rawMessage = err instanceof Error ? err.message : '';
+  const host = typeof window !== 'undefined' ? window.location.hostname : '';
+
+  if (code === 'auth/unauthorized-domain' || rawMessage.includes('auth/unauthorized-domain')) {
+    return isAr
+      ? `النطاق الحالي (${host || 'هذا النطاق'}) غير مضاف في النطاقات المصرح بها في Firebase. افتح Firebase Console → Authentication → Settings → Authorized domains وأضف: ${host}`
+      : `Current domain (${host || 'this domain'}) is not authorized in Firebase Authentication. Add "${host}" under Firebase Console → Authentication → Settings → Authorized domains.`;
+  }
+  if (code === 'auth/operation-not-allowed' || rawMessage.includes('auth/operation-not-allowed')) {
+    return isAr
+      ? 'تسجيل الدخول عبر Google غير مفعّل في Firebase Console → Authentication → Sign-in method.'
+      : 'Google sign-in provider is not enabled in Firebase Console → Authentication → Sign-in method.';
+  }
+  if (code === 'auth/popup-blocked' || rawMessage.includes('auth/popup-blocked')) {
+    return isAr
+      ? 'قام المتصفح بحظر نافذة تسجيل الدخول عبر Google. اسمح بالنوافذ المنبثقة (Popups) لهذا الموقع وأعد المحاولة.'
+      : 'The browser blocked the Google sign-in popup. Allow popups for this site and try again.';
+  }
+  if (code === 'auth/network-request-failed' || rawMessage.includes('auth/network-request-failed')) {
+    return isAr
+      ? 'تعذر الاتصال بخدمة Google للمصادقة. تحقق من اتصال الإنترنت وأعد المحاولة.'
+      : 'Network error while contacting Google authentication. Check your connection and try again.';
+  }
+  if (rawMessage) return rawMessage;
+  return isAr ? 'تعذر تسجيل الدخول عبر Google.' : 'Unable to sign in with Google.';
+}
+

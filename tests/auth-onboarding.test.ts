@@ -5,7 +5,7 @@ import test from 'node:test';
 import { createAuthRateLimiter, hashPassword } from '../server/auth.ts';
 import { createCrmApp } from '../server/createApp.ts';
 import { createSeedData } from '../server/seed.ts';
-import type { EmailMessage, SmsMessage } from '../server/authDelivery.ts';
+import { getEmailProviderStatus, resolveSmtpConfig, type EmailMessage, type SmsMessage } from '../server/authDelivery.ts';
 import type { VerifiedGoogleIdentity } from '../server/googleIdentity.ts';
 import type { AppStoreData, AuthUserRecord } from '../src/types.ts';
 
@@ -615,3 +615,89 @@ test('password recovery anti-enumeration, OTP attempt limit, SMS phone verificat
     await ctx.close();
   }
 });
+
+test('SMTP provider detection supports Namecheap/Hetzner config, rejects half-configured creds, and protects /settings/email/test', async () => {
+  const savedEnv = {
+    RESEND_API_KEY: process.env.RESEND_API_KEY,
+    SENDGRID_API_KEY: process.env.SENDGRID_API_KEY,
+    AUTH_EMAIL_WEBHOOK_URL: process.env.AUTH_EMAIL_WEBHOOK_URL,
+    AUTH_EMAIL_FROM: process.env.AUTH_EMAIL_FROM,
+    SMTP_HOST: process.env.SMTP_HOST,
+    SMTP_PORT: process.env.SMTP_PORT,
+    SMTP_SECURE: process.env.SMTP_SECURE,
+    SMTP_USER: process.env.SMTP_USER,
+    SMTP_PASS: process.env.SMTP_PASS,
+    SMTP_FROM: process.env.SMTP_FROM,
+  };
+
+  try {
+    delete process.env.RESEND_API_KEY;
+    delete process.env.SENDGRID_API_KEY;
+    delete process.env.AUTH_EMAIL_WEBHOOK_URL;
+    delete process.env.AUTH_EMAIL_FROM;
+    delete process.env.SMTP_FROM;
+
+    // 1. Complete Namecheap Private Email SMTP configuration with SMTP_USER email fallback
+    process.env.SMTP_HOST = 'mail.privateemail.com';
+    process.env.SMTP_PORT = '587';
+    delete process.env.SMTP_SECURE;
+    process.env.SMTP_USER = 'noreply@example-domain.com';
+    process.env.SMTP_PASS = 'mailbox-app-secret';
+
+    const statusOk = getEmailProviderStatus();
+    assert.equal(statusOk.configured, true);
+    assert.equal(statusOk.provider, 'smtp');
+
+    const cfg = resolveSmtpConfig();
+    assert.ok(cfg);
+    assert.equal(cfg.host, 'mail.privateemail.com');
+    assert.equal(cfg.port, 587);
+    assert.equal(cfg.secure, false);
+    assert.equal(cfg.from, 'noreply@example-domain.com');
+
+    // 2. Port 465 auto-enables TLS secure mode
+    process.env.SMTP_PORT = '465';
+    const cfg465 = resolveSmtpConfig();
+    assert.ok(cfg465);
+    assert.equal(cfg465.secure, true);
+
+    // 3. Half-configured credentials (SMTP_USER without SMTP_PASS) must be rejected
+    delete process.env.SMTP_PASS;
+    const statusPartial = getEmailProviderStatus();
+    assert.equal(statusPartial.configured, false);
+    assert.equal(statusPartial.provider, 'none');
+
+    // 4. Unauthenticated requests to /api/v1/settings/email/test are rejected
+    delete process.env.SMTP_HOST;
+    delete process.env.SMTP_USER;
+    const ctx = await setupTestHarness();
+    try {
+      const unauthTest = await ctx.req('POST', '/api/v1/settings/email/test', { sendTest: false });
+      assert.equal(unauthTest.status, 401);
+
+      const ownerLogin = await ctx.req('POST', '/api/v1/auth/login', {
+        email: 'owner@marka.test',
+        password: 'RootOwnerPass!2026',
+      });
+      const ownerToken: string = ownerLogin.json.token;
+
+      const unconfiguredRes = await ctx.req(
+        'POST',
+        '/api/v1/settings/email/test',
+        { sendTest: false },
+        ownerToken
+      );
+      assert.equal(unconfiguredRes.status, 400);
+      assert.equal(unconfiguredRes.json.configured, false);
+      assert.equal(unconfiguredRes.json.provider, 'none');
+    } finally {
+      await ctx.close();
+    }
+  } finally {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+

@@ -98,7 +98,7 @@ export interface AuthSessionPayload {
 export interface AuthProvidersStatus {
   googleSignInEnabled: boolean;
   emailDeliveryConfigured: boolean;
-  emailProvider: 'resend' | 'sendgrid' | 'webhook' | 'none';
+  emailProvider: 'resend' | 'sendgrid' | 'smtp' | 'webhook' | 'none';
   smsDeliveryConfigured: boolean;
   smsProvider: 'twilio' | 'none';
   invitationTtlHours: number;
@@ -119,7 +119,7 @@ export interface InvitationInspectPayload {
 export interface DeliveryFeedback {
   delivered: boolean;
   status: 'sent' | 'not_configured' | 'failed';
-  provider: 'resend' | 'sendgrid' | 'webhook' | 'twilio' | 'none';
+  provider: 'resend' | 'sendgrid' | 'smtp' | 'webhook' | 'twilio' | 'none';
   reason?: string;
 }
 

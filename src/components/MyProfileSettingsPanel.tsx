@@ -21,7 +21,7 @@ import {
 } from 'lucide-react';
 import type { AuthProviderType, AuthenticatedContext, HierarchyRole, RoleName, Tenant } from '../types.ts';
 import { api } from '../lib/api.ts';
-import { signInWithGoogleIdentity } from '../lib/firebase.ts';
+import { formatGoogleAuthError, signInWithGoogleIdentity } from '../lib/firebase.ts';
 import type { Lang } from '../lib/i18n.ts';
 import { Avatar } from './Avatar.tsx';
 
@@ -189,7 +189,7 @@ export function MyProfileSettingsPanel({
       if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
         return;
       }
-      onToast(err instanceof Error ? err.message : 'Failed to link Google account.', 'err');
+      onToast(formatGoogleAuthError(err, lang), 'err');
     } finally {
       setLinkingGoogle(false);
     }

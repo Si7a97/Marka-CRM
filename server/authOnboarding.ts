@@ -37,6 +37,7 @@ import {
   getSmsProviderStatus,
   sendAuthEmail,
   sendAuthSms,
+  verifyEmailTransport,
   type DeliveryResult,
   type EmailMessage,
   type SmsMessage,
@@ -120,7 +121,7 @@ function verifyOtpCode(code: string, codeHash: string, codeSalt: string): boolea
 }
 
 function resolveAppOrigin(req: Request): string {
-  const configured = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  const configured = (process.env.APP_URL || process.env.PUBLIC_APP_URL || '').trim().replace(/\/+$/, '');
   if (configured && /^https?:\/\//i.test(configured)) {
     return configured;
   }
@@ -2237,4 +2238,44 @@ export function registerAuthOnboardingRoutes(app: Express, deps: AuthOnboardingD
       authProviders: getUserAuthProviders(store, user.id),
     });
   });
+
+  app.post(
+    '/api/v1/settings/email/test',
+    authService.requireAuth,
+    authService.requirePermission('settings:manage'),
+    async (req, res) => {
+      const auth = req.auth!;
+      const { sendTest } = (req.body || {}) as { sendTest?: boolean };
+      const verification = await verifyEmailTransport();
+      if (!verification.ok || !sendTest) {
+        return res.status(verification.configured ? 200 : 400).json({
+          ...verification,
+          testedSend: false,
+        });
+      }
+
+      const delivery = await sendEmail({
+        to: auth.email,
+        subject: 'MARKA CRM — SMTP / Email Delivery Test',
+        text: `This is a configuration verification message sent to ${auth.email} via ${verification.provider}.`,
+        html: `<div style="font-family:Arial,sans-serif;max-width:480px;margin:0 auto;color:#1C1B2E;background:#FFFCF4;border:1px solid #D6CBB3;border-radius:10px;padding:24px;"><h2 style="margin:0 0 10px;font-size:18px;">Email Delivery Verified</h2><p style="margin:0;font-size:13px;line-height:1.6;">MARKA CRM successfully delivered this test message to <strong>${auth.email}</strong> using provider <strong>${verification.provider}</strong>.</p></div>`,
+      });
+
+      auditLogger(
+        auth.tenantId,
+        auth.name,
+        `Tested email delivery via ${verification.provider} [${delivery.status}]`,
+        'settings_email',
+        auth.id
+      );
+      storeSaver();
+      if (usePostgres()) await flushStore();
+
+      res.status(delivery.delivered ? 200 : 502).json({
+        ...verification,
+        testedSend: true,
+        delivery,
+      });
+    }
+  );
 }

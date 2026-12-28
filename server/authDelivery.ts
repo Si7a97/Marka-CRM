@@ -1,17 +1,28 @@
+import nodemailer from 'nodemailer';
+
 /**
  * Real Email & SMS delivery provider interfaces for MARKA CRM onboarding
  * (invitations, password recovery OTP codes, and phone verification OTP codes).
+ *
+ * Supports:
+ * - Resend API (HTTPS)
+ * - SendGrid API (HTTPS)
+ * - Standard SMTP via nodemailer (Namecheap Private Email, Hetzner Postfix/Mailcow, Brevo, SES, etc.)
+ * - Generic Email Webhook
+ * - Twilio SMS
  *
  * Strictly NO fake delivery, NO hardcoded credentials, and NO production OTP bypass.
  * When a provider is not configured, returns `status: 'not_configured'` honestly.
  */
 
 export type DeliveryStatus = 'sent' | 'not_configured' | 'failed';
+export type EmailProviderName = 'resend' | 'sendgrid' | 'smtp' | 'webhook' | 'none';
+export type DeliveryProviderName = EmailProviderName | 'twilio';
 
 export interface DeliveryResult {
   delivered: boolean;
   status: DeliveryStatus;
-  provider: 'resend' | 'sendgrid' | 'webhook' | 'twilio' | 'none';
+  provider: DeliveryProviderName;
   reason?: string;
 }
 
@@ -27,15 +38,74 @@ export interface SmsMessage {
   body: string;
 }
 
+export function resolveEmailFromAddress(): string {
+  const explicit = (process.env.AUTH_EMAIL_FROM || process.env.SMTP_FROM || '').trim();
+  if (explicit) return explicit;
+  const smtpUser = (process.env.SMTP_USER || '').trim();
+  if (smtpUser && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(smtpUser)) {
+    return smtpUser;
+  }
+  return '';
+}
+
+function formatFromHeader(address: string): string {
+  if (!address || address.includes('<')) return address;
+  const displayName = (process.env.AUTH_EMAIL_FROM_NAME || '').trim();
+  if (!displayName) return address;
+  const safeName = displayName.replace(/[\r\n"<>]/g, '').trim();
+  return safeName ? `"${safeName}" <${address}>` : address;
+}
+
+export interface ResolvedSmtpConfig {
+  host: string;
+  port: number;
+  secure: boolean;
+  user: string;
+  pass: string;
+  from: string;
+  rejectUnauthorized: boolean;
+}
+
+export function resolveSmtpConfig(): ResolvedSmtpConfig | null {
+  const host = (process.env.SMTP_HOST || '').trim();
+  if (!host) return null;
+  const user = (process.env.SMTP_USER || '').trim();
+  const pass = (process.env.SMTP_PASS || '').trim();
+  // Reject half-configured credentials (e.g. username set without password or vice versa)
+  if ((user && !pass) || (!user && pass)) return null;
+
+  const from = resolveEmailFromAddress();
+  if (!from) return null;
+
+  const rawPort = Number((process.env.SMTP_PORT || '').trim());
+  const port = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 587;
+  const rawSecure = (process.env.SMTP_SECURE || '').trim().toLowerCase();
+  const secure =
+    rawSecure === 'true' || rawSecure === '1'
+      ? true
+      : rawSecure === 'false' || rawSecure === '0'
+        ? false
+        : port === 465;
+
+  const rejectUnauthorized =
+    (process.env.SMTP_REJECT_UNAUTHORIZED || '').trim().toLowerCase() !== 'false';
+
+  return { host, port, secure, user, pass, from, rejectUnauthorized };
+}
+
 export function getEmailProviderStatus(): {
   configured: boolean;
-  provider: 'resend' | 'sendgrid' | 'webhook' | 'none';
+  provider: EmailProviderName;
 } {
-  if ((process.env.RESEND_API_KEY || '').trim() && (process.env.AUTH_EMAIL_FROM || '').trim()) {
+  const from = resolveEmailFromAddress();
+  if ((process.env.RESEND_API_KEY || '').trim() && from) {
     return { configured: true, provider: 'resend' };
   }
-  if ((process.env.SENDGRID_API_KEY || '').trim() && (process.env.AUTH_EMAIL_FROM || '').trim()) {
+  if ((process.env.SENDGRID_API_KEY || '').trim() && from) {
     return { configured: true, provider: 'sendgrid' };
+  }
+  if (resolveSmtpConfig()) {
+    return { configured: true, provider: 'smtp' };
   }
   if ((process.env.AUTH_EMAIL_WEBHOOK_URL || '').trim()) {
     return { configured: true, provider: 'webhook' };
@@ -54,6 +124,85 @@ export function getSmsProviderStatus(): {
     return { configured: true, provider: 'twilio' };
   }
   return { configured: false, provider: 'none' };
+}
+
+function createSmtpTransporter(cfg: ResolvedSmtpConfig) {
+  return nodemailer.createTransport({
+    host: cfg.host,
+    port: cfg.port,
+    secure: cfg.secure,
+    ...(cfg.user && cfg.pass ? { auth: { user: cfg.user, pass: cfg.pass } } : {}),
+    connectionTimeout: 10_000,
+    greetingTimeout: 10_000,
+    socketTimeout: 15_000,
+    tls: {
+      rejectUnauthorized: cfg.rejectUnauthorized,
+    },
+  });
+}
+
+function sanitizeMailError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : 'Email delivery failed.';
+  const code = (err as { code?: string; responseCode?: number } | null)?.code;
+  const responseCode = (err as { responseCode?: number } | null)?.responseCode;
+  if (code === 'ETIMEDOUT' || code === 'ECONNREFUSED' || code === 'ENOTFOUND' || code === 'EHOSTUNREACH') {
+    return `SMTP connection error (${code}). Note: Hetzner blocks ports 25/465 by default — prefer port 587 (STARTTLS) or Resend/SendGrid HTTPS API.`;
+  }
+  if (responseCode === 535 || /auth/i.test(raw)) {
+    return 'SMTP authentication failed (535). Verify SMTP_USER, SMTP_PASS, and that AUTH_EMAIL_FROM matches your mailbox.';
+  }
+  return raw.slice(0, 240);
+}
+
+export async function verifyEmailTransport(): Promise<{
+  ok: boolean;
+  configured: boolean;
+  provider: EmailProviderName;
+  fromAddress?: string;
+  reason?: string;
+}> {
+  const status = getEmailProviderStatus();
+  const from = resolveEmailFromAddress() || undefined;
+  if (!status.configured) {
+    return {
+      ok: false,
+      configured: false,
+      provider: 'none',
+      fromAddress: from,
+      reason:
+        'Email delivery is not configured. Configure RESEND_API_KEY + AUTH_EMAIL_FROM, SENDGRID_API_KEY + AUTH_EMAIL_FROM, or SMTP_HOST/SMTP_PORT/SMTP_USER/SMTP_PASS.',
+    };
+  }
+  if (status.provider === 'smtp') {
+    const cfg = resolveSmtpConfig();
+    if (!cfg) {
+      return {
+        ok: false,
+        configured: false,
+        provider: 'none',
+        reason: 'Incomplete SMTP configuration.',
+      };
+    }
+    try {
+      const transporter = createSmtpTransporter(cfg);
+      await transporter.verify();
+      return { ok: true, configured: true, provider: 'smtp', fromAddress: cfg.from };
+    } catch (err) {
+      return {
+        ok: false,
+        configured: true,
+        provider: 'smtp',
+        fromAddress: cfg.from,
+        reason: sanitizeMailError(err),
+      };
+    }
+  }
+  return {
+    ok: true,
+    configured: true,
+    provider: status.provider,
+    fromAddress: from,
+  };
 }
 
 function isAllowedWebhookUrl(raw: string): boolean {
@@ -86,11 +235,12 @@ export async function sendAuthEmail(message: EmailMessage): Promise<DeliveryResu
       status: 'not_configured',
       provider: 'none',
       reason:
-        'Email delivery provider is not configured. Configure RESEND_API_KEY + AUTH_EMAIL_FROM, SENDGRID_API_KEY + AUTH_EMAIL_FROM, or AUTH_EMAIL_WEBHOOK_URL.',
+        'Email delivery provider is not configured. Configure RESEND_API_KEY + AUTH_EMAIL_FROM, SENDGRID_API_KEY + AUTH_EMAIL_FROM, SMTP_HOST + SMTP_USER + SMTP_PASS, or AUTH_EMAIL_WEBHOOK_URL.',
     };
   }
 
-  const from = (process.env.AUTH_EMAIL_FROM || '').trim();
+  const rawFrom = resolveEmailFromAddress();
+  const formattedFrom = formatFromHeader(rawFrom);
   try {
     if (status.provider === 'resend') {
       const apiKey = (process.env.RESEND_API_KEY || '').trim();
@@ -101,7 +251,7 @@ export async function sendAuthEmail(message: EmailMessage): Promise<DeliveryResu
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          from,
+          from: formattedFrom,
           to: [message.to],
           subject: message.subject,
           text: message.text,
@@ -129,7 +279,12 @@ export async function sendAuthEmail(message: EmailMessage): Promise<DeliveryResu
         },
         body: JSON.stringify({
           personalizations: [{ to: [{ email: message.to }] }],
-          from: { email: from },
+          from: {
+            email: rawFrom,
+            ...((process.env.AUTH_EMAIL_FROM_NAME || '').trim()
+              ? { name: (process.env.AUTH_EMAIL_FROM_NAME || '').trim() }
+              : {}),
+          },
           subject: message.subject,
           content: [
             { type: 'text/plain', value: message.text },
@@ -148,6 +303,27 @@ export async function sendAuthEmail(message: EmailMessage): Promise<DeliveryResu
       return { delivered: true, status: 'sent', provider: 'sendgrid' };
     }
 
+    if (status.provider === 'smtp') {
+      const smtpCfg = resolveSmtpConfig();
+      if (!smtpCfg) {
+        return {
+          delivered: false,
+          status: 'not_configured',
+          provider: 'none',
+          reason: 'SMTP configuration is incomplete.',
+        };
+      }
+      const transporter = createSmtpTransporter(smtpCfg);
+      await transporter.sendMail({
+        from: formatFromHeader(smtpCfg.from),
+        to: message.to,
+        subject: message.subject,
+        text: message.text,
+        html: message.html,
+      });
+      return { delivered: true, status: 'sent', provider: 'smtp' };
+    }
+
     if (status.provider === 'webhook') {
       const url = (process.env.AUTH_EMAIL_WEBHOOK_URL || '').trim();
       if (!isAllowedWebhookUrl(url)) {
@@ -164,7 +340,7 @@ export async function sendAuthEmail(message: EmailMessage): Promise<DeliveryResu
       const res = await fetch(url, {
         method: 'POST',
         headers,
-        body: JSON.stringify({ from: from || undefined, ...message }),
+        body: JSON.stringify({ from: rawFrom || undefined, ...message }),
       });
       if (!res.ok) {
         return {
@@ -181,7 +357,7 @@ export async function sendAuthEmail(message: EmailMessage): Promise<DeliveryResu
       delivered: false,
       status: 'failed',
       provider: status.provider,
-      reason: err instanceof Error ? err.message : 'Email delivery failed.',
+      reason: status.provider === 'smtp' ? sanitizeMailError(err) : err instanceof Error ? err.message : 'Email delivery failed.',
     };
   }
 

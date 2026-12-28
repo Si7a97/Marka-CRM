@@ -22,7 +22,7 @@ import {
   type AuthSessionPayload,
   type InvitationInspectPayload,
 } from '../lib/api.ts';
-import { signInWithGoogleIdentity } from '../lib/firebase.ts';
+import { formatGoogleAuthError, signInWithGoogleIdentity } from '../lib/firebase.ts';
 import type { Lang } from '../lib/i18n.ts';
 import { MarkaLogo } from './MarkaLogo.tsx';
 
@@ -195,7 +195,14 @@ export function AuthPortal({
       setSetupSecret('');
       onAuthenticated(payload);
     } catch (err) {
-      setError(err instanceof Error ? err.message : isAr ? 'فشل تسجيل الدخول.' : 'Authentication failed.');
+      const msg = err instanceof Error ? err.message : '';
+      if (isAr && msg === 'Invalid email or password.') {
+        setError('البريد الإلكتروني أو كلمة المرور غير صحيحة.');
+      } else if (isAr && /Too many authentication attempts/i.test(msg)) {
+        setError('تم تجاوز عدد محاولات تسجيل الدخول المسموح بها. يرجى الانتظار قليلاً ثم المحاولة مرة أخرى.');
+      } else {
+        setError(msg || (isAr ? 'فشل تسجيل الدخول.' : 'Authentication failed.'));
+      }
     } finally {
       setSubmitting(false);
     }
@@ -217,13 +224,7 @@ export function AuthPortal({
       if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
         return;
       }
-      setError(
-        err instanceof Error
-          ? err.message
-          : isAr
-            ? 'تعذر تسجيل الدخول عبر Google.'
-            : 'Unable to sign in with Google.'
-      );
+      setError(formatGoogleAuthError(err, lang));
     } finally {
       setGoogleSubmitting(false);
     }
@@ -278,13 +279,7 @@ export function AuthPortal({
       if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
         return;
       }
-      setError(
-        err instanceof Error
-          ? err.message
-          : isAr
-            ? 'تعذر التفعيل باستخدام Google.'
-            : 'Failed to activate account with Google.'
-      );
+      setError(formatGoogleAuthError(err, lang));
     } finally {
       setGoogleSubmitting(false);
     }
@@ -300,6 +295,23 @@ export function AuthPortal({
         isAr
           ? 'أدخل البريد الإلكتروني أو رقم الجوال الموثق.'
           : 'Enter your email address or verified mobile number.'
+      );
+      return;
+    }
+    const looksLikeEmail = trimmed.includes('@');
+    if (providers && looksLikeEmail && !providers.emailDeliveryConfigured) {
+      setError(
+        isAr
+          ? 'إرسال رموز الاستعادة عبر البريد الإلكتروني غير مفعّل على الخادم بعد (يجب ضبط SMTP أو RESEND_API_KEY أو SENDGRID_API_KEY مع AUTH_EMAIL_FROM). لن تصل أي رسالة بريدية قبل ضبط المزود.'
+          : 'Email recovery delivery is not configured on this server (missing SMTP_HOST/SMTP_USER/SMTP_PASS, RESEND_API_KEY, or SENDGRID_API_KEY + AUTH_EMAIL_FROM). No email can be sent until an email provider is configured.'
+      );
+      return;
+    }
+    if (providers && !looksLikeEmail && !providers.smsDeliveryConfigured) {
+      setError(
+        isAr
+          ? 'إرسال رموز الاستعادة عبر SMS غير مفعّل على الخادم بعد (يجب ضبط بيانات Twilio).'
+          : 'SMS recovery delivery is not configured on this server (missing Twilio credentials).'
       );
       return;
     }
@@ -1046,6 +1058,23 @@ export function AuthPortal({
 
                 {forgotStep === 'request' && (
                   <form onSubmit={handleRecoveryRequest} className="space-y-4">
+                    {providers && !providers.emailDeliveryConfigured && !providers.smsDeliveryConfigured && (
+                      <div
+                        className="rounded-lg px-3.5 py-2.5 text-xs flex items-start gap-2 border"
+                        style={{
+                          backgroundColor: 'var(--ar-warning-soft, rgba(244, 183, 49, 0.14))',
+                          borderColor: 'var(--ar-warning, #A86A00)',
+                          color: 'var(--ar-warning, #A86A00)',
+                        }}
+                      >
+                        <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                        <span>
+                          {isAr
+                            ? 'تنبيه: مزود البريد الإلكتروني (SMTP / Resend / SendGrid) ومزود SMS غير مضبوطين على الخادم حالياً، لذلك لن تصل رموز التحقق حتى يتم ضبط مفاتيح الإرسال في البيئة.'
+                            : 'Email (SMTP / Resend / SendGrid) and SMS (Twilio) delivery providers are not configured on this server yet, so verification codes cannot be sent until configured.'}
+                        </span>
+                      </div>
+                    )}
                     <p className="text-xs leading-relaxed" style={{ color: 'var(--ar-text-muted)' }}>
                       {isAr
                         ? 'أدخل بريدك الإلكتروني أو رقم الجوال الموثق لإرسال رمز تحقق من 6 أرقام صالح لمدة 5 دقائق.'
