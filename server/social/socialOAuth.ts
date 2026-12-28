@@ -1,0 +1,492 @@
+import crypto from 'node:crypto';
+import { getRequestedScopes } from './socialCatalog.ts';
+import {
+  getMetaConfig,
+  getTikTokConfig,
+  META_GRAPH_BASE,
+  META_OAUTH_DIALOG_BASE,
+  TIKTOK_API_BASE,
+  TIKTOK_AUTH_BASE,
+} from './socialConfig.ts';
+import type { SocialPlatform } from '../../src/types.ts';
+
+/**
+ * Social Media OAuth 2.0 helpers (Meta Facebook/Instagram + TikTok Login Kit v2).
+ *
+ * Security invariants:
+ * - State is HMAC-SHA256 signed, single-use, short-lived (10 min), and bound to
+ *   a browser-specific HttpOnly SameSite=None nonce cookie (no Partitioned flag)
+ *   to prevent Login CSRF inside the cross-origin preview iframe.
+ * - TikTok Login Kit v2 uses PKCE (S256).
+ * - redirect_uri is always derived from server-side APP_URL / PUBLIC_APP_URL or
+ *   explicit *_REDIRECT_URI env vars — never from request Host headers.
+ * - Popup completion communicates exclusively via same-origin postMessage and
+ *   never includes access or refresh tokens.
+ */
+
+const STATE_TTL_MS = 10 * 60 * 1000;
+const MAX_PENDING_STATES = 1000;
+
+export const SOCIAL_OAUTH_NONCE_COOKIE = 'marka_social_oauth_nonce';
+
+export interface SocialOAuthStatePayload {
+  tenantId: string;
+  userId: string;
+  userName: string;
+  platform: SocialPlatform;
+  jti: string;
+  exp: number;
+}
+
+interface PendingSocialStateEntry {
+  nonceHash: string;
+  codeVerifier?: string;
+  platform: SocialPlatform;
+  tenantId: string;
+  expiresAt: number;
+}
+
+const g = globalThis as typeof globalThis & {
+  __markaSocialOAuthStates?: Map<string, PendingSocialStateEntry>;
+  __markaSocialEphemeralSecret?: string;
+};
+
+const pendingStates = (g.__markaSocialOAuthStates ??= new Map<string, PendingSocialStateEntry>());
+
+function resolveStateSecret(platform: SocialPlatform, override?: string): string {
+  const configured =
+    (override || '').trim() ||
+    (platform === 'tiktok' ? getTikTokConfig().stateSecret : getMetaConfig().stateSecret);
+  if (configured) return configured;
+  if (process.env['NODE_ENV'] === 'production') {
+    throw new Error(
+      'SOCIAL_STATE_SECRET (or AUTH_SESSION_SECRET) is not configured for production OAuth state signing.'
+    );
+  }
+  if (!g.__markaSocialEphemeralSecret) {
+    g.__markaSocialEphemeralSecret = crypto.randomBytes(32).toString('hex');
+  }
+  return g.__markaSocialEphemeralSecret;
+}
+
+function sha256Hex(value: string): string {
+  return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+function signBody(body: string, secret: string): string {
+  return crypto.createHmac('sha256', secret).update(body, 'utf8').digest('base64url');
+}
+
+function prunePendingStates(now: number): void {
+  for (const [jti, entry] of pendingStates.entries()) {
+    if (entry.expiresAt <= now) pendingStates.delete(jti);
+  }
+  while (pendingStates.size >= MAX_PENDING_STATES) {
+    const oldest = pendingStates.keys().next().value;
+    if (!oldest) break;
+    pendingStates.delete(oldest);
+  }
+}
+
+export function createSocialOAuthState(
+  input: {
+    tenantId: string;
+    userId: string;
+    userName: string;
+    platform: SocialPlatform;
+    usePkce?: boolean;
+  },
+  secretOverride?: string
+): {
+  state: string;
+  nonce: string;
+  codeVerifier?: string;
+  codeChallenge?: string;
+} {
+  const now = Date.now();
+  prunePendingStates(now);
+
+  const secret = resolveStateSecret(input.platform, secretOverride);
+  const jti = crypto.randomBytes(24).toString('hex');
+  const nonce = crypto.randomBytes(32).toString('hex');
+  let codeVerifier: string | undefined;
+  let codeChallenge: string | undefined;
+
+  if (input.usePkce) {
+    codeVerifier = crypto.randomBytes(32).toString('base64url');
+    codeChallenge = crypto.createHash('sha256').update(codeVerifier, 'ascii').digest('base64url');
+  }
+
+  const payload: SocialOAuthStatePayload = {
+    tenantId: input.tenantId,
+    userId: input.userId,
+    userName: input.userName,
+    platform: input.platform,
+    jti,
+    exp: now + STATE_TTL_MS,
+  };
+
+  pendingStates.set(jti, {
+    nonceHash: sha256Hex(nonce),
+    codeVerifier,
+    platform: input.platform,
+    tenantId: input.tenantId,
+    expiresAt: payload.exp,
+  });
+
+  const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const state = `${body}.${signBody(body, secret)}`;
+  return { state, nonce, codeVerifier, codeChallenge };
+}
+
+export function consumeSocialOAuthState(
+  incomingState: string | undefined | null,
+  expectedPlatform: SocialPlatform,
+  cookieNonce?: string | undefined,
+  options?: { secretOverride?: string; requireNonceCookie?: boolean }
+):
+  | { ok: true; payload: SocialOAuthStatePayload; codeVerifier?: string }
+  | { ok: false; error: string } {
+  if (!incomingState || typeof incomingState !== 'string') {
+    return { ok: false, error: 'Missing OAuth state parameter.' };
+  }
+  const parts = incomingState.split('.');
+  if (parts.length !== 2) {
+    return { ok: false, error: 'Malformed OAuth state parameter.' };
+  }
+  const [body, sig] = parts;
+  let secret: string;
+  try {
+    secret = resolveStateSecret(expectedPlatform, options?.secretOverride);
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'OAuth state validation unavailable.' };
+  }
+
+  const expectedSig = signBody(body, secret);
+  const sigBuf = Buffer.from(sig, 'utf8');
+  const expBuf = Buffer.from(expectedSig, 'utf8');
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return { ok: false, error: 'Invalid OAuth state signature.' };
+  }
+
+  let payload: SocialOAuthStatePayload;
+  try {
+    payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as SocialOAuthStatePayload;
+  } catch {
+    return { ok: false, error: 'Malformed OAuth state payload.' };
+  }
+
+  if (!payload.tenantId || !payload.userId || !payload.jti || typeof payload.exp !== 'number') {
+    return { ok: false, error: 'Incomplete OAuth state payload.' };
+  }
+  if (payload.platform !== expectedPlatform) {
+    return { ok: false, error: 'OAuth state platform mismatch.' };
+  }
+  if (payload.exp <= Date.now()) {
+    pendingStates.delete(payload.jti);
+    return { ok: false, error: 'OAuth state has expired. Start the connection again.' };
+  }
+
+  // Enforce single-use server-side lookup
+  const entry = pendingStates.get(payload.jti);
+  if (!entry) {
+    return { ok: false, error: 'OAuth state was already used or is unrecognized.' };
+  }
+  pendingStates.delete(payload.jti);
+
+  if (entry.expiresAt <= Date.now() || entry.platform !== expectedPlatform || entry.tenantId !== payload.tenantId) {
+    return { ok: false, error: 'OAuth state validation failed.' };
+  }
+
+  const requireNonce = options?.requireNonceCookie !== false;
+  if (requireNonce) {
+    if (!cookieNonce) {
+      return {
+        ok: false,
+        error: 'Missing OAuth browser verification cookie. Ensure third-party cookies are enabled and try again.',
+      };
+    }
+    const expectedHash = Buffer.from(entry.nonceHash, 'utf8');
+    const actualHash = Buffer.from(sha256Hex(cookieNonce), 'utf8');
+    if (expectedHash.length !== actualHash.length || !crypto.timingSafeEqual(expectedHash, actualHash)) {
+      return { ok: false, error: 'OAuth browser verification cookie mismatch.' };
+    }
+  }
+
+  return { ok: true, payload, codeVerifier: entry.codeVerifier };
+}
+
+export function resetSocialOAuthStatesForTests(): void {
+  pendingStates.clear();
+}
+
+export function parseCookieHeader(header: string | undefined, name: string): string | undefined {
+  if (!header) return undefined;
+  const pairs = header.split(';');
+  for (const pair of pairs) {
+    const idx = pair.indexOf('=');
+    if (idx === -1) continue;
+    const key = pair.slice(0, idx).trim();
+    if (key === name) {
+      const val = pair.slice(idx + 1).trim();
+      try {
+        return decodeURIComponent(val);
+      } catch {
+        return val;
+      }
+    }
+  }
+  return undefined;
+}
+
+export function buildMetaAuthorizeUrl(
+  platform: 'facebook' | 'instagram',
+  state: string,
+  includeOptionalScopes = true
+): { ok: true; url: string; redirectUri: string } | { ok: false; error: string } {
+  const cfg = getMetaConfig();
+  const redirectUri = platform === 'facebook' ? cfg.facebookRedirectUri : cfg.instagramRedirectUri;
+  const missing: string[] = [];
+  if (!cfg.appId) missing.push('META_APP_ID');
+  if (!cfg.appSecret) missing.push('META_APP_SECRET');
+  if (!redirectUri) {
+    missing.push(platform === 'facebook' ? 'META_FACEBOOK_REDIRECT_URI' : 'META_INSTAGRAM_REDIRECT_URI');
+  }
+  if (missing.length > 0) {
+    return { ok: false, error: `Meta OAuth is not configured. Missing: ${missing.join(', ')}.` };
+  }
+
+  const scopes = getRequestedScopes(platform, includeOptionalScopes).join(',');
+  const url = new URL(`${META_OAUTH_DIALOG_BASE}/${cfg.graphVersion}/dialog/oauth`);
+  url.searchParams.set('client_id', cfg.appId);
+  url.searchParams.set('redirect_uri', redirectUri);
+  url.searchParams.set('response_type', 'code');
+  url.searchParams.set('scope', scopes);
+  url.searchParams.set('state', state);
+  return { ok: true, url: url.toString(), redirectUri };
+}
+
+export function buildTikTokAuthorizeUrl(
+  state: string,
+  codeChallenge: string,
+  includeOptionalScopes = true
+): { ok: true; url: string; redirectUri: string } | { ok: false; error: string } {
+  const cfg = getTikTokConfig();
+  const missing: string[] = [];
+  if (!cfg.clientKey) missing.push('TIKTOK_CLIENT_KEY');
+  if (!cfg.clientSecret) missing.push('TIKTOK_CLIENT_SECRET');
+  if (!cfg.redirectUri) missing.push('TIKTOK_REDIRECT_URI');
+  if (missing.length > 0) {
+    return { ok: false, error: `TikTok OAuth is not configured. Missing: ${missing.join(', ')}.` };
+  }
+
+  const scopes = getRequestedScopes('tiktok', includeOptionalScopes).join(',');
+  const url = new URL(`${TIKTOK_AUTH_BASE}/v2/auth/authorize/`);
+  url.searchParams.set('client_key', cfg.clientKey);
+  url.searchParams.set('redirect_uri', cfg.redirectUri);
+  url.searchParams.set('response_type', 'code');
+  url.searchParams.set('scope', scopes);
+  url.searchParams.set('state', state);
+  url.searchParams.set('code_challenge', codeChallenge);
+  url.searchParams.set('code_challenge_method', 'S256');
+  return { ok: true, url: url.toString(), redirectUri: cfg.redirectUri };
+}
+
+export interface MetaTokenResult {
+  accessToken: string;
+  tokenType?: string;
+  expiresIn?: number;
+  expiresAt?: string;
+}
+
+export async function exchangeMetaCodeForLongLivedToken(
+  code: string,
+  redirectUri: string,
+  fetchFn: typeof fetch = fetch
+): Promise<MetaTokenResult> {
+  const cfg = getMetaConfig();
+  if (!cfg.appId || !cfg.appSecret) {
+    throw new Error('META_APP_ID and META_APP_SECRET are required.');
+  }
+
+  // Step 1: Exchange authorization code for short-lived user token
+  const shortUrl = new URL(`${META_GRAPH_BASE}/${cfg.graphVersion}/oauth/access_token`);
+  shortUrl.searchParams.set('client_id', cfg.appId);
+  shortUrl.searchParams.set('redirect_uri', redirectUri);
+  shortUrl.searchParams.set('client_secret', cfg.appSecret);
+  shortUrl.searchParams.set('code', code);
+
+  const shortRes = await fetchFn(shortUrl.toString(), { method: 'GET' });
+  const shortJson = (await shortRes.json().catch(() => ({}))) as {
+    access_token?: string;
+    token_type?: string;
+    expires_in?: number;
+    error?: { message?: string };
+  };
+  if (!shortRes.ok || !shortJson.access_token) {
+    throw new Error(shortJson.error?.message || `Meta code exchange failed (HTTP ${shortRes.status}).`);
+  }
+
+  // Step 2: Upgrade to long-lived user token (~60 days)
+  const longUrl = new URL(`${META_GRAPH_BASE}/${cfg.graphVersion}/oauth/access_token`);
+  longUrl.searchParams.set('grant_type', 'fb_exchange_token');
+  longUrl.searchParams.set('client_id', cfg.appId);
+  longUrl.searchParams.set('client_secret', cfg.appSecret);
+  longUrl.searchParams.set('fb_exchange_token', shortJson.access_token);
+
+  const longRes = await fetchFn(longUrl.toString(), { method: 'GET' });
+  const longJson = (await longRes.json().catch(() => ({}))) as {
+    access_token?: string;
+    token_type?: string;
+    expires_in?: number;
+  };
+  const accessToken = longRes.ok && longJson.access_token ? longJson.access_token : shortJson.access_token;
+  const expiresIn = longJson.expires_in ?? shortJson.expires_in;
+  return {
+    accessToken,
+    tokenType: longJson.token_type || shortJson.token_type || 'bearer',
+    expiresIn,
+    expiresAt: typeof expiresIn === 'number' ? new Date(Date.now() + expiresIn * 1000).toISOString() : undefined,
+  };
+}
+
+export interface TikTokTokenResult {
+  accessToken: string;
+  refreshToken?: string;
+  openId?: string;
+  scope: string;
+  expiresIn?: number;
+  expiresAt?: string;
+}
+
+export async function exchangeTikTokCodeForTokens(
+  code: string,
+  redirectUri: string,
+  codeVerifier?: string,
+  fetchFn: typeof fetch = fetch
+): Promise<TikTokTokenResult> {
+  const cfg = getTikTokConfig();
+  if (!cfg.clientKey || !cfg.clientSecret) {
+    throw new Error('TIKTOK_CLIENT_KEY and TIKTOK_CLIENT_SECRET are required.');
+  }
+
+  const body = new URLSearchParams();
+  body.set('client_key', cfg.clientKey);
+  body.set('client_secret', cfg.clientSecret);
+  body.set('code', code);
+  body.set('grant_type', 'authorization_code');
+  body.set('redirect_uri', redirectUri);
+  if (codeVerifier) body.set('code_verifier', codeVerifier);
+
+  const res = await fetchFn(`${TIKTOK_API_BASE}/v2/oauth/token/`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: body.toString(),
+  });
+  const json = (await res.json().catch(() => ({}))) as {
+    access_token?: string;
+    refresh_token?: string;
+    open_id?: string;
+    scope?: string;
+    expires_in?: number;
+    error_description?: string;
+    error?: string;
+  };
+  if (!res.ok || !json.access_token) {
+    throw new Error(json.error_description || json.error || `TikTok token exchange failed (HTTP ${res.status}).`);
+  }
+  return {
+    accessToken: json.access_token,
+    refreshToken: json.refresh_token,
+    openId: json.open_id,
+    scope: json.scope || '',
+    expiresIn: json.expires_in,
+    expiresAt: typeof json.expires_in === 'number' ? new Date(Date.now() + json.expires_in * 1000).toISOString() : undefined,
+  };
+}
+
+export async function refreshTikTokAccessToken(
+  refreshToken: string,
+  fetchFn: typeof fetch = fetch
+): Promise<TikTokTokenResult> {
+  const cfg = getTikTokConfig();
+  if (!cfg.clientKey || !cfg.clientSecret) {
+    throw new Error('TIKTOK_CLIENT_KEY and TIKTOK_CLIENT_SECRET are required.');
+  }
+
+  const body = new URLSearchParams();
+  body.set('client_key', cfg.clientKey);
+  body.set('client_secret', cfg.clientSecret);
+  body.set('grant_type', 'refresh_token');
+  body.set('refresh_token', refreshToken);
+
+  const res = await fetchFn(`${TIKTOK_API_BASE}/v2/oauth/token/`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: body.toString(),
+  });
+  const json = (await res.json().catch(() => ({}))) as {
+    access_token?: string;
+    refresh_token?: string;
+    open_id?: string;
+    scope?: string;
+    expires_in?: number;
+    error_description?: string;
+    error?: string;
+  };
+  if (!res.ok || !json.access_token) {
+    throw new Error(json.error_description || json.error || `TikTok token refresh failed (HTTP ${res.status}).`);
+  }
+  return {
+    accessToken: json.access_token,
+    refreshToken: json.refresh_token || refreshToken,
+    openId: json.open_id,
+    scope: json.scope || '',
+    expiresIn: json.expires_in,
+    expiresAt: typeof json.expires_in === 'number' ? new Date(Date.now() + json.expires_in * 1000).toISOString() : undefined,
+  };
+}
+
+export function renderSocialOAuthCallbackHtml(payload: {
+  ok: boolean;
+  platform: SocialPlatform;
+  connectedCount?: number;
+  error?: string;
+}): string {
+  const msg = payload.ok
+    ? {
+        type: 'SOCIAL_OAUTH_SUCCESS',
+        platform: payload.platform,
+        connectedCount: payload.connectedCount ?? 0,
+      }
+    : {
+        type: 'SOCIAL_OAUTH_ERROR',
+        platform: payload.platform,
+        error: payload.error || 'Authentication failed.',
+      };
+  const safeJson = JSON.stringify(msg).replace(/</g, '\\u003c');
+  const statusText = payload.ok
+    ? 'Account connected. This window will close automatically.'
+    : 'Connection could not be completed. You can close this window and try again.';
+
+  return `<!doctype html>
+<html>
+  <head><meta charset="utf-8" /><title>MARKA CRM — Social OAuth</title></head>
+  <body style="font-family:system-ui,sans-serif;background:#1c1b2e;color:#f3ead9;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px;text-align:center;">
+    <div>
+      <p style="font-size:15px;margin:0;">${statusText}</p>
+    </div>
+    <script>
+      (function () {
+        var msg = ${safeJson};
+        if (window.opener) {
+          window.opener.postMessage(msg, window.location.origin);
+          window.close();
+        } else {
+          window.location.href = '/';
+        }
+      })();
+    </script>
+  </body>
+</html>`;
+}

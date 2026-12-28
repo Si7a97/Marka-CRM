@@ -1,0 +1,1599 @@
+export type RoleName = 'Owner' | 'Admin' | 'Manager' | 'Agent' | 'Viewer';
+
+export type WhatsAppSessionStatus =
+  | 'Disconnected'
+  | 'Connecting'
+  | 'QR Required'
+  | 'Connected'
+  | 'Reconnecting'
+  | 'Authentication Failed'
+  | 'Session Expired';
+
+export type WhatsAppConnectionState =
+  | 'DISCONNECTED'
+  | 'CONNECTING'
+  | 'QR_REQUIRED'
+  | 'PAIRING'
+  | 'CONNECTED'
+  | 'RECONNECTING'
+  | 'DEGRADED'
+  | 'LOGGED_OUT'
+  | 'ERROR';
+
+export type WhatsAppDisconnectCategory =
+  | 'temporary_network'
+  | 'connection_timeout'
+  | 'server_unavailable'
+  | 'restart_required'
+  | 'logged_out'
+  | 'auth_failure'
+  | 'conflict'
+  | 'bad_session'
+  | 'device_removed'
+  | 'permanent_error'
+  | 'manual_disconnect'
+  | 'shutdown';
+
+export type ConversationType = 'private' | 'group';
+export type ConversationStatus = 'open' | 'pending' | 'resolved';
+
+export type MessageType =
+  | 'text'
+  | 'image'
+  | 'video'
+  | 'audio'
+  | 'voice'
+  | 'sticker'
+  | 'document'
+  | 'location'
+  | 'contact';
+
+export type SenderType = 'contact' | 'agent' | 'ai' | 'system';
+
+export type CustomFieldType =
+  | 'text'
+  | 'number'
+  | 'date'
+  | 'dropdown'
+  | 'multi_select'
+  | 'checkbox'
+  | 'url';
+
+export interface Tenant {
+  id: string;
+  name: string;
+  slug: string;
+  industry: string;
+  status: 'active' | 'trial' | 'suspended';
+  plan: string;
+  aiActionLimit?: 5 | 10 | 20;
+  timezone: string;
+  currency: string;
+  parentType?: 'owner' | 'sub_owner';
+  subOwnerId?: string;
+  logoUrl?: string;
+  description?: string;
+  contactEmail?: string;
+  contactPhone?: string;
+  website?: string;
+  address?: string;
+  createdAt: string;
+}
+
+export interface OwnerProfilePublic {
+  id: string;
+  name: string;
+  email: string;
+  phone: string;
+  phoneLocked: boolean;
+  updatedAt: string;
+  pendingChange?: {
+    targetField: 'email' | 'phone';
+    newValue: string;
+    verifyVia: 'phone' | 'email';
+    expiresAt: string;
+    requestedAt: string;
+  };
+}
+
+export interface OwnerProfileRecord extends OwnerProfilePublic {
+  pendingChallenge?: {
+    targetField: 'email' | 'phone';
+    newValue: string;
+    verifyVia: 'phone' | 'email';
+    codeHash: string;
+    codeSalt: string;
+    expiresAt: string;
+    requestedAt: string;
+    attempts: number;
+  };
+}
+
+export interface SubOwnerPermissions {
+  canCreateBusiness: boolean;
+  canEditBusinessBuild: boolean;
+  canManageWhatsApp: boolean;
+  canManageAutomation: boolean;
+  canManageAISettings: boolean;
+  canManageAdmins: boolean;
+  canViewAnalytics: boolean;
+  canExportData: boolean;
+}
+
+export type SubOwnerPlan = 'Starter Partner' | 'Growth Partner' | 'Enterprise Partner';
+
+export interface SubOwner {
+  id: string;
+  name: string;
+  email: string;
+  phone: string;
+  companyName: string;
+  status: 'active' | 'suspended';
+  plan: SubOwnerPlan;
+  maxBusinesses: number;
+  monthlyPriceUsd: number;
+  billingCycle: 'monthly' | 'annual';
+  renewalDate: string;
+  permissions: SubOwnerPermissions;
+  createdAt: string;
+}
+
+export type AdminScopeType = 'owner' | 'sub_owner' | 'business';
+
+export interface AccountAdmin {
+  id: string;
+  scopeType: AdminScopeType;
+  scopeId: string; // 'owner' | subOwnerId | tenantId
+  name: string;
+  email: string;
+  phone?: string;
+  title: string;
+  status: 'active' | 'suspended';
+  createdByName: string;
+  createdAt: string;
+}
+
+export type HierarchyRole =
+  | 'root_owner'
+  | 'owner_admin'
+  | 'sub_owner'
+  | 'sub_owner_admin'
+  | 'business_admin'
+  | 'editor';
+
+export type ActorRole =
+  | 'owner'
+  | 'owner_admin'
+  | 'sub_owner'
+  | 'sub_owner_admin'
+  | 'business_admin'
+  | 'editor'
+  | 'business_user';
+
+export interface ActiveActor {
+  role: ActorRole;
+  id: string;
+  name: string;
+  email: string;
+  subOwnerId?: string;
+  businessTenantId?: string;
+}
+
+export interface UserUXPreferences {
+  displayName: string;
+  density: 'comfortable' | 'compact';
+  defaultChatView: 'private' | 'group';
+  soundNotifications: boolean;
+  messagePreviews: boolean;
+  enterToSend: boolean;
+}
+
+export interface TeamUser {
+  id: string;
+  tenantId: string;
+  name: string;
+  email: string;
+  role: RoleName;
+  title: string;
+  avatarUrl?: string;
+  status: 'active' | 'invited' | 'disabled';
+  activeConversations: number;
+  avgResponseMinutes: number;
+}
+
+export interface WhatsAppHistorySyncSummary {
+  status: 'idle' | 'syncing' | 'completed' | 'error';
+  lastSyncedAt?: string;
+  privateChatsSynced: number;
+  groupChatsSynced: number;
+  messagesSynced: number;
+  contactsCreated: number;
+  contactsUpdated: number;
+  source?: 'pair_auto' | 'manual_sync' | 'history_import';
+  errorMessage?: string;
+}
+
+export type AuthPermission =
+  | 'whatsapp:view_status'
+  | 'whatsapp:manage_session'
+  | 'whatsapp:reset_session'
+  | 'whatsapp:sync_history'
+  | 'messages:send'
+  | 'conversations:private_read'
+  | 'conversations:group_read'
+  | 'conversations:update'
+  | 'contacts:read'
+  | 'contacts:write'
+  | 'opportunities:read'
+  | 'opportunities:write'
+  | 'users:read'
+  | 'users:manage'
+  | 'workflows:read'
+  | 'workflows:manage'
+  | 'ai:read'
+  | 'ai:manage'
+  | 'ai:use'
+  | 'settings:view'
+  | 'settings:manage'
+  | 'analytics:view'
+  | 'snippets:read'
+  | 'snippets:manage'
+  | 'platform:hierarchy'
+  | 'platform:backups';
+
+export type PlatformScope = 'platform' | 'sub_owner' | 'tenant';
+
+export interface AuthUserRecord {
+  id: string;
+  email: string;
+  name: string;
+  passwordHash: string;
+  passwordSalt: string;
+  role: RoleName;
+  actorRole: ActorRole;
+  tenantId: string;
+  allowedTenantIds: string[];
+  platformScope: PlatformScope;
+  subOwnerId?: string;
+  teamUserId?: string;
+  avatarUrl?: string;
+  status: 'active' | 'disabled';
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AuthSessionRecord {
+  id: string;
+  userId: string;
+  tokenHash: string;
+  activeTenantId: string;
+  role: RoleName;
+  actorRole: ActorRole;
+  createdAt: string;
+  expiresAt: string;
+  revokedAt?: string;
+  lastUsedAt?: string;
+}
+
+export interface AuthPublicUser {
+  id: string;
+  email: string;
+  name: string;
+  role: RoleName;
+  actorRole: ActorRole;
+  hierarchyRole: HierarchyRole;
+  tenantId: string;
+  allowedTenantIds: string[];
+  platformScope: PlatformScope;
+  subOwnerId?: string;
+  avatarUrl?: string;
+  createdAt?: string;
+  permissions: AuthPermission[];
+  status: 'active' | 'disabled';
+}
+
+export interface AuthenticatedContext extends AuthPublicUser {
+  sessionId: string;
+}
+
+export interface AuthBootstrapRecord {
+  locked: boolean;
+  claimedAt?: string;
+  rootOwnerUserId?: string;
+}
+
+export interface WhatsAppSession {
+  id: string;
+  tenantId: string;
+  phoneNumber: string;
+  displayName: string;
+  status: WhatsAppSessionStatus;
+  library: 'Baileys' | 'whatsapp-web.js';
+  workerId: string;
+  credentialsEncrypted: boolean;
+  credentialEncryptionStatus?:
+    | 'encrypted'
+    | 'unencrypted_migration_pending'
+    | 'partial_migration'
+    | 'key_missing'
+    | 'invalid';
+  connectedAt?: string;
+  lastSeenAt: string;
+  qrPayload?: string;
+  qrImageDataUrl?: string;
+  pairingCode?: string;
+  isLiveSession?: boolean;
+  lastError?: string;
+  messagesToday: number;
+  reconnectAttempts: number;
+  historySync?: WhatsAppHistorySyncSummary;
+  sharedWithCount?: number;
+  canManageSession?: boolean;
+  linkedByName?: string;
+  connectionState?: WhatsAppConnectionState;
+  disconnectCategory?: WhatsAppDisconnectCategory;
+  lastDisconnectCode?: number;
+  lastDisconnectReason?: string;
+  degradedReason?: string;
+  socketOwnedByInstance?: string;
+  socketUptimeSeconds?: number;
+  lastIncomingAt?: string;
+  lastOutgoingAt?: string;
+  lastAckAt?: string;
+  authStateSource?: 'postgres' | 'disk' | 'custom';
+  authKeysCount?: number;
+  hasStoredCreds?: boolean;
+}
+
+export interface Tag {
+  id: string;
+  tenantId: string;
+  name: string;
+  color: string;
+}
+
+export interface CustomField {
+  id: string;
+  tenantId: string;
+  entityType: 'contact' | 'opportunity';
+  name: string;
+  key: string;
+  fieldType: CustomFieldType;
+  options?: string[];
+}
+
+export interface Contact {
+  id: string;
+  tenantId: string;
+  name: string;
+  nameLocked?: boolean;
+  whatsappName?: string;
+  pushName?: string;
+  verifiedBusinessName?: string;
+  phone: string;
+  isLidOnly?: boolean;
+  secondaryPhone?: string;
+  whatsappId: string;
+  whatsappAvatarUpdatedAt?: string;
+  email?: string;
+  company?: string;
+  jobTitle?: string;
+  city?: string;
+  country?: string;
+  address?: string;
+  website?: string;
+  language?: string;
+  budget?: string;
+  leadStatus?: 'new' | 'contacted' | 'qualified' | 'proposal' | 'customer' | 'lost';
+  preferredContactTime?: string;
+  birthday?: string;
+  notes?: string;
+  source: string;
+  assignedUserId?: string;
+  avatarUrl?: string;
+  tags: string[]; // tag names
+  customFields: Record<string, string | number | boolean>;
+  createdAt: string;
+  lastActivityAt: string;
+}
+
+export type OutgoingMessageStatus =
+  | 'queued'
+  | 'processing'
+  | 'sent'
+  | 'delivered'
+  | 'read'
+  | 'failed'
+  | 'cancelled';
+
+export type ConversationAIStatus = 'active' | 'paused' | 'disabled' | 'human_handover';
+
+export type OutgoingOrigin = 'human' | 'ai' | 'workflow';
+
+export type OutgoingFailureCategory =
+  | 'pre_send_transient'
+  | 'definitive_failure'
+  | 'uncertain_delivery'
+  | 'ai_guard_cancelled';
+
+export interface OutgoingQueueEvent {
+  at: string;
+  status: OutgoingMessageStatus;
+  detail: string;
+}
+
+export interface OutgoingQueueEntry {
+  id: string;
+  tenantId: string;
+  conversationId: string;
+  externalChatId: string;
+  messageId: string;
+  idempotencyKey: string;
+  origin: OutgoingOrigin;
+  senderType: 'agent' | 'ai';
+  senderId?: string;
+  senderName: string;
+  content: string;
+  messageType?: MessageType;
+  media?: MessageMedia;
+  quotedMessageContent?: string;
+  quotedMessageId?: string;
+  quotedSenderJid?: string;
+  quotedFromMe?: boolean;
+  quotedMessageText?: string;
+  workflowId?: string;
+  workflowExecutionId?: string;
+  status: OutgoingMessageStatus;
+  attempts: number;
+  maxAttempts: number;
+  dispatchAttempted: boolean;
+  uncertainOutcome: boolean;
+  failureCategory?: OutgoingFailureCategory;
+  externalMessageId?: string;
+  expectedInboundSequence?: number;
+  triggerInboundMessageId?: string;
+  aiConfidence?: number;
+  detectedIntent?: string;
+  lastError?: string;
+  cancelReason?: string;
+  queuedAt: string;
+  lastAttemptAt?: string;
+  processingStartedAt?: string;
+  nextRetryAt?: string;
+  sentAt?: string;
+  deliveredAt?: string;
+  readAt?: string;
+  failedAt?: string;
+  cancelledAt?: string;
+  events: OutgoingQueueEvent[];
+}
+
+export type IncomingMediaProcessingState =
+  | 'pending_download'
+  | 'downloading'
+  | 'stored'
+  | 'download_failed';
+
+export type OutgoingMediaProcessingState =
+  | 'pending_upload'
+  | 'uploading'
+  | 'queued'
+  | 'sending'
+  | 'sent'
+  | 'delivered'
+  | 'failed';
+
+export type MediaProcessingState = IncomingMediaProcessingState | OutgoingMediaProcessingState;
+
+export interface MessageMedia {
+  id: string;
+  mimeType: string;
+  fileName?: string;
+  sizeBytes?: number;
+  durationSeconds?: number;
+  isVoiceNote?: boolean;
+  isAnimated?: boolean;
+  waveform?: number[];
+  width?: number;
+  height?: number;
+  caption?: string;
+  url?: string;
+  status: 'available' | 'expired' | 'failed';
+  processingState?: MediaProcessingState;
+  retryCount?: number;
+  errorReason?: string;
+  sha256?: string;
+}
+
+export interface MediaAssetRecord {
+  id: string;
+  tenantId: string;
+  kind: 'message_media' | 'contact_avatar' | 'user_avatar';
+  storageKey: string;
+  mimeType: string;
+  fileName: string;
+  sizeBytes: number;
+  sha256: string;
+  conversationId?: string;
+  contactId?: string;
+  messageId?: string;
+  createdAt: string;
+}
+
+export interface Snippet {
+  id: string;
+  tenantId: string;
+  title: string;
+  content: string;
+  category?: string;
+  createdByUserId: string;
+  createdByName: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StoreMigrationRecord {
+  version: number;
+  name: string;
+  appliedAt: string;
+  recordCountsBefore: Record<string, number>;
+  recordCountsAfter: Record<string, number>;
+}
+
+export interface ContactAvatarCacheEntry {
+  assetId?: string;
+  url?: string;
+  fetchedAt: string;
+  status: 'ok' | 'none' | 'error';
+}
+
+export interface Message {
+  id: string;
+  tenantId: string;
+  conversationId: string;
+  externalMessageId: string;
+  queueEntryId?: string;
+  idempotencyKey?: string;
+  senderId?: string;
+  senderName: string;
+  senderType: SenderType;
+  messageType: MessageType;
+  content: string;
+  media?: MessageMedia;
+  quotedMessageContent?: string;
+  senderJid?: string;
+  replyToMessageId?: string;
+  quotedSenderJid?: string;
+  quotedFromMe?: boolean;
+  mentionedJids?: string[];
+  transcription?: string;
+  status: OutgoingMessageStatus;
+  attempts?: number;
+  uncertainOutcome?: boolean;
+  deliveryError?: string;
+  queuedAt?: string;
+  sentAt?: string;
+  deliveredAt?: string;
+  readAt?: string;
+  failedAt?: string;
+  cancelledAt?: string;
+  createdAt: string;
+  aiConfidence?: number;
+  detectedIntent?: string;
+}
+
+export interface ConversationNote {
+  id: string;
+  tenantId: string;
+  conversationId: string;
+  userId: string;
+  userName: string;
+  content: string;
+  createdAt: string;
+}
+
+export interface Conversation {
+  id: string;
+  tenantId: string;
+  externalChatId: string;
+  type: ConversationType;
+  contactId?: string; // private chat unified contact
+  subject: string;
+  participantCount?: number;
+  status: ConversationStatus;
+  assignedUserId?: string;
+  tags: string[];
+  unreadCount: number;
+  aiEnabled: boolean;
+  aiPausedByHuman: boolean;
+  aiStatus?: ConversationAIStatus;
+  inboundSequence?: number;
+  lastInboundMessageId?: string;
+  lastInboundAt?: string;
+  lastIntent?: string;
+  lastMessagePreview: string;
+  lastMessageAt: string;
+}
+
+export interface PipelineStage {
+  id: string;
+  name: string;
+  position: number;
+  probability: number;
+}
+
+export interface Pipeline {
+  id: string;
+  tenantId: string;
+  name: string;
+  stages: PipelineStage[];
+}
+
+export interface Opportunity {
+  id: string;
+  tenantId: string;
+  contactId: string;
+  pipelineId: string;
+  stageId: string;
+  title: string;
+  value: number;
+  assignedUserId?: string;
+  status: 'open' | 'won' | 'lost';
+  expectedCloseDate: string;
+  notes?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface Task {
+  id: string;
+  tenantId: string;
+  contactId?: string;
+  opportunityId?: string;
+  assignedUserId?: string;
+  title: string;
+  dueAt: string;
+  status: 'open' | 'done';
+}
+
+export type WorkflowNodeKind =
+  | 'trigger'
+  | 'condition'
+  | 'delay'
+  | 'action'
+  | 'branch'
+  | 'if_else'
+  | 'wait'
+  | 'goal'
+  | 'exit'
+  | 'stop_on_reply'
+  | 'add_to_workflow'
+  | 'remove_from_workflow'
+  | 'split_traffic'
+  | 'ab_test'
+  | 'loop'
+  | 'rate_limit'
+  | 'business_hours'
+  | 'http_request'
+  | 'error_handler'
+  | 'retry'
+  | 'end';
+
+export type WorkflowRuleOperator =
+  | 'equals'
+  | 'not_equals'
+  | 'contains'
+  | 'not_contains'
+  | 'starts_with'
+  | 'greater_than'
+  | 'less_than'
+  | 'exists'
+  | 'not_exists';
+
+export interface WorkflowConditionRule {
+  id: string;
+  field: string;
+  operator: WorkflowRuleOperator;
+  value: string;
+}
+
+export interface WorkflowBranchRoute {
+  id: string;
+  label: string;
+  field: string;
+  operator: WorkflowRuleOperator;
+  value: string;
+  targetNodeId?: string;
+}
+
+export interface WorkflowSettings {
+  maxRetries: number;
+  retryBackoffSeconds: number;
+  backoffStrategy: 'fixed' | 'exponential';
+  stepTimeoutSeconds: number;
+  rateLimitPerMinute: number;
+  idempotencyWindowSeconds: number;
+  concurrencyLimit: number;
+  allowReentry: boolean;
+  reentryCooldownSeconds: number;
+  timezone: string;
+  activeWindowEnabled: boolean;
+  activeWindowStart: string;
+  activeWindowEnd: string;
+  activeDays: string[];
+  deadLetterQueueEnabled: boolean;
+  errorFallbackAction: 'stop' | 'notify_admin' | 'pause_workflow';
+}
+
+export interface WorkflowNode {
+  id: string;
+  kind: WorkflowNodeKind;
+  label: string;
+  subtitle: string;
+  enabled?: boolean;
+  timeoutSeconds?: number;
+  retries?: number;
+  retryDelaySeconds?: number;
+  onError?: 'fail' | 'skip_continue' | 'goto_fallback';
+  position?: { x: number; y: number };
+  actionId?: string;
+  config: Record<string, any>;
+}
+
+export interface WorkflowEdge {
+  id: string;
+  sourceNodeId: string;
+  sourceHandle: string; // 'default' | 'true' | 'false' | 'else' | 'timeout' | 'error' | 'loop_body' | 'loop_done' | 'open' | 'closed' | branchId | splitId
+  targetNodeId: string;
+  label?: string;
+}
+
+export interface WorkflowGraphDefinition {
+  nodes: WorkflowNode[];
+  edges: WorkflowEdge[];
+  viewport?: { x: number; y: number; zoom: number };
+}
+
+export interface WorkflowVersionSnapshot {
+  version: number;
+  status: 'draft' | 'published' | 'archived';
+  name: string;
+  description: string;
+  triggerType: string;
+  settings?: WorkflowSettings;
+  graph: WorkflowGraphDefinition;
+  publishedAt?: string;
+  publishedBy?: string;
+  note?: string;
+}
+
+export interface Workflow {
+  id: string;
+  tenantId: string;
+  name: string;
+  description: string;
+  status: 'active' | 'paused' | 'draft' | 'archived';
+  version: number;
+  publishedVersion?: number;
+  triggerType: string;
+  settings?: WorkflowSettings;
+  nodes: WorkflowNode[];
+  graph?: WorkflowGraphDefinition;
+  runsTotal: number;
+  runsSuccess: number;
+  runsFailed: number;
+  lastRunAt?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export type WorkflowActionAvailability = 'implemented' | 'configurable_not_connected' | 'unsupported';
+
+export type WorkflowActionCategory =
+  | 'Contacts'
+  | 'Conversations & Inbox'
+  | 'Messages & Communication'
+  | 'WhatsApp'
+  | 'Opportunities & Pipelines'
+  | 'Tasks'
+  | 'Appointments & Calendar'
+  | 'Products, Orders & Payments'
+  | 'Knowledge Base & AI'
+  | 'Google Workspace'
+  | 'Webhook & HTTP'
+  | 'GHL Integration';
+
+export interface WorkflowActionFieldSpec {
+  key: string;
+  label: string;
+  type: 'string' | 'text' | 'number' | 'boolean' | 'select' | 'multi_select' | 'json' | 'date' | 'url';
+  description?: string;
+  required?: boolean;
+  defaultValue?: unknown;
+  options?: Array<{ value: string; label: string }>;
+  dynamicSource?: 'tags' | 'users' | 'pipelines' | 'stages' | 'workflows' | 'snippets' | 'custom_fields' | 'ai_agents' | 'knowledge_docs';
+  supportsVariables?: boolean;
+  secret?: boolean;
+}
+
+export interface WorkflowActionDefinitionPublic {
+  id: string;
+  displayName: string;
+  category: WorkflowActionCategory;
+  description: string;
+  inputFields: WorkflowActionFieldSpec[];
+  outputSchema: Array<{ key: string; label: string; type: string }>;
+  requiredPermissions: string[];
+  tenantScope: 'global' | 'tenant';
+  retryPolicy: { maxRetries: number; backoffSeconds: number };
+  idempotencyPolicy: 'required' | 'optional' | 'none';
+  errorHandling: 'fail' | 'skip_continue' | 'error_branch';
+  availability: WorkflowActionAvailability;
+  unavailableReason?: string;
+  sensitive?: boolean;
+  requiresConfirmation?: boolean;
+}
+
+export interface WorkflowVariableField {
+  path: string;
+  token: string;
+  label: string;
+  group: string;
+  type: string;
+  sourceNodeId?: string;
+}
+
+export type DurableNodeTraceStatus =
+  | 'pending'
+  | 'running'
+  | 'completed'
+  | 'skipped'
+  | 'waiting'
+  | 'failed'
+  | 'cancelled';
+
+export interface DurableNodeExecutionTrace {
+  nodeId: string;
+  nodeLabel: string;
+  nodeKind: WorkflowNodeKind;
+  actionId?: string;
+  status: DurableNodeTraceStatus;
+  branchTaken?: string;
+  startedAt: string;
+  finishedAt?: string;
+  durationMs: number;
+  attempts: number;
+  input?: Record<string, unknown>;
+  output?: Record<string, unknown>;
+  error?: string;
+  conditionTrace?: unknown;
+}
+
+export interface DurableWorkflowExecution {
+  id: string;
+  tenantId: string;
+  workflowId: string;
+  workflowName: string;
+  pinnedVersion: number;
+  contactId?: string;
+  contactName?: string;
+  conversationId?: string;
+  triggerEvent: string;
+  triggerIdempotencyKey?: string;
+  testMode: boolean;
+  status: 'pending' | 'running' | 'waiting' | 'paused' | 'completed' | 'failed' | 'cancelled' | 'exited_goal';
+  currentNodeId?: string;
+  waitState?: {
+    kind: 'duration' | 'until_condition' | 'until_event' | 'until_date';
+    nodeId: string;
+    resumeAt?: string;
+    timeoutAt?: string;
+    expectedEvent?: string;
+    conditionGroup?: unknown;
+    nextHandle?: string;
+    timeoutHandle?: string;
+    cancelOnReply?: boolean;
+  };
+  variables: Record<string, unknown>;
+  actionOutputs: Record<string, Record<string, unknown>>;
+  loopCounters: Record<string, number>;
+  executedIdempotencyKeys: string[];
+  nodeTraces: DurableNodeExecutionTrace[];
+  retryCount: number;
+  error?: string;
+  finalOutcome?: string;
+  startedAt: string;
+  updatedAt: string;
+  completedAt?: string;
+  durationMs: number;
+}
+
+export interface WorkflowValidationIssue {
+  severity: 'error' | 'warning';
+  code: string;
+  nodeId?: string;
+  message: string;
+}
+
+export interface WorkflowValidationResult {
+  valid: boolean;
+  issues: WorkflowValidationIssue[];
+}
+
+export interface WorkflowExecutionStep {
+  nodeId: string;
+  label: string;
+  kind: WorkflowNodeKind;
+  status: 'Completed' | 'Skipped' | 'Waiting' | 'Failed';
+  durationMs: number;
+  detail: string;
+  output?: Record<string, any>;
+}
+
+export interface WorkflowExecution {
+  id: string;
+  tenantId: string;
+  workflowId: string;
+  workflowName: string;
+  triggerEvent: string;
+  status: 'Completed' | 'Running' | 'Waiting' | 'Failed';
+  durationMs: number;
+  startedAt: string;
+  stepsCompleted: number;
+  totalSteps: number;
+  summary: string;
+  steps?: WorkflowExecutionStep[];
+}
+
+export interface AIProviderConfig {
+  id: string;
+  tenantId: string;
+  name: string;
+  provider: 'Google Gemini' | 'OpenAI' | 'Anthropic Claude' | 'Custom OpenAI-Compatible';
+  envVarName: string;
+  baseUrl?: string;
+  models: string[];
+  isDefault?: boolean;
+  configured?: boolean;
+  createdAt: string;
+}
+
+export interface AIAgent {
+  id: string;
+  tenantId: string;
+  name: string;
+  description: string;
+  providerId?: string;
+  provider: 'Google Gemini' | 'OpenAI' | 'Anthropic Claude' | 'Custom OpenAI-Compatible';
+  model: string;
+  systemPrompt: string;
+  responseLanguage: 'Auto (Match Customer)' | 'Arabic' | 'English';
+  confidenceThreshold: number;
+  handoffRules: string;
+  groupPolicy: GroupPolicy;
+  allowedActions: string[];
+  operatingSchedule: string;
+  status: 'active' | 'paused';
+  totalRuns: number;
+  resolutionRate: number;
+  handoffs: number;
+}
+
+export interface KnowledgeDocument {
+  id: string;
+  tenantId: string;
+  name: string;
+  sourceType: 'FAQ' | 'Manual Text' | 'PDF' | 'DOCX' | 'URL';
+  content: string;
+  chunksCount: number;
+  processingStatus: 'indexed' | 'processing';
+  updatedAt: string;
+}
+
+export interface AuditLog {
+  id: string;
+  tenantId: string;
+  userName: string;
+  action: string;
+  entityType: string;
+  entityId: string;
+  createdAt: string;
+}
+
+export interface UsageMetrics {
+  usersCount: number;
+  usersLimit: number;
+  contactsCount: number;
+  contactsLimit: number;
+  messagesThisMonth: number;
+  messagesLimit: number;
+  aiRequestsThisMonth: number;
+  aiRequestsLimit: number;
+  aiTokensUsed: number;
+  activeWorkflows: number;
+  workflowsLimit: number;
+  storageMb: number;
+}
+
+export interface AppStoreData {
+  schemaVersion?: number;
+  migrations?: StoreMigrationRecord[];
+  tenants: Tenant[];
+  ownerProfile?: OwnerProfileRecord;
+  subOwners?: SubOwner[];
+  accountAdmins?: AccountAdmin[];
+  authUsers?: AuthUserRecord[];
+  authSessions?: AuthSessionRecord[];
+  authBootstrap?: AuthBootstrapRecord;
+  users: TeamUser[];
+  sessions: WhatsAppSession[];
+  tags: Tag[];
+  customFields: CustomField[];
+  contacts: Contact[];
+  conversations: Conversation[];
+  messages: Message[];
+  outgoingQueue?: OutgoingQueueEntry[];
+  snippets?: Snippet[];
+  mediaAssets?: MediaAssetRecord[];
+  lidMappings?: Record<string, Record<string, string>>;
+  contactAvatarCache?: Record<string, Record<string, ContactAvatarCacheEntry>>;
+  notes: ConversationNote[];
+  pipelines: Pipeline[];
+  opportunities: Opportunity[];
+  tasks: Task[];
+  workflows: Workflow[];
+  executions: WorkflowExecution[];
+  aiProviders?: AIProviderConfig[];
+  aiAgents: AIAgent[];
+  knowledgeDocs: KnowledgeDocument[];
+  auditLogs: AuditLog[];
+}
+
+export interface DashboardSummary {
+  totalContacts: number;
+  newLeads: number;
+  activeConversations: number;
+  unassignedConversations: number;
+  openOpportunities: number;
+  openPipelineValue: number;
+  wonOpportunities: number;
+  wonRevenue: number;
+  conversionRate: number;
+  activeWorkflows: number;
+  workflowSuccessRate: number;
+  aiRequests: number;
+  aiResolutionRate: number;
+  usage: UsageMetrics;
+  session: WhatsAppSession;
+  teamActivity: Array<{
+    id: string;
+    name: string;
+    role: RoleName;
+    avatarUrl?: string;
+    activeConversations: number;
+    avgResponseMinutes: number;
+    resolvedCount: number;
+  }>;
+  volumeSeries: Array<{
+    day: string;
+    private: number;
+    group: number;
+    aiHandled: number;
+  }>;
+  stageSeries: Array<{
+    stage: string;
+    count: number;
+    value: number;
+  }>;
+  intentBreakdown: Array<{
+    intent: string;
+    count: number;
+  }>;
+}
+
+// ==================== UNIVERSAL EVENT-DRIVEN TRIGGER SYSTEM ====================
+
+export type EventFieldType =
+  | 'string'
+  | 'number'
+  | 'boolean'
+  | 'datetime'
+  | 'array'
+  | 'object'
+  | 'null';
+
+export type EventConditionOperator =
+  | 'equals'
+  | 'not_equals'
+  | 'contains'
+  | 'not_contains'
+  | 'starts_with'
+  | 'ends_with'
+  | 'matches_regex'
+  | 'contains_url'
+  | 'contains_phone'
+  | 'contains_email'
+  | 'contains_number'
+  | 'greater_than'
+  | 'gte'
+  | 'less_than'
+  | 'lte'
+  | 'between'
+  | 'in'
+  | 'not_in'
+  | 'exists'
+  | 'not_exists'
+  | 'is_empty'
+  | 'is_not_empty'
+  | 'array_contains'
+  | 'array_not_contains'
+  | 'before'
+  | 'after'
+  | 'older_than_minutes'
+  | 'outside_business_hours';
+
+export type TriggerLibraryCategory =
+  | 'All Events'
+  | 'Messages'
+  | 'Conversations'
+  | 'Contacts'
+  | 'WhatsApp'
+  | 'Groups'
+  | 'Sales & Opportunities'
+  | 'Appointments'
+  | 'Tasks'
+  | 'Orders & Payments'
+  | 'Google Workspace'
+  | 'GoHighLevel'
+  | 'Meta'
+  | 'TikTok'
+  | 'Custom Events'
+  | 'Webhooks'
+  | 'Scheduled Events';
+
+export type SupportedChannel =
+  | 'whatsapp'
+  | 'whatsapp_private'
+  | 'whatsapp_group'
+  | 'crm'
+  | 'google'
+  | 'ghl'
+  | 'meta'
+  | 'tiktok'
+  | 'webhook'
+  | 'custom'
+  | 'scheduler';
+
+export interface EventFieldSchema {
+  path: string;
+  label: string;
+  type: EventFieldType;
+  description?: string;
+  group?: 'standard' | 'message' | 'sender' | 'media' | 'ai' | 'contact' | 'custom' | 'webhook' | 'integration';
+  enumValues?: string[];
+  example?: unknown;
+  supportedOperators?: EventConditionOperator[];
+}
+
+export interface RegisteredEventDefinition {
+  eventId: string;
+  category: Exclude<TriggerLibraryCategory, 'All Events'>;
+  subcategory?: string;
+  displayName: string;
+  description: string;
+  payloadFields: EventFieldSchema[];
+  supportedOperators: EventConditionOperator[];
+  supportedChannels: SupportedChannel[];
+  available: boolean;
+  unavailableReason?: string;
+  source: string;
+  tenantScope: 'global' | 'tenant';
+  tenantId?: string;
+  requiredPermissions: string[];
+  schemaVersion: string;
+  timestamp: string;
+  examplePayload: Record<string, unknown>;
+  legacyAliases?: string[];
+  isCustom?: boolean;
+}
+
+export interface TriggerConditionRule {
+  id: string;
+  field: string;
+  fieldType?: EventFieldType;
+  operator: EventConditionOperator;
+  value: string;
+  valueTo?: string;
+  caseSensitive?: boolean;
+}
+
+export interface TriggerConditionGroup {
+  id: string;
+  logic: 'AND' | 'OR' | 'NOT';
+  items: Array<TriggerConditionRule | TriggerConditionGroup>;
+}
+
+export function isConditionGroup(
+  item: TriggerConditionRule | TriggerConditionGroup
+): item is TriggerConditionGroup {
+  return 'logic' in item && Array.isArray((item as TriggerConditionGroup).items);
+}
+
+export interface ConditionEvaluationTrace {
+  id: string;
+  kind: 'rule' | 'group';
+  logic?: 'AND' | 'OR' | 'NOT';
+  field?: string;
+  operator?: string;
+  actual?: unknown;
+  expected?: string;
+  passed: boolean;
+  reason?: string;
+  children?: ConditionEvaluationTrace[];
+}
+
+export interface WebhookFieldMapping {
+  sourcePath: string;
+  targetField: string;
+  defaultValue?: string;
+}
+
+export interface WebhookTriggerPublic {
+  id: string;
+  tenantId: string;
+  name: string;
+  description?: string;
+  eventId: string;
+  webhookKey: string;
+  endpointPath: string;
+  enabled: boolean;
+  authMode: 'hmac' | 'bearer' | 'hmac_or_bearer';
+  hasSecret: boolean;
+  secretPrefix: string;
+  replayWindowSeconds: number;
+  rateLimitPerMinute: number;
+  requiredFields: string[];
+  fieldMappings: WebhookFieldMapping[];
+  lastSamplePayload?: Record<string, unknown>;
+  inferredFields: EventFieldSchema[];
+  totalDeliveries: number;
+  acceptedDeliveries: number;
+  rejectedDeliveries: number;
+  lastDeliveryAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WebhookDeliveryLog {
+  id: string;
+  tenantId: string;
+  webhookTriggerId: string;
+  webhookKey: string;
+  status: 'accepted' | 'rejected' | 'duplicate' | 'rate_limited';
+  httpStatus: number;
+  reason: string;
+  eventId?: string;
+  nonce?: string;
+  sourceIp?: string;
+  mappedFields?: string[];
+  payloadPreview?: Record<string, unknown>;
+  redactedHeaders?: Record<string, string>;
+  durationMs: number;
+  createdAt: string;
+}
+
+export interface PublishedEventInput {
+  eventName: string;
+  tenantId: string;
+  businessId?: string;
+  occurredAt?: string;
+  idempotencyKey?: string;
+  source?: string;
+  origin?: 'external' | 'customer' | 'employee' | 'ai' | 'workflow' | 'automation' | 'webhook' | 'system';
+  workflowId?: string;
+  actor?: {
+    id?: string;
+    name?: string;
+    type?: 'customer' | 'employee' | 'ai' | 'automation' | 'system' | 'external';
+  };
+  schemaVersion?: string;
+  payload: Record<string, unknown>;
+}
+
+export interface EventDispatchResult {
+  eventId: string;
+  resolvedEventName: string;
+  tenantId: string;
+  occurredAt: string;
+  deduplicated: boolean;
+  matchedWorkflows: number;
+  executedWorkflows: Array<{
+    workflowId: string;
+    workflowName: string;
+    executionId: string;
+    status: WorkflowExecution['status'];
+    summary: string;
+  }>;
+  skippedWorkflows: Array<{
+    workflowId: string;
+    workflowName: string;
+    reason: string;
+  }>;
+}
+
+// ==================== REBUILT GHL-STYLE AI ENGINE ====================
+
+export type AIAdapterType = 'openai_compatible' | 'google_gemini' | 'anthropic';
+
+export type AIProviderStatus = 'connected' | 'disconnected' | 'testing' | 'error' | 'disabled';
+
+export interface AIDiscoveredModelCapabilities {
+  chat: boolean | 'unknown';
+  streaming: boolean | 'unknown';
+  toolCalling: boolean | 'unknown';
+  vision: boolean | 'unknown';
+  structuredOutput: boolean | 'unknown';
+  contextWindow?: number;
+}
+
+export interface AIDiscoveredModel {
+  id: string;
+  displayName: string;
+  ownedBy?: string;
+  capabilities: AIDiscoveredModelCapabilities;
+  source: 'discovered' | 'manual';
+  discoveredAt: string;
+  working?: boolean;
+  availabilityStatus?: 'working' | 'unavailable' | 'rate_limited' | 'non_chat' | 'untested';
+  availabilityNote?: string;
+  costTier?: 1 | 2 | 3 | 4 | 5;
+  estimatedCostPer1MUsd?: number;
+  inputCostPer1MUsd?: number;
+  outputCostPer1MUsd?: number;
+  pricingSource?: 'provider_api' | 'catalog' | 'inferred';
+}
+
+export interface AIProviderRecordPublic {
+  id: string;
+  tenantId: string;
+  name: string;
+  adapterType: AIAdapterType;
+  providerLabel: string;
+  baseUrl?: string;
+  organizationId?: string;
+  projectId?: string;
+  enabled: boolean;
+  isDefault: boolean;
+  hasApiKey: boolean;
+  maskedApiKey: string;
+  defaultModel?: string;
+  discoveredModels: AIDiscoveredModel[];
+  workingModelsCount?: number;
+  supportsModelDiscovery: boolean;
+  status: AIProviderStatus;
+  lastTestedAt?: string;
+  lastError?: string;
+  temperature: number;
+  maxOutputTokens: number;
+  timeoutMs: number;
+  streamingEnabled: boolean;
+  fallbackProviderId?: string;
+  fallbackModel?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AIActionParameterSchema {
+  type: 'object';
+  properties: Record<
+    string,
+    {
+      type: 'string' | 'number' | 'boolean' | 'array' | 'object';
+      description: string;
+      enum?: string[];
+    }
+  >;
+  required?: string[];
+}
+
+export type AIActionCategory =
+  | 'Contacts'
+  | 'Conversations'
+  | 'Communication'
+  | 'Opportunities & Sales'
+  | 'Appointments'
+  | 'Tasks'
+  | 'AI & Information'
+  | 'Integrations';
+
+export interface AIActionDefinitionPublic {
+  id: string;
+  internalName: string;
+  displayName: string;
+  description: string;
+  category: AIActionCategory;
+  inputSchema: AIActionParameterSchema;
+  requiredParameters: string[];
+  requiredPermissions: string[];
+  enabled: boolean;
+  available: boolean;
+  unavailableReason?: string;
+  sensitive?: boolean;
+  tenantScope: 'global' | 'tenant';
+  config?: Record<string, unknown>;
+}
+
+export interface AIActionExecutionRecord {
+  id: string;
+  tenantId: string;
+  agentId: string;
+  conversationId?: string;
+  contactId?: string;
+  actionId: string;
+  actionName: string;
+  idempotencyKey?: string;
+  input: Record<string, unknown>;
+  status: 'succeeded' | 'failed' | 'rejected' | 'duplicate';
+  result?: Record<string, unknown>;
+  error?: string;
+  durationMs: number;
+  createdAt: string;
+}
+
+export type AIErrorCategory =
+  | 'auth_error'
+  | 'model_unavailable'
+  | 'rate_limit'
+  | 'timeout'
+  | 'kb_retrieval_error'
+  | 'action_validation_error'
+  | 'action_execution_error'
+  | 'dispatch_error'
+  | 'permission_denied'
+  | 'unknown_error';
+
+export interface AIExecutionLogRecord {
+  id: string;
+  tenantId: string;
+  businessName?: string;
+  agentId: string;
+  agentName: string;
+  contactId?: string;
+  contactName?: string;
+  conversationId?: string;
+  incomingMessage: string;
+  providerId?: string;
+  providerName?: string;
+  model: string;
+  kbRetrievalStatus: 'skipped_casual' | 'hit' | 'no_match' | 'empty_kb' | 'error';
+  kbSources: string[];
+  actionsRequested: string[];
+  actionsExecuted: Array<{
+    actionId: string;
+    status: string;
+    durationMs: number;
+    summary?: string;
+  }>;
+  replyPreview?: string;
+  generationDurationMs: number;
+  totalDurationMs: number;
+  tokenUsage?: {
+    promptTokens?: number;
+    completionTokens?: number;
+    totalTokens?: number;
+  };
+  usedFallback?: boolean;
+  errorCategory?: AIErrorCategory;
+  errorMessage?: string;
+  channel?: 'whatsapp_private' | 'whatsapp_group' | 'crm' | 'facebook_messenger' | 'instagram_direct';
+  groupId?: string;
+  groupName?: string;
+  groupPolicy?: GroupPolicy;
+  senderJid?: string;
+  senderName?: string;
+  qualifiedForAI?: boolean;
+  outgoingStatus?: string;
+  status: 'completed' | 'handed_off' | 'skipped' | 'failed';
+  createdAt: string;
+}
+
+export type GroupPolicy = 'disabled' | 'monitor_only' | 'mention_only' | 'direct_question' | 'live_reply';
+
+export interface GroupLiveReplyConfig {
+  maxResponsesPerMinute: number;
+  minDelayBetweenResponsesMs: number;
+  maxConcurrentPerGroup: number;
+  maxGroupContextMessages: number;
+  maxProcessingDurationMs: number;
+  cooldownSeconds: number;
+  quoteOriginalMessage: boolean;
+}
+
+export interface GroupReplyQuoteTarget {
+  externalMessageId: string;
+  remoteJid: string;
+  participantJid?: string;
+  text?: string;
+  fromMe?: boolean;
+}
+
+export interface GroupLiveReplyJob {
+  id: string;
+  tenantId: string;
+  sessionId: string;
+  agentId: string;
+  conversationId: string;
+  groupId: string;
+  groupName?: string;
+  messageId: string;
+  externalMessageId: string;
+  senderJid?: string;
+  senderName: string;
+  messageType: MessageType;
+  content: string;
+  transcription?: string;
+  replyToMessageId?: string;
+  quotedMessageContent?: string;
+  quotedSenderJid?: string;
+  quotedFromMe?: boolean;
+  mentionedJids?: string[];
+  sequenceNumber: number;
+  status: 'pending' | 'processing' | 'completed' | 'skipped' | 'failed';
+  attempts: number;
+  maxAttempts: number;
+  nextRunAt: string;
+  lastError?: string;
+  skipReason?: string;
+  outgoingMessageId?: string;
+  createdAt: string;
+  updatedAt: string;
+  completedAt?: string;
+}
+
+export interface GroupLiveReplyLogRecord {
+  id: string;
+  tenantId: string;
+  sessionId: string;
+  agentId?: string;
+  conversationId: string;
+  groupId: string;
+  groupName?: string;
+  externalMessageId: string;
+  senderJid?: string;
+  senderName: string;
+  activePolicy: GroupPolicy;
+  qualified: boolean;
+  qualificationReason: string;
+  aiStatus: 'skipped' | 'queued' | 'completed' | 'failed' | 'handed_off';
+  model?: string;
+  kbRetrievalStatus?: string;
+  actionsExecuted?: Array<{ actionId: string; status: string; durationMs: number }>;
+  outgoingStatus?: string;
+  quotedSent?: boolean;
+  processingLatencyMs: number;
+  failureReason?: string;
+  createdAt: string;
+}
+
+export interface AIAgentRuntimeConfig {
+  agentId: string;
+  providerId?: string;
+  model?: string;
+  temperature?: number;
+  maxOutputTokens?: number;
+  timeoutMs?: number;
+  streamingEnabled?: boolean;
+  fallbackProviderId?: string;
+  fallbackModel?: string;
+  enabledChannels: Array<'whatsapp_private' | 'whatsapp_group' | 'crm' | 'facebook_messenger' | 'instagram_direct'>;
+  autoReplyEnabled: boolean;
+  knowledgeDocIds: string[]; // empty = all tenant docs
+  enabledActionIds: string[];
+  handoverMessage?: string;
+  handoverAssignUserId?: string;
+  stopAfterHandover: boolean;
+  resumeAfterMinutes?: number;
+  liveReplyConfig?: GroupLiveReplyConfig;
+}
+
+

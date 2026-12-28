@@ -1,0 +1,1882 @@
+{
+  "tenants": [
+    {
+      "id": "t_autorebh",
+      "name": "AutoRebh HQ",
+      "slug": "autorebh-hq",
+      "industry": "SaaS & Marketing Automation",
+      "status": "active",
+      "plan": "Growth Plan",
+      "timezone": "Africa/Cairo",
+      "currency": "USD",
+      "createdAt": "2026-08-26T14:19:03.298Z",
+      "aiActionLimit": 10,
+      "parentType": "owner"
+    },
+    {
+      "id": "t_nile",
+      "name": "Nile Commerce",
+      "slug": "nile-commerce",
+      "industry": "E-Commerce Retail",
+      "status": "trial",
+      "plan": "Scale Trial",
+      "timezone": "Asia/Riyadh",
+      "currency": "USD",
+      "createdAt": "2026-12-06T14:19:03.298Z",
+      "parentType": "owner"
+    },
+    {
+      "id": "t_1798127558582",
+      "name": "KISHO",
+      "slug": "kisho",
+      "industry": "P2P",
+      "status": "active",
+      "plan": "Starter Plan",
+      "aiActionLimit": 5,
+      "timezone": "Africa/Cairo",
+      "currency": "USD",
+      "parentType": "sub_owner",
+      "subOwnerId": "so_delta_partner",
+      "createdAt": "2026-12-24T15:52:38.582Z"
+    }
+  ],
+  "users": [
+    {
+      "id": "u_omar",
+      "tenantId": "t_autorebh",
+      "name": "Omar El-Sayed",
+      "email": "omar@autorebh.com",
+      "role": "Owner",
+      "title": "Sales Director",
+      "avatarUrl": "/src/assets/images/avatar_team_omar_1798121662663.jpg",
+      "status": "active",
+      "activeConversations": 9,
+      "avgResponseMinutes": 4.2
+    },
+    {
+      "id": "u_nadia",
+      "tenantId": "t_autorebh",
+      "name": "Nadia Hassan",
+      "email": "nadia@autorebh.com",
+      "role": "Manager",
+      "title": "Customer Success Lead",
+      "avatarUrl": "/src/assets/images/avatar_team_nadia_1798121663632.jpg",
+      "status": "active",
+      "activeConversations": 14,
+      "avgResponseMinutes": 3.1
+    },
+    {
+      "id": "u_karim",
+      "tenantId": "t_autorebh",
+      "name": "Karim Mansour",
+      "email": "karim@autorebh.com",
+      "role": "Admin",
+      "title": "Automation Architect",
+      "avatarUrl": "/src/assets/images/avatar_team_karim_1798121663986.jpg",
+      "status": "active",
+      "activeConversations": 6,
+      "avgResponseMinutes": 5.4
+    },
+    {
+      "id": "u_youssef",
+      "tenantId": "t_autorebh",
+      "name": "Youssef Adel",
+      "email": "youssef@autorebh.com",
+      "role": "Agent",
+      "title": "Account Executive",
+      "status": "active",
+      "activeConversations": 7,
+      "avgResponseMinutes": 6.8
+    },
+    {
+      "id": "u_nile_owner",
+      "tenantId": "t_nile",
+      "name": "Salma Farid",
+      "email": "salma@nilecommerce.co",
+      "role": "Owner",
+      "title": "Head of Growth",
+      "avatarUrl": "/src/assets/images/avatar_lead_sara_1798121663078.jpg",
+      "status": "active",
+      "activeConversations": 5,
+      "avgResponseMinutes": 4.7
+    },
+    {
+      "id": "u_nile_agent",
+      "tenantId": "t_nile",
+      "name": "Tariq Nabil",
+      "email": "tariq@nilecommerce.co",
+      "role": "Agent",
+      "title": "Support Specialist",
+      "status": "active",
+      "activeConversations": 4,
+      "avgResponseMinutes": 5.9
+    }
+  ],
+  "sessions": [
+    {
+      "id": "wa_autorebh",
+      "tenantId": "t_autorebh",
+      "phoneNumber": "+20 100 482 9104",
+      "displayName": "AutoRebh Official Sales",
+      "status": "Disconnected",
+      "library": "Baileys",
+      "workerId": "worker-t_autorebh-01",
+      "credentialsEncrypted": false,
+      "connectedAt": "2026-12-15T14:19:03.298Z",
+      "lastSeenAt": "2026-12-25T13:30:57.081Z",
+      "messagesToday": 184,
+      "reconnectAttempts": 0,
+      "credentialEncryptionStatus": "key_missing"
+    },
+    {
+      "id": "wa_nile",
+      "tenantId": "t_nile",
+      "phoneNumber": "+966 55 910 3842",
+      "displayName": "Nile Store Support",
+      "status": "Disconnected",
+      "library": "Baileys",
+      "workerId": "worker-t_nile-01",
+      "credentialsEncrypted": false,
+      "lastSeenAt": "2026-12-25T13:30:57.081Z",
+      "messagesToday": 33,
+      "reconnectAttempts": 0,
+      "isLiveSession": true,
+      "credentialEncryptionStatus": "key_missing"
+    },
+    {
+      "id": "wa_t_1798127558582",
+      "tenantId": "t_1798127558582",
+      "phoneNumber": "Not linked yet",
+      "displayName": "KISHO WhatsApp",
+      "status": "Disconnected",
+      "library": "Baileys",
+      "workerId": "worker-t_1798127558582-01",
+      "credentialsEncrypted": false,
+      "lastSeenAt": "2026-12-25T13:30:57.081Z",
+      "messagesToday": 0,
+      "reconnectAttempts": 0,
+      "credentialEncryptionStatus": "key_missing"
+    }
+  ],
+  "tags": [
+    {
+      "id": "tag_1",
+      "tenantId": "t_autorebh",
+      "name": "New Lead",
+      "color": "#2563eb"
+    },
+    {
+      "id": "tag_2",
+      "tenantId": "t_autorebh",
+      "name": "Qualified",
+      "color": "#0f766e"
+    },
+    {
+      "id": "tag_3",
+      "tenantId": "t_autorebh",
+      "name": "Hot Lead",
+      "color": "#c2410c"
+    },
+    {
+      "id": "tag_4",
+      "tenantId": "t_autorebh",
+      "name": "VIP",
+      "color": "#7e22ce"
+    },
+    {
+      "id": "tag_5",
+      "tenantId": "t_autorebh",
+      "name": "Follow Up",
+      "color": "#b45309"
+    },
+    {
+      "id": "tag_6",
+      "tenantId": "t_autorebh",
+      "name": "Customer",
+      "color": "#15803d"
+    },
+    {
+      "id": "tag_n1",
+      "tenantId": "t_nile",
+      "name": "Order Inquiry",
+      "color": "#2563eb"
+    },
+    {
+      "id": "tag_n2",
+      "tenantId": "t_nile",
+      "name": "VIP",
+      "color": "#7e22ce"
+    },
+    {
+      "id": "tag_n3",
+      "tenantId": "t_nile",
+      "name": "Wholesale",
+      "color": "#0f766e"
+    }
+  ],
+  "customFields": [
+    {
+      "id": "cf_1",
+      "tenantId": "t_autorebh",
+      "entityType": "contact",
+      "name": "Service Needed",
+      "key": "service_needed",
+      "fieldType": "dropdown",
+      "options": [
+        "WhatsApp CRM",
+        "Full Funnel Automation",
+        "AI Sales Agent",
+        "Team Onboarding"
+      ]
+    },
+    {
+      "id": "cf_2",
+      "tenantId": "t_autorebh",
+      "entityType": "contact",
+      "name": "Monthly Budget (USD)",
+      "key": "budget",
+      "fieldType": "number"
+    },
+    {
+      "id": "cf_3",
+      "tenantId": "t_autorebh",
+      "entityType": "contact",
+      "name": "City",
+      "key": "city",
+      "fieldType": "text"
+    },
+    {
+      "id": "cf_4",
+      "tenantId": "t_autorebh",
+      "entityType": "contact",
+      "name": "Team Size",
+      "key": "team_size",
+      "fieldType": "dropdown",
+      "options": [
+        "1–3",
+        "4–10",
+        "11–25",
+        "25+"
+      ]
+    },
+    {
+      "id": "cf_n1",
+      "tenantId": "t_nile",
+      "entityType": "contact",
+      "name": "Store Platform",
+      "key": "store_platform",
+      "fieldType": "dropdown",
+      "options": [
+        "Shopify",
+        "Salla",
+        "Zid",
+        "WooCommerce"
+      ]
+    }
+  ],
+  "contacts": [
+    {
+      "id": "c_1",
+      "tenantId": "t_autorebh",
+      "name": "Sara El-Gamal",
+      "phone": "+20 122 845 7710",
+      "whatsappId": "201228457710@s.whatsapp.net",
+      "email": "sara@lumina-egypt.com",
+      "company": "Lumina Academy",
+      "source": "Private WhatsApp",
+      "assignedUserId": "u_omar",
+      "avatarUrl": "/src/assets/images/avatar_lead_sara_1798121663078.jpg",
+      "tags": [
+        "Hot Lead",
+        "Qualified"
+      ],
+      "customFields": {
+        "service_needed": "AI Sales Agent",
+        "budget": 1800,
+        "city": "Cairo",
+        "team_size": "11–25"
+      },
+      "createdAt": "2026-12-13T14:19:03.298Z",
+      "lastActivityAt": "2026-12-24T14:13:03.298Z"
+    },
+    {
+      "id": "c_2",
+      "tenantId": "t_autorebh",
+      "name": "Ahmed Al-Qahtani",
+      "phone": "+966 50 392 4481",
+      "whatsappId": "966503924481@s.whatsapp.net",
+      "email": "ahmed@gulfmotors.sa",
+      "company": "Gulf Motors Group",
+      "source": "Group Inbox",
+      "assignedUserId": "u_nadia",
+      "tags": [
+        "VIP",
+        "Follow Up"
+      ],
+      "customFields": {
+        "service_needed": "WhatsApp CRM",
+        "budget": 3500,
+        "city": "Riyadh",
+        "team_size": "25+"
+      },
+      "createdAt": "2026-11-30T14:19:03.298Z",
+      "lastActivityAt": "2026-12-24T13:51:03.298Z"
+    },
+    {
+      "id": "c_3",
+      "tenantId": "t_autorebh",
+      "name": "Mahmoud Darwish",
+      "phone": "+20 109 661 2034",
+      "whatsappId": "201096612034@s.whatsapp.net",
+      "email": "mahmoud@vertexclinics.com",
+      "company": "Vertex Clinics",
+      "source": "Landing Page",
+      "tags": [
+        "New Lead"
+      ],
+      "customFields": {
+        "service_needed": "Full Funnel Automation",
+        "budget": 950,
+        "city": "Alexandria",
+        "team_size": "4–10"
+      },
+      "createdAt": "2026-12-22T14:19:03.298Z",
+      "lastActivityAt": "2026-12-24T13:34:03.298Z"
+    },
+    {
+      "id": "c_4",
+      "tenantId": "t_autorebh",
+      "name": "Rana Al-Mansoori",
+      "phone": "+971 52 774 1190",
+      "whatsappId": "971527741190@s.whatsapp.net",
+      "email": "rana@atlasrealty.ae",
+      "company": "Atlas Realty Dubai",
+      "source": "Referral",
+      "assignedUserId": "u_karim",
+      "tags": [
+        "Customer",
+        "VIP"
+      ],
+      "customFields": {
+        "service_needed": "WhatsApp CRM",
+        "budget": 4200,
+        "city": "Dubai",
+        "team_size": "25+"
+      },
+      "createdAt": "2026-11-09T14:19:03.298Z",
+      "lastActivityAt": "2026-12-24T11:19:03.298Z"
+    },
+    {
+      "id": "c_5",
+      "tenantId": "t_autorebh",
+      "name": "Hassan Fouad",
+      "phone": "+20 111 304 9982",
+      "whatsappId": "201113049982@s.whatsapp.net",
+      "email": "hassan@eduhub.eg",
+      "company": "EduHub Coaching",
+      "source": "Private WhatsApp",
+      "assignedUserId": "u_youssef",
+      "tags": [
+        "Qualified",
+        "Follow Up"
+      ],
+      "customFields": {
+        "service_needed": "AI Sales Agent",
+        "budget": 1200,
+        "city": "Giza",
+        "team_size": "4–10"
+      },
+      "createdAt": "2026-12-16T14:19:03.298Z",
+      "lastActivityAt": "2026-12-24T09:19:03.298Z"
+    },
+    {
+      "id": "c_6",
+      "tenantId": "t_autorebh",
+      "name": "Layla Khoury",
+      "phone": "+962 79 518 6620",
+      "whatsappId": "962795186620@s.whatsapp.net",
+      "email": "layla@cedarstudio.jo",
+      "company": "Cedar Design Studio",
+      "source": "Group Inbox",
+      "assignedUserId": "u_nadia",
+      "tags": [
+        "New Lead"
+      ],
+      "customFields": {
+        "service_needed": "Team Onboarding",
+        "budget": 650,
+        "city": "Amman",
+        "team_size": "1–3"
+      },
+      "createdAt": "2026-12-23T14:19:03.298Z",
+      "lastActivityAt": "2026-12-24T07:19:03.298Z"
+    },
+    {
+      "id": "c_n1",
+      "tenantId": "t_nile",
+      "name": "Mona El-Shazly",
+      "phone": "+966 54 118 2290",
+      "whatsappId": "966541182290@s.whatsapp.net",
+      "email": "mona@glowbeauty.sa",
+      "company": "Glow Beauty",
+      "source": "Private WhatsApp",
+      "assignedUserId": "u_nile_owner",
+      "tags": [
+        "Wholesale",
+        "VIP"
+      ],
+      "customFields": {
+        "store_platform": "Salla"
+      },
+      "createdAt": "2026-12-15T14:19:03.298Z",
+      "lastActivityAt": "2026-12-24T14:01:03.298Z"
+    },
+    {
+      "id": "c_n2",
+      "tenantId": "t_nile",
+      "name": "Faisal Al-Harbi",
+      "phone": "+966 56 882 1409",
+      "whatsappId": "966568821409@s.whatsapp.net",
+      "company": "Harbi Retail",
+      "source": "Private WhatsApp",
+      "assignedUserId": "u_nile_agent",
+      "tags": [
+        "Order Inquiry"
+      ],
+      "customFields": {
+        "store_platform": "Shopify"
+      },
+      "createdAt": "2026-12-20T14:19:03.298Z",
+      "lastActivityAt": "2026-12-24T12:19:03.298Z"
+    }
+  ],
+  "conversations": [
+    {
+      "id": "conv_1",
+      "tenantId": "t_autorebh",
+      "externalChatId": "201228457710@s.whatsapp.net",
+      "type": "private",
+      "contactId": "c_1",
+      "subject": "Sara El-Gamal",
+      "status": "open",
+      "assignedUserId": "u_omar",
+      "tags": [
+        "Hot Lead",
+        "Qualified"
+      ],
+      "unreadCount": 2,
+      "aiEnabled": true,
+      "aiPausedByHuman": false,
+      "lastIntent": "Asking About Price",
+      "lastMessagePreview": "هل نقدر نربط الـ AI Agent مع قاعدة معرفة الدورات عندنا قبل الإطلاق؟",
+      "lastMessageAt": "2026-12-24T14:13:03.298Z"
+    },
+    {
+      "id": "conv_2",
+      "tenantId": "t_autorebh",
+      "externalChatId": "966503924481@s.whatsapp.net",
+      "type": "private",
+      "contactId": "c_2",
+      "subject": "Ahmed Al-Qahtani",
+      "status": "open",
+      "assignedUserId": "u_nadia",
+      "tags": [
+        "VIP",
+        "Follow Up"
+      ],
+      "unreadCount": 0,
+      "aiEnabled": false,
+      "aiPausedByHuman": true,
+      "lastIntent": "Booking Request",
+      "lastMessagePreview": "Sounds great, let us confirm Thursday at 2 PM Riyadh time for the demo.",
+      "lastMessageAt": "2026-12-24T13:51:03.298Z"
+    },
+    {
+      "id": "conv_3",
+      "tenantId": "t_autorebh",
+      "externalChatId": "201096612034@s.whatsapp.net",
+      "type": "private",
+      "contactId": "c_3",
+      "subject": "Mahmoud Darwish",
+      "status": "pending",
+      "tags": [
+        "New Lead"
+      ],
+      "unreadCount": 1,
+      "aiEnabled": true,
+      "aiPausedByHuman": false,
+      "lastIntent": "Interested in Service",
+      "lastMessagePreview": "مساء الخير، محتاج نظام واتساب لإدارة حجوزات 3 فروع عيادات في إسكندرية.",
+      "lastMessageAt": "2026-12-24T13:34:03.298Z"
+    },
+    {
+      "id": "conv_4",
+      "tenantId": "t_autorebh",
+      "externalChatId": "971527741190@s.whatsapp.net",
+      "type": "private",
+      "contactId": "c_4",
+      "subject": "Rana Al-Mansoori",
+      "status": "resolved",
+      "assignedUserId": "u_karim",
+      "tags": [
+        "Customer",
+        "VIP"
+      ],
+      "unreadCount": 0,
+      "aiEnabled": true,
+      "aiPausedByHuman": false,
+      "lastIntent": "Follow-up",
+      "lastMessagePreview": "Thank you Karim! The follow-up delay workflow is running smoothly now.",
+      "lastMessageAt": "2026-12-24T11:19:03.298Z"
+    },
+    {
+      "id": "conv_5",
+      "tenantId": "t_autorebh",
+      "externalChatId": "201113049982@s.whatsapp.net",
+      "type": "private",
+      "contactId": "c_5",
+      "subject": "Hassan Fouad",
+      "status": "open",
+      "assignedUserId": "u_youssef",
+      "tags": [
+        "Qualified",
+        "Follow Up"
+      ],
+      "unreadCount": 0,
+      "aiEnabled": true,
+      "aiPausedByHuman": false,
+      "lastIntent": "Asking About Price",
+      "lastMessagePreview": "What is included in the Growth plan regarding monthly AI requests?",
+      "lastMessageAt": "2026-12-24T09:19:03.298Z"
+    },
+    {
+      "id": "conv_g1",
+      "tenantId": "t_autorebh",
+      "externalChatId": "12036304291827@g.us",
+      "type": "group",
+      "subject": "Lumina Academy × AutoRebh Launch",
+      "participantCount": 8,
+      "status": "open",
+      "assignedUserId": "u_omar",
+      "tags": [
+        "Hot Lead"
+      ],
+      "unreadCount": 3,
+      "aiEnabled": true,
+      "aiPausedByHuman": false,
+      "lastIntent": "Requesting Support",
+      "lastMessagePreview": "Sara: @AutoRebh ممكن تشاركوا خطة تدريب الفريق لهذا الأسبوع؟",
+      "lastMessageAt": "2026-12-24T14:05:03.298Z"
+    },
+    {
+      "id": "conv_g2",
+      "tenantId": "t_autorebh",
+      "externalChatId": "12036309811234@g.us",
+      "type": "group",
+      "subject": "Gulf Motors — WhatsApp Ops",
+      "participantCount": 12,
+      "status": "open",
+      "assignedUserId": "u_nadia",
+      "tags": [
+        "VIP"
+      ],
+      "unreadCount": 1,
+      "aiEnabled": false,
+      "aiPausedByHuman": false,
+      "lastIntent": "Follow-up",
+      "lastMessagePreview": "Ahmed: We need to tag showroom inquiries separately by branch.",
+      "lastMessageAt": "2026-12-24T12:19:03.298Z"
+    },
+    {
+      "id": "conv_g3",
+      "tenantId": "t_autorebh",
+      "externalChatId": "12036307741299@g.us",
+      "type": "group",
+      "subject": "MENA SaaS Growth Community",
+      "participantCount": 64,
+      "status": "pending",
+      "tags": [
+        "New Lead"
+      ],
+      "unreadCount": 0,
+      "aiEnabled": true,
+      "aiPausedByHuman": false,
+      "lastIntent": "Interested in Service",
+      "lastMessagePreview": "Layla: Any recommendation for a WhatsApp CRM that handles group monitoring?",
+      "lastMessageAt": "2026-12-24T07:19:03.298Z"
+    },
+    {
+      "id": "conv_n1",
+      "tenantId": "t_nile",
+      "externalChatId": "966541182290@s.whatsapp.net",
+      "type": "private",
+      "contactId": "c_n1",
+      "subject": "Mona El-Shazly",
+      "status": "open",
+      "assignedUserId": "u_nile_owner",
+      "tags": [
+        "Wholesale",
+        "VIP"
+      ],
+      "unreadCount": 0,
+      "aiEnabled": false,
+      "aiPausedByHuman": true,
+      "lastIntent": "Asking About Price",
+      "lastMessagePreview": "أهلاً بكِ أستاذة منى. الطلبات التي تزيد عن 200 قطعة مؤهلة لتسعيرة مخصصة من فريق الحسابات لدينا، والشحن السريع داخل الرياض يستغرق من 24 إلى 48 ساعة. سأحول طلبك إلى سلمى لتزويدك بالتسعيرة المخصصة. هل يمكنك مشاركة رموز المنتجات (SKU) المطلوبة؟",
+      "lastMessageAt": "2026-12-24T14:23:41.317Z"
+    }
+  ],
+  "messages": [
+    {
+      "id": "m_1",
+      "tenantId": "t_autorebh",
+      "conversationId": "conv_1",
+      "externalMessageId": "wa_m_101",
+      "senderId": "c_1",
+      "senderName": "Sara El-Gamal",
+      "senderType": "contact",
+      "messageType": "text",
+      "content": "أهلاً عمر، إحنا مهتمين بتشغيل AutoRebh CRM لفريق المبيعات عندنا (15 موظف).",
+      "status": "read",
+      "createdAt": "2026-12-24T13:55:03.298Z",
+      "detectedIntent": "Interested in Service"
+    },
+    {
+      "id": "m_2",
+      "tenantId": "t_autorebh",
+      "conversationId": "conv_1",
+      "externalMessageId": "wa_m_102",
+      "senderId": "u_omar",
+      "senderName": "Omar El-Sayed",
+      "senderType": "agent",
+      "messageType": "text",
+      "content": "أهلاً يا سارة! ممتاز جداً. النظام بيدعم عزل كامل لفريقكم وتوزيع المحادثات مع أتمتة المتابعة.",
+      "status": "read",
+      "createdAt": "2026-12-24T14:00:03.298Z"
+    },
+    {
+      "id": "m_3",
+      "tenantId": "t_autorebh",
+      "conversationId": "conv_1",
+      "externalMessageId": "wa_m_103",
+      "senderId": "c_1",
+      "senderName": "Sara El-Gamal",
+      "senderType": "contact",
+      "messageType": "text",
+      "content": "كم تكلفة الباقة الشهرية؟ وهل تشمل عدد غير محدود من الـ Workflows؟",
+      "status": "read",
+      "createdAt": "2026-12-24T14:08:03.298Z",
+      "detectedIntent": "Asking About Price"
+    },
+    {
+      "id": "m_4",
+      "tenantId": "t_autorebh",
+      "conversationId": "conv_1",
+      "externalMessageId": "wa_m_104",
+      "senderId": "c_1",
+      "senderName": "Sara El-Gamal",
+      "senderType": "contact",
+      "messageType": "text",
+      "content": "هل نقدر نربط الـ AI Agent مع قاعدة معرفة الدورات عندنا قبل الإطلاق؟",
+      "status": "delivered",
+      "createdAt": "2026-12-24T14:13:03.298Z",
+      "detectedIntent": "Asking About Price"
+    },
+    {
+      "id": "m_5",
+      "tenantId": "t_autorebh",
+      "conversationId": "conv_2",
+      "externalMessageId": "wa_m_201",
+      "senderId": "c_2",
+      "senderName": "Ahmed Al-Qahtani",
+      "senderType": "contact",
+      "messageType": "text",
+      "content": "We currently manage 400+ daily WhatsApp inquiries across 3 showrooms in Riyadh.",
+      "status": "read",
+      "createdAt": "2026-12-24T12:19:03.298Z",
+      "detectedIntent": "Interested in Service"
+    },
+    {
+      "id": "m_6",
+      "tenantId": "t_autorebh",
+      "conversationId": "conv_2",
+      "externalMessageId": "wa_m_202",
+      "senderId": "u_nadia",
+      "senderName": "Nadia Hassan",
+      "senderType": "agent",
+      "messageType": "text",
+      "content": "That is exactly where our Private + Group Inbox split helps. Can we walk through your routing workflow Thursday?",
+      "status": "read",
+      "createdAt": "2026-12-24T13:38:03.298Z"
+    },
+    {
+      "id": "m_7",
+      "tenantId": "t_autorebh",
+      "conversationId": "conv_2",
+      "externalMessageId": "wa_m_203",
+      "senderId": "c_2",
+      "senderName": "Ahmed Al-Qahtani",
+      "senderType": "contact",
+      "messageType": "text",
+      "content": "Sounds great, let us confirm Thursday at 2 PM Riyadh time for the demo.",
+      "status": "read",
+      "createdAt": "2026-12-24T13:51:03.298Z",
+      "detectedIntent": "Booking Request"
+    },
+    {
+      "id": "m_8",
+      "tenantId": "t_autorebh",
+      "conversationId": "conv_3",
+      "externalMessageId": "wa_m_301",
+      "senderId": "c_3",
+      "senderName": "Mahmoud Darwish",
+      "senderType": "contact",
+      "messageType": "text",
+      "content": "مساء الخير، محتاج نظام واتساب لإدارة حجوزات 3 فروع عيادات في إسكندرية.",
+      "status": "delivered",
+      "createdAt": "2026-12-24T13:34:03.298Z",
+      "detectedIntent": "Interested in Service"
+    },
+    {
+      "id": "m_9",
+      "tenantId": "t_autorebh",
+      "conversationId": "conv_4",
+      "externalMessageId": "wa_m_401",
+      "senderId": "c_4",
+      "senderName": "Rana Al-Mansoori",
+      "senderType": "contact",
+      "messageType": "text",
+      "content": "Thank you Karim! The follow-up delay workflow is running smoothly now.",
+      "status": "read",
+      "createdAt": "2026-12-24T11:19:03.298Z",
+      "detectedIntent": "Follow-up"
+    },
+    {
+      "id": "m_10",
+      "tenantId": "t_autorebh",
+      "conversationId": "conv_5",
+      "externalMessageId": "wa_m_501",
+      "senderId": "c_5",
+      "senderName": "Hassan Fouad",
+      "senderType": "contact",
+      "messageType": "text",
+      "content": "What is included in the Growth plan regarding monthly AI requests?",
+      "status": "read",
+      "createdAt": "2026-12-24T09:19:03.298Z",
+      "detectedIntent": "Asking About Price"
+    },
+    {
+      "id": "m_g1",
+      "tenantId": "t_autorebh",
+      "conversationId": "conv_g1",
+      "externalMessageId": "wa_g_101",
+      "senderId": "c_1",
+      "senderName": "Sara El-Gamal",
+      "senderType": "contact",
+      "messageType": "text",
+      "content": "صباح الخير جميعاً، جهزنا ملفات الأسئلة الشائعة علشان نرفعها في الـ Knowledge Base.",
+      "status": "read",
+      "createdAt": "2026-12-24T13:43:03.298Z"
+    },
+    {
+      "id": "m_g2",
+      "tenantId": "t_autorebh",
+      "conversationId": "conv_g1",
+      "externalMessageId": "wa_g_102",
+      "senderId": "u_omar",
+      "senderName": "Omar El-Sayed",
+      "senderType": "agent",
+      "messageType": "text",
+      "content": "ممتاز يا سارة، أول ما تترفع هيبدأ الـ AI يرد بالاعتماد عليها مباشرة في الـ Sandbox.",
+      "status": "read",
+      "createdAt": "2026-12-24T13:54:03.298Z"
+    },
+    {
+      "id": "m_g3",
+      "tenantId": "t_autorebh",
+      "conversationId": "conv_g1",
+      "externalMessageId": "wa_g_103",
+      "senderId": "c_1",
+      "senderName": "Sara El-Gamal",
+      "senderType": "contact",
+      "messageType": "text",
+      "content": "@AutoRebh ممكن تشاركوا خطة تدريب الفريق لهذا الأسبوع؟",
+      "quotedMessageContent": "ممتاز يا سارة، أول ما تترفع هيبدأ الـ AI يرد بالاعتماد عليها مباشرة",
+      "status": "delivered",
+      "createdAt": "2026-12-24T14:05:03.298Z",
+      "detectedIntent": "Requesting Support"
+    },
+    {
+      "id": "m_g4",
+      "tenantId": "t_autorebh",
+      "conversationId": "conv_g2",
+      "externalMessageId": "wa_g_201",
+      "senderId": "c_2",
+      "senderName": "Ahmed Al-Qahtani",
+      "senderType": "contact",
+      "messageType": "text",
+      "content": "We need to tag showroom inquiries separately by branch.",
+      "status": "read",
+      "createdAt": "2026-12-24T12:19:03.298Z"
+    },
+    {
+      "id": "m_g5",
+      "tenantId": "t_autorebh",
+      "conversationId": "conv_g3",
+      "externalMessageId": "wa_g_301",
+      "senderId": "c_6",
+      "senderName": "Layla Khoury",
+      "senderType": "contact",
+      "messageType": "text",
+      "content": "Any recommendation for a WhatsApp CRM that handles group monitoring?",
+      "status": "read",
+      "createdAt": "2026-12-24T07:19:03.298Z",
+      "detectedIntent": "Interested in Service"
+    },
+    {
+      "id": "m_n1",
+      "tenantId": "t_nile",
+      "conversationId": "conv_n1",
+      "externalMessageId": "wa_n_101",
+      "senderId": "c_n1",
+      "senderName": "Mona El-Shazly",
+      "senderType": "contact",
+      "messageType": "text",
+      "content": "نحتاج تسعيرة الجملة لـ 250 قطعة مع الشحن السريع للرياض.",
+      "status": "delivered",
+      "createdAt": "2026-12-24T14:01:03.298Z",
+      "detectedIntent": "Asking About Price"
+    },
+    {
+      "id": "m_1798122221317_82d",
+      "tenantId": "t_nile",
+      "conversationId": "conv_n1",
+      "externalMessageId": "wa_1798122221317",
+      "senderName": "Salma Farid",
+      "senderType": "agent",
+      "messageType": "text",
+      "content": "أهلاً بكِ أستاذة منى. الطلبات التي تزيد عن 200 قطعة مؤهلة لتسعيرة مخصصة من فريق الحسابات لدينا، والشحن السريع داخل الرياض يستغرق من 24 إلى 48 ساعة. سأحول طلبك إلى سلمى لتزويدك بالتسعيرة المخصصة. هل يمكنك مشاركة رموز المنتجات (SKU) المطلوبة؟",
+      "status": "delivered",
+      "createdAt": "2026-12-24T14:23:41.317Z"
+    }
+  ],
+  "notes": [
+    {
+      "id": "n_1",
+      "tenantId": "t_autorebh",
+      "conversationId": "conv_1",
+      "userId": "u_omar",
+      "userName": "Omar El-Sayed",
+      "content": "Decision maker. Ready to launch before next month cohort if Knowledge Base setup works smoothly.",
+      "createdAt": "2026-12-24T14:03:03.298Z"
+    },
+    {
+      "id": "n_2",
+      "tenantId": "t_autorebh",
+      "conversationId": "conv_2",
+      "userId": "u_nadia",
+      "userName": "Nadia Hassan",
+      "content": "Paused AI after Ahmed requested custom enterprise showroom routing demo.",
+      "createdAt": "2026-12-24T13:44:03.298Z"
+    }
+  ],
+  "pipelines": [
+    {
+      "id": "pipe_sales",
+      "tenantId": "t_autorebh",
+      "name": "Primary Sales Pipeline",
+      "stages": [
+        {
+          "id": "st_new",
+          "name": "New Lead",
+          "position": 0,
+          "probability": 15
+        },
+        {
+          "id": "st_contacted",
+          "name": "Contacted",
+          "position": 1,
+          "probability": 30
+        },
+        {
+          "id": "st_qualified",
+          "name": "Qualified",
+          "position": 2,
+          "probability": 55
+        },
+        {
+          "id": "st_proposal",
+          "name": "Proposal Sent",
+          "position": 3,
+          "probability": 75
+        },
+        {
+          "id": "st_won",
+          "name": "Won",
+          "position": 4,
+          "probability": 100
+        }
+      ]
+    },
+    {
+      "id": "pipe_nile",
+      "tenantId": "t_nile",
+      "name": "Wholesale Orders",
+      "stages": [
+        {
+          "id": "st_n_new",
+          "name": "Inquiry",
+          "position": 0,
+          "probability": 20
+        },
+        {
+          "id": "st_n_quote",
+          "name": "Quoted",
+          "position": 1,
+          "probability": 60
+        },
+        {
+          "id": "st_n_won",
+          "name": "Confirmed",
+          "position": 2,
+          "probability": 100
+        }
+      ]
+    },
+    {
+      "id": "pipe_t_1798127558582",
+      "tenantId": "t_1798127558582",
+      "name": "Primary Sales Pipeline",
+      "stages": [
+        {
+          "id": "st_t_1798127558582_new",
+          "name": "New Lead",
+          "position": 0,
+          "probability": 15
+        },
+        {
+          "id": "st_t_1798127558582_qual",
+          "name": "Qualified",
+          "position": 1,
+          "probability": 50
+        },
+        {
+          "id": "st_t_1798127558582_prop",
+          "name": "Proposal Sent",
+          "position": 2,
+          "probability": 75
+        },
+        {
+          "id": "st_t_1798127558582_won",
+          "name": "Won",
+          "position": 3,
+          "probability": 100
+        }
+      ]
+    }
+  ],
+  "opportunities": [
+    {
+      "id": "opp_1",
+      "tenantId": "t_autorebh",
+      "contactId": "c_1",
+      "pipelineId": "pipe_sales",
+      "stageId": "st_proposal",
+      "title": "Lumina Academy — Annual CRM + AI Suite",
+      "value": 21600,
+      "assignedUserId": "u_omar",
+      "status": "open",
+      "expectedCloseDate": "2027-01-05",
+      "notes": "15 seats + Knowledge Base onboarding.",
+      "createdAt": "2026-12-14T14:19:03.298Z",
+      "updatedAt": "2026-12-24T14:04:03.298Z"
+    },
+    {
+      "id": "opp_2",
+      "tenantId": "t_autorebh",
+      "contactId": "c_2",
+      "pipelineId": "pipe_sales",
+      "stageId": "st_qualified",
+      "title": "Gulf Motors — 3 Showroom Rollout",
+      "value": 42000,
+      "assignedUserId": "u_nadia",
+      "status": "open",
+      "expectedCloseDate": "2027-01-18",
+      "notes": "Technical demo scheduled Thursday.",
+      "createdAt": "2026-12-06T14:19:03.298Z",
+      "updatedAt": "2026-12-24T12:19:03.298Z"
+    },
+    {
+      "id": "opp_3",
+      "tenantId": "t_autorebh",
+      "contactId": "c_3",
+      "pipelineId": "pipe_sales",
+      "stageId": "st_new",
+      "title": "Vertex Clinics Booking Automation",
+      "value": 11400,
+      "status": "open",
+      "expectedCloseDate": "2027-01-23",
+      "createdAt": "2026-12-22T14:19:03.298Z",
+      "updatedAt": "2026-12-24T13:34:03.298Z"
+    },
+    {
+      "id": "opp_4",
+      "tenantId": "t_autorebh",
+      "contactId": "c_4",
+      "pipelineId": "pipe_sales",
+      "stageId": "st_won",
+      "title": "Atlas Realty Dubai — Enterprise CRM",
+      "value": 50400,
+      "assignedUserId": "u_karim",
+      "status": "won",
+      "expectedCloseDate": "2026-12-20T14:19:03.298Z",
+      "createdAt": "2026-11-12T14:19:03.298Z",
+      "updatedAt": "2026-12-20T14:19:03.298Z"
+    },
+    {
+      "id": "opp_5",
+      "tenantId": "t_autorebh",
+      "contactId": "c_5",
+      "pipelineId": "pipe_sales",
+      "stageId": "st_contacted",
+      "title": "EduHub Coaching — Growth Plan",
+      "value": 14400,
+      "assignedUserId": "u_youssef",
+      "status": "open",
+      "expectedCloseDate": "2027-01-11",
+      "createdAt": "2026-12-17T14:19:03.298Z",
+      "updatedAt": "2026-12-24T09:19:03.298Z"
+    },
+    {
+      "id": "opp_6",
+      "tenantId": "t_autorebh",
+      "contactId": "c_6",
+      "pipelineId": "pipe_sales",
+      "stageId": "st_new",
+      "title": "Cedar Studio — Team Starter",
+      "value": 7800,
+      "assignedUserId": "u_nadia",
+      "status": "open",
+      "expectedCloseDate": "2027-01-14",
+      "createdAt": "2026-12-23T14:19:03.298Z",
+      "updatedAt": "2026-12-24T07:19:03.298Z"
+    },
+    {
+      "id": "opp_n1",
+      "tenantId": "t_nile",
+      "contactId": "c_n1",
+      "pipelineId": "pipe_nile",
+      "stageId": "st_n_quote",
+      "title": "Glow Beauty — Q1 Wholesale Batch",
+      "value": 8900,
+      "assignedUserId": "u_nile_owner",
+      "status": "open",
+      "expectedCloseDate": "2027-01-02",
+      "createdAt": "2026-12-18T14:19:03.298Z",
+      "updatedAt": "2026-12-24T13:57:03.298Z"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "tk_1",
+      "tenantId": "t_autorebh",
+      "contactId": "c_1",
+      "opportunityId": "opp_1",
+      "assignedUserId": "u_omar",
+      "title": "Send finalized Growth + AI proposal PDF to Sara",
+      "dueAt": "2026-12-25",
+      "status": "open"
+    },
+    {
+      "id": "tk_2",
+      "tenantId": "t_autorebh",
+      "contactId": "c_2",
+      "opportunityId": "opp_2",
+      "assignedUserId": "u_nadia",
+      "title": "Prepare showroom branch tagging blueprint for demo",
+      "dueAt": "2026-12-27",
+      "status": "open"
+    },
+    {
+      "id": "tk_3",
+      "tenantId": "t_autorebh",
+      "contactId": "c_4",
+      "assignedUserId": "u_karim",
+      "title": "Verify delay queue retry logs for Atlas Realty",
+      "dueAt": "2026-12-23T14:19:03.298Z",
+      "status": "done"
+    }
+  ],
+  "workflows": [
+    {
+      "id": "wf_1",
+      "tenantId": "t_autorebh",
+      "name": "Inbound Lead Qualification",
+      "description": "Detects intent on incoming private WhatsApp messages, tags leads, runs AI qualification, and routes hot leads to Sales.",
+      "status": "active",
+      "version": 3,
+      "triggerType": "Private Message Received",
+      "nodes": [
+        {
+          "id": "wn_1",
+          "kind": "trigger",
+          "label": "Private Message Received",
+          "subtitle": "Any incoming private WhatsApp message",
+          "config": {
+            "channel": "Private Inbox"
+          }
+        },
+        {
+          "id": "wn_2",
+          "kind": "condition",
+          "label": "Contact Missing Tag: Customer",
+          "subtitle": "Only run for prospects and new leads",
+          "config": {
+            "rule": "not_has_tag:Customer"
+          }
+        },
+        {
+          "id": "wn_3",
+          "kind": "action",
+          "label": "Run AI Intent Detection",
+          "subtitle": "Classify intent & extract budget via Gemini",
+          "config": {
+            "agent": "Rebh Sales Qualifier"
+          }
+        },
+        {
+          "id": "wn_4",
+          "kind": "branch",
+          "label": "If Intent = Asking About Price",
+          "subtitle": "Route high-intent leads immediately",
+          "config": {
+            "match": "Asking About Price"
+          }
+        },
+        {
+          "id": "wn_5",
+          "kind": "action",
+          "label": "Add Tag \"Hot Lead\" & Assign Omar",
+          "subtitle": "Update contact profile and create follow-up task",
+          "config": {
+            "tag": "Hot Lead",
+            "assign": "Omar El-Sayed"
+          }
+        }
+      ],
+      "runsTotal": 419,
+      "runsSuccess": 412,
+      "runsFailed": 7,
+      "lastRunAt": "2026-12-24T14:23:45.295Z",
+      "createdAt": "2026-11-24T14:19:03.298Z"
+    },
+    {
+      "id": "wf_2",
+      "tenantId": "t_autorebh",
+      "name": "No-Reply Follow-Up Sequence",
+      "description": "Waits 24 hours after a proposal is sent and checks if the conversation is still open before nudging the client.",
+      "status": "active",
+      "version": 2,
+      "triggerType": "Pipeline Stage Changed",
+      "nodes": [
+        {
+          "id": "wn_21",
+          "kind": "trigger",
+          "label": "Pipeline Stage Changed",
+          "subtitle": "Stage moves to \"Proposal Sent\"",
+          "config": {
+            "stage": "Proposal Sent"
+          }
+        },
+        {
+          "id": "wn_22",
+          "kind": "delay",
+          "label": "Wait 1 Day",
+          "subtitle": "Durable queue timer — worker stays free",
+          "config": {
+            "delay": "24h"
+          }
+        },
+        {
+          "id": "wn_23",
+          "kind": "condition",
+          "label": "Conversation Status = Open",
+          "subtitle": "Skip if customer already replied or closed",
+          "config": {
+            "status": "open"
+          }
+        },
+        {
+          "id": "wn_24",
+          "kind": "action",
+          "label": "Send Private WhatsApp Message",
+          "subtitle": "Friendly follow-up checking for questions",
+          "config": {
+            "template": "proposal_followup_ar_en"
+          }
+        }
+      ],
+      "runsTotal": 142,
+      "runsSuccess": 139,
+      "runsFailed": 3,
+      "lastRunAt": "2026-12-24T12:19:03.298Z",
+      "createdAt": "2026-12-03T14:19:03.298Z"
+    },
+    {
+      "id": "wf_3",
+      "tenantId": "t_autorebh",
+      "name": "Group Mention Monitoring",
+      "description": "Monitors connected WhatsApp groups and escalates direct mentions to support without replying automatically to unrelated chat.",
+      "status": "paused",
+      "version": 1,
+      "triggerType": "Group Message Received",
+      "nodes": [
+        {
+          "id": "wn_31",
+          "kind": "trigger",
+          "label": "Group Message Received",
+          "subtitle": "Connected WhatsApp groups",
+          "config": {
+            "channel": "Group Inbox"
+          }
+        },
+        {
+          "id": "wn_32",
+          "kind": "condition",
+          "label": "Message Mentions @AutoRebh",
+          "subtitle": "Avoid noise in active groups",
+          "config": {
+            "contains": "@AutoRebh"
+          }
+        },
+        {
+          "id": "wn_33",
+          "kind": "action",
+          "label": "Create Task & Notify Manager",
+          "subtitle": "Assigns follow-up to Nadia Hassan",
+          "config": {
+            "assign": "Nadia Hassan"
+          }
+        }
+      ],
+      "runsTotal": 67,
+      "runsSuccess": 67,
+      "runsFailed": 0,
+      "lastRunAt": "2026-12-24T00:19:03.298Z",
+      "createdAt": "2026-12-10T14:19:03.298Z"
+    },
+    {
+      "id": "wf_n1",
+      "tenantId": "t_nile",
+      "name": "Wholesale Quote Router",
+      "description": "Tags messages containing \"جملة\" or \"wholesale\" and assigns to Salma.",
+      "status": "active",
+      "version": 1,
+      "triggerType": "Private Message Received",
+      "nodes": [
+        {
+          "id": "wn_n1",
+          "kind": "trigger",
+          "label": "Private Message Received",
+          "subtitle": "Incoming Nile Store message",
+          "config": {
+            "channel": "Private Inbox"
+          }
+        },
+        {
+          "id": "wn_n2",
+          "kind": "action",
+          "label": "Add Tag \"Wholesale\"",
+          "subtitle": "Classify buyer automatically",
+          "config": {
+            "tag": "Wholesale"
+          }
+        }
+      ],
+      "runsTotal": 39,
+      "runsSuccess": 39,
+      "runsFailed": 0,
+      "lastRunAt": "2026-12-24T14:01:03.298Z",
+      "createdAt": "2026-12-13T14:19:03.298Z"
+    }
+  ],
+  "executions": [
+    {
+      "id": "ex_1798122225295",
+      "tenantId": "t_autorebh",
+      "workflowId": "wf_1",
+      "workflowName": "Inbound Lead Qualification",
+      "triggerEvent": "manual.test_run (Test Lead)",
+      "status": "Completed",
+      "durationMs": 329,
+      "startedAt": "2026-12-24T14:23:45.295Z",
+      "stepsCompleted": 5,
+      "totalSteps": 5,
+      "summary": "Executed all 5 steps cleanly.",
+      "steps": [
+        {
+          "nodeId": "wn_1",
+          "label": "Private Message Received",
+          "kind": "trigger",
+          "status": "Completed",
+          "durationMs": 45,
+          "detail": "Fired on \"Private Message Received\"",
+          "output": {
+            "contactName": "Test Lead",
+            "channel": "private",
+            "keywordFilter": null
+          }
+        },
+        {
+          "nodeId": "wn_2",
+          "label": "Contact Missing Tag: Customer",
+          "kind": "condition",
+          "status": "Completed",
+          "durationMs": 28,
+          "detail": "AND (0/1 matched) → TRUE path",
+          "output": {
+            "matched": true,
+            "logic": "AND",
+            "rulesChecked": 0
+          }
+        },
+        {
+          "nodeId": "wn_3",
+          "label": "Run AI Intent Detection",
+          "kind": "action",
+          "status": "Completed",
+          "durationMs": 110,
+          "detail": "Action \"custom\" · retries=2, timeout=30s",
+          "output": {
+            "actionType": "action",
+            "retriesAllowed": 2
+          }
+        },
+        {
+          "nodeId": "wn_4",
+          "label": "If Intent = Asking About Price",
+          "kind": "branch",
+          "status": "Completed",
+          "durationMs": 36,
+          "detail": "No route matched → fallback \"Default\"",
+          "output": {
+            "selectedRoute": "Default"
+          }
+        },
+        {
+          "nodeId": "wn_5",
+          "label": "Add Tag \"Hot Lead\" & Assign Omar",
+          "kind": "action",
+          "status": "Completed",
+          "durationMs": 110,
+          "detail": "Action \"custom\" · retries=2, timeout=30s",
+          "output": {
+            "actionType": "action",
+            "tag": "Hot Lead",
+            "retriesAllowed": 2
+          }
+        }
+      ]
+    },
+    {
+      "id": "ex_1",
+      "tenantId": "t_autorebh",
+      "workflowId": "wf_1",
+      "workflowName": "Inbound Lead Qualification",
+      "triggerEvent": "message.received (Sara El-Gamal)",
+      "status": "Completed",
+      "durationMs": 1180,
+      "startedAt": "2026-12-24T14:13:03.298Z",
+      "stepsCompleted": 5,
+      "totalSteps": 5,
+      "summary": "Intent detected: Asking About Price. Tagged Hot Lead and assigned to Omar El-Sayed."
+    },
+    {
+      "id": "ex_2",
+      "tenantId": "t_autorebh",
+      "workflowId": "wf_2",
+      "workflowName": "No-Reply Follow-Up Sequence",
+      "triggerEvent": "opportunity.stage_changed (opp_1)",
+      "status": "Waiting",
+      "durationMs": 240,
+      "startedAt": "2026-12-24T10:19:03.298Z",
+      "stepsCompleted": 1,
+      "totalSteps": 4,
+      "summary": "Queued in durable delay scheduler (Wait 1 Day)."
+    },
+    {
+      "id": "ex_3",
+      "tenantId": "t_autorebh",
+      "workflowId": "wf_1",
+      "workflowName": "Inbound Lead Qualification",
+      "triggerEvent": "message.received (Mahmoud Darwish)",
+      "status": "Completed",
+      "durationMs": 960,
+      "startedAt": "2026-12-24T13:34:03.298Z",
+      "stepsCompleted": 4,
+      "totalSteps": 4,
+      "summary": "Classified as Interested in Service (3 clinics). Flagged for agent assignment."
+    },
+    {
+      "id": "ex_4",
+      "tenantId": "t_autorebh",
+      "workflowId": "wf_2",
+      "workflowName": "No-Reply Follow-Up Sequence",
+      "triggerEvent": "opportunity.stage_changed (opp_5)",
+      "status": "Failed",
+      "durationMs": 410,
+      "startedAt": "2026-12-24T05:19:03.298Z",
+      "stepsCompleted": 3,
+      "totalSteps": 4,
+      "summary": "Retry scheduled: temporary WhatsApp socket reconnect while sending follow-up."
+    },
+    {
+      "id": "ex_n1",
+      "tenantId": "t_nile",
+      "workflowId": "wf_n1",
+      "workflowName": "Wholesale Quote Router",
+      "triggerEvent": "message.received (Mona El-Shazly)",
+      "status": "Completed",
+      "durationMs": 320,
+      "startedAt": "2026-12-24T14:01:03.298Z",
+      "stepsCompleted": 2,
+      "totalSteps": 2,
+      "summary": "Tagged Wholesale and routed to Salma Farid."
+    }
+  ],
+  "aiAgents": [
+    {
+      "id": "ag_1",
+      "tenantId": "t_autorebh",
+      "name": "Rebh Sales Qualifier",
+      "description": "Handles incoming WhatsApp inquiries, answers pricing & feature questions from the Knowledge Base, qualifies budget & team size, and escalates enterprise deals.",
+      "provider": "Google Gemini",
+      "model": "gemini-helium",
+      "systemPrompt": "You are the AutoRebh CRM sales & qualification assistant. Reply clearly, politely, and concisely in the exact language the customer uses (Arabic or English). Rely strictly on the provided Knowledge Base facts for pricing, plans, and features. Do not invent features or prices. If a question is not covered by the Knowledge Base, state that you will escalate it to the human sales team and request a handoff.",
+      "responseLanguage": "Auto (Match Customer)",
+      "confidenceThreshold": 0.78,
+      "handoffRules": "Escalate immediately when customer asks for custom enterprise pricing, complains, or requests a live demo booking.",
+      "groupPolicy": "mention_only",
+      "allowedActions": [
+        "Detect Intent",
+        "Qualify Lead",
+        "Suggest Reply",
+        "Add Tag",
+        "Create Handoff"
+      ],
+      "operatingSchedule": "24/7 (Instant Handoff 09:00–18:00 Cairo)",
+      "status": "active",
+      "totalRuns": 642,
+      "resolutionRate": 84,
+      "handoffs": 38
+    },
+    {
+      "id": "ag_2",
+      "tenantId": "t_autorebh",
+      "name": "Group Monitor & Classifier",
+      "description": "Silently monitors WhatsApp groups to detect support questions, mentions, and sales opportunities without spamming members.",
+      "provider": "Google Gemini",
+      "model": "gemini-helium",
+      "systemPrompt": "You monitor customer and community WhatsApp groups for AutoRebh CRM. Summarize direct questions, classify urgency and intent, and prepare short suggested responses only when explicitly mentioned.",
+      "responseLanguage": "Auto (Match Customer)",
+      "confidenceThreshold": 0.85,
+      "handoffRules": "Always flag billing or downtime reports for Nadia Hassan.",
+      "groupPolicy": "monitor_only",
+      "allowedActions": [
+        "Detect Intent",
+        "Generate Summary",
+        "Create Task"
+      ],
+      "operatingSchedule": "24/7 Monitor Mode",
+      "status": "active",
+      "totalRuns": 294,
+      "resolutionRate": 91,
+      "handoffs": 14
+    },
+    {
+      "id": "ag_n1",
+      "tenantId": "t_nile",
+      "name": "Nile Wholesale Concierge",
+      "description": "Qualifies B2B wholesale inquiries and collects order quantities and shipping city.",
+      "provider": "Google Gemini",
+      "model": "gemini-helium",
+      "systemPrompt": "You assist wholesale buyers for Nile Commerce. Collect SKU interest, quantity, and destination city. Escalate final custom discounts to Salma.",
+      "responseLanguage": "Auto (Match Customer)",
+      "confidenceThreshold": 0.8,
+      "handoffRules": "Escalate orders above 200 units.",
+      "groupPolicy": "disabled",
+      "allowedActions": [
+        "Detect Intent",
+        "Suggest Reply",
+        "Create Handoff"
+      ],
+      "operatingSchedule": "24/7",
+      "status": "active",
+      "totalRuns": 88,
+      "resolutionRate": 79,
+      "handoffs": 10
+    },
+    {
+      "id": "ag_t_1798127558582",
+      "tenantId": "t_1798127558582",
+      "name": "KISHO Assistant",
+      "description": "Default lead qualification and FAQ support agent.",
+      "provider": "Google Gemini",
+      "model": "gemini-helium",
+      "systemPrompt": "You are a helpful sales and support assistant for KISHO. Reply in the customer's language.",
+      "responseLanguage": "Auto (Match Customer)",
+      "confidenceThreshold": 0.78,
+      "handoffRules": "Escalate unknown questions or complaints to a human team member.",
+      "groupPolicy": "mention_only",
+      "allowedActions": [
+        "Detect Intent",
+        "Suggest Reply",
+        "Create Handoff"
+      ],
+      "operatingSchedule": "24/7",
+      "status": "active",
+      "totalRuns": 0,
+      "resolutionRate": 0,
+      "handoffs": 0
+    }
+  ],
+  "knowledgeDocs": [
+    {
+      "id": "kb_1",
+      "tenantId": "t_autorebh",
+      "name": "AutoRebh Pricing & Plan Limits",
+      "sourceType": "FAQ",
+      "content": "AutoRebh CRM Plans:\n- Starter Plan ($49/month): 3 team users, 1 WhatsApp Web session, 2,500 contacts, 5 active automation workflows, 1,000 AI requests/month.\n- Growth Plan ($129/month): 10 team users, 1 WhatsApp Web session, 15,000 contacts, unlimited automation workflows, 5,000 AI requests/month, Knowledge Base RAG included.\n- Enterprise Plan (Custom): 25+ users, custom workflow volume, dedicated WhatsApp session workers, priority SLA, and onboarding workshop. Contact sales for a custom quote.",
+      "chunksCount": 4,
+      "processingStatus": "indexed",
+      "updatedAt": "2026-12-21T14:19:03.298Z"
+    },
+    {
+      "id": "kb_2",
+      "tenantId": "t_autorebh",
+      "name": "WhatsApp Integration & Safety Policy",
+      "sourceType": "Manual Text",
+      "content": "AutoRebh CRM connects via isolated WhatsApp Web Linked Device sessions (QR code pairing). Each company tenant has a dedicated worker and encrypted credentials. Private Inbox and Group Inbox are separated, while Contact Profiles remain unified across both. When a human agent replies manually in a conversation, the AI Agent pauses automatically to prevent conflicting messages. Group AI defaults to mention-only or monitor-only mode so it never spams groups.",
+      "chunksCount": 3,
+      "processingStatus": "indexed",
+      "updatedAt": "2026-12-18T14:19:03.298Z"
+    },
+    {
+      "id": "kb_3",
+      "tenantId": "t_autorebh",
+      "name": "Onboarding & Knowledge Base Setup Guide",
+      "sourceType": "Manual Text",
+      "content": "Teams can connect their WhatsApp number in under 2 minutes via Settings > WhatsApp Session. You can upload FAQs, manual text policies, PDFs, or URL notes to your tenant-isolated Knowledge Base. Training workshops for teams are scheduled weekly on Tuesdays and Thursdays (60 minutes live session covering Inbox routing, Pipelines, and Workflow Builder).",
+      "chunksCount": 3,
+      "processingStatus": "indexed",
+      "updatedAt": "2026-12-23T14:19:03.298Z"
+    },
+    {
+      "id": "kb_n1",
+      "tenantId": "t_nile",
+      "name": "Nile Wholesale Shipping & MOQ",
+      "sourceType": "FAQ",
+      "content": "Minimum wholesale order is 50 units. Orders above 200 units qualify for custom tiered pricing from our account team. Express delivery within Riyadh takes 24–48 hours.",
+      "chunksCount": 2,
+      "processingStatus": "indexed",
+      "updatedAt": "2026-12-19T14:19:03.298Z"
+    }
+  ],
+  "auditLogs": [
+    {
+      "id": "al_1798127741355_yu4c",
+      "tenantId": "t_1798127558582",
+      "userName": "Admin",
+      "action": "Deleted workflow aa",
+      "entityType": "workflow",
+      "entityId": "wf_1798127721242",
+      "createdAt": "2026-12-24T15:55:41.355Z"
+    },
+    {
+      "id": "al_1798127721242_r31n",
+      "tenantId": "t_1798127558582",
+      "userName": "Admin",
+      "action": "Created workflow aa",
+      "entityType": "workflow",
+      "entityId": "wf_1798127721242",
+      "createdAt": "2026-12-24T15:55:21.242Z"
+    },
+    {
+      "id": "al_1798127689467_nimm",
+      "tenantId": "t_1798127558582",
+      "userName": "Business Build",
+      "action": "Updated build & branding for KISHO",
+      "entityType": "tenant",
+      "entityId": "t_1798127558582",
+      "createdAt": "2026-12-24T15:54:49.467Z"
+    },
+    {
+      "id": "al_1798127558582_0zcq",
+      "tenantId": "t_1798127558582",
+      "userName": "Platform Admin",
+      "action": "Created tenant KISHO",
+      "entityType": "tenant",
+      "entityId": "t_1798127558582",
+      "createdAt": "2026-12-24T15:52:38.582Z"
+    },
+    {
+      "id": "al_1798126064974_1gdj",
+      "tenantId": "t_nile",
+      "userName": "Admin",
+      "action": "Started live WhatsApp QR pairing session",
+      "entityType": "whatsapp_session",
+      "entityId": "wa_nile",
+      "createdAt": "2026-12-24T15:27:44.974Z"
+    },
+    {
+      "id": "al_1798123861825_qedo",
+      "tenantId": "t_autorebh",
+      "userName": "Platform Admin",
+      "action": "Updated plan to Growth Plan (10 AI actions)",
+      "entityType": "tenant",
+      "entityId": "t_autorebh",
+      "createdAt": "2026-12-24T14:51:01.825Z"
+    },
+    {
+      "id": "al_1798123861817_z2gh",
+      "tenantId": "t_autorebh",
+      "userName": "Platform Admin",
+      "action": "Updated plan to Starter Plan (5 AI actions)",
+      "entityType": "tenant",
+      "entityId": "t_autorebh",
+      "createdAt": "2026-12-24T14:51:01.817Z"
+    },
+    {
+      "id": "al_1798122813731_3ejt",
+      "tenantId": "t_autorebh",
+      "userName": "Admin",
+      "action": "Deleted stage \"Smoke Check\" from Primary Sales Pipeline",
+      "entityType": "pipeline",
+      "entityId": "pipe_sales",
+      "createdAt": "2026-12-24T14:33:33.731Z"
+    },
+    {
+      "id": "al_1798122813281_j0do",
+      "tenantId": "t_autorebh",
+      "userName": "Admin",
+      "action": "Added stage \"Smoke Check\" to Primary Sales Pipeline",
+      "entityType": "pipeline",
+      "entityId": "pipe_sales",
+      "createdAt": "2026-12-24T14:33:33.281Z"
+    },
+    {
+      "id": "al_1",
+      "tenantId": "t_autorebh",
+      "userName": "Omar El-Sayed",
+      "action": "Updated Workflow v3",
+      "entityType": "workflow",
+      "entityId": "wf_1",
+      "createdAt": "2026-12-22T14:19:03.298Z"
+    },
+    {
+      "id": "al_2",
+      "tenantId": "t_autorebh",
+      "userName": "Nadia Hassan",
+      "action": "Paused AI for human handoff",
+      "entityType": "conversation",
+      "entityId": "conv_2",
+      "createdAt": "2026-12-24T13:44:03.298Z"
+    },
+    {
+      "id": "al_3",
+      "tenantId": "t_autorebh",
+      "userName": "Karim Mansour",
+      "action": "Indexed Knowledge Document",
+      "entityType": "knowledge",
+      "entityId": "kb_3",
+      "createdAt": "2026-12-23T14:19:03.298Z"
+    },
+    {
+      "id": "al_n1",
+      "tenantId": "t_nile",
+      "userName": "Salma Farid",
+      "action": "Requested WhatsApp QR session",
+      "entityType": "whatsapp_session",
+      "entityId": "wa_nile",
+      "createdAt": "2026-12-24T14:07:03.298Z"
+    }
+  ],
+  "aiProviders": [
+    {
+      "id": "prov_t_1798127558582_gemini",
+      "tenantId": "t_1798127558582",
+      "name": "Google Gemini (Default)",
+      "provider": "Google Gemini",
+      "envVarName": "GEMINI_API_KEY",
+      "models": [
+        "gemini-helium",
+        "gemini-2.5-flash",
+        "gemini-2.5-pro"
+      ],
+      "isDefault": true,
+      "createdAt": "2026-12-24T15:52:43.956Z"
+    },
+    {
+      "id": "prov_t_autorebh_gemini",
+      "tenantId": "t_autorebh",
+      "name": "Google Gemini (Default)",
+      "provider": "Google Gemini",
+      "envVarName": "GEMINI_API_KEY",
+      "models": [
+        "gemini-helium",
+        "gemini-2.5-flash",
+        "gemini-2.5-pro"
+      ],
+      "isDefault": true,
+      "createdAt": "2026-12-24T14:51:01.748Z"
+    }
+  ],
+  "ownerProfile": {
+    "id": "owner_root",
+    "name": "Mohamed Mahmoud",
+    "email": "eng.m.mahmoud1997@gmail.com",
+    "phone": "",
+    "phoneLocked": false,
+    "updatedAt": "2026-12-24T15:32:40.969Z"
+  },
+  "subOwners": [
+    {
+      "id": "so_delta_partner",
+      "name": "Karim Nabil",
+      "email": "karim@delta-agency.eg",
+      "phone": "+20 100 444 9988",
+      "companyName": "Delta Growth Partners",
+      "status": "active",
+      "plan": "Growth Partner",
+      "maxBusinesses": 10,
+      "monthlyPriceUsd": 249,
+      "billingCycle": "monthly",
+      "renewalDate": "2027-01-19",
+      "permissions": {
+        "canCreateBusiness": true,
+        "canEditBusinessBuild": true,
+        "canManageWhatsApp": true,
+        "canManageAutomation": true,
+        "canManageAISettings": true,
+        "canManageAdmins": true,
+        "canViewAnalytics": true,
+        "canExportData": true
+      },
+      "createdAt": "2026-12-24T15:32:40.969Z"
+    }
+  ],
+  "accountAdmins": [
+    {
+      "id": "adm_so_1",
+      "scopeType": "sub_owner",
+      "scopeId": "so_delta_partner",
+      "name": "Tarek Fouad",
+      "email": "tarek@delta-agency.eg",
+      "phone": "+20 111 888 2233",
+      "title": "Partner Operations Admin",
+      "status": "active",
+      "createdByName": "Karim Nabil",
+      "createdAt": "2026-12-24T15:32:40.969Z"
+    },
+    {
+      "id": "adm_biz_1",
+      "scopeType": "business",
+      "scopeId": "t_autorebh",
+      "name": "Salma El-Masry",
+      "email": "salma@autorebh.com",
+      "phone": "+20 109 555 1212",
+      "title": "Business User",
+      "status": "active",
+      "createdByName": "Mohamed Mahmoud",
+      "createdAt": "2026-12-24T15:32:40.969Z"
+    }
+  ],
+  "outgoingQueue": [],
+  "authUsers": [
+    {
+      "id": "auth_1798129606962_bfe78324",
+      "email": "eng.m.mahmoud1997@gmail.com",
+      "name": "Mohamed Mahmoud",
+      "passwordHash": "8aa3bb0f3f7d0377651dd8efc3ddf86f234c6796b7ae13679abc9c1a01b3620067d9ca804e245d8b353b014b29f97017761c633fd9dbb4aaa0c0987a58cd63ee",
+      "passwordSalt": "5f21e2142721c902ae739c3fb6991899",
+      "role": "Owner",
+      "actorRole": "owner",
+      "tenantId": "t_autorebh",
+      "allowedTenantIds": [
+        "t_autorebh",
+        "t_nile",
+        "t_1798127558582"
+      ],
+      "platformScope": "platform",
+      "status": "active",
+      "createdAt": "2026-12-24T16:26:46.962Z",
+      "updatedAt": "2026-12-24T17:06:02.033Z"
+    }
+  ],
+  "authSessions": [],
+  "authBootstrap": {
+    "locked": true,
+    "claimedAt": "2026-12-24T17:06:02.033Z",
+    "rootOwnerUserId": "auth_1798129606962_bfe78324"
+  },
+  "migrations": [
+    {
+      "version": 2,
+      "name": "v2_durable_schema_hierarchy_media_snippets_lid",
+      "appliedAt": "2026-12-25T13:38:04.095Z",
+      "recordCountsBefore": {
+        "tenants": 3,
+        "subOwners": 1,
+        "accountAdmins": 2,
+        "authUsers": 1,
+        "authSessions": 0,
+        "teamUsers": 6,
+        "whatsappSessions": 3,
+        "tags": 9,
+        "customFields": 5,
+        "contacts": 8,
+        "conversations": 9,
+        "messages": 17,
+        "outgoingQueue": 0,
+        "snippets": 0,
+        "mediaAssets": 0,
+        "pipelines": 3,
+        "opportunities": 7,
+        "tasks": 3,
+        "workflows": 4,
+        "aiProviders": 2,
+        "aiAgents": 4,
+        "knowledgeDocs": 4
+      },
+      "recordCountsAfter": {
+        "tenants": 3,
+        "subOwners": 1,
+        "accountAdmins": 2,
+        "authUsers": 1,
+        "authSessions": 0,
+        "teamUsers": 6,
+        "whatsappSessions": 3,
+        "tags": 9,
+        "customFields": 5,
+        "contacts": 8,
+        "conversations": 9,
+        "messages": 17,
+        "outgoingQueue": 0,
+        "snippets": 0,
+        "mediaAssets": 0,
+        "pipelines": 3,
+        "opportunities": 7,
+        "tasks": 3,
+        "workflows": 4,
+        "aiProviders": 2,
+        "aiAgents": 4,
+        "knowledgeDocs": 4
+      }
+    }
+  ],
+  "snippets": [],
+  "mediaAssets": [],
+  "lidMappings": {},
+  "contactAvatarCache": {},
+  "schemaVersion": 2
+}

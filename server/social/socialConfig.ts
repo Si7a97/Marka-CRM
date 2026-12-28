@@ -1,0 +1,126 @@
+import { resolveEncryptionKey } from '../credentialCrypto.ts';
+import type { SocialPlatform } from '../../src/types.ts';
+
+/**
+ * Social Media (Facebook Pages / Instagram Professional / TikTok) integration configuration.
+ *
+ * All endpoints are the official, documented OAuth/Graph endpoints:
+ *  - Facebook Login (Web):   https://developers.facebook.com/docs/facebook-login/web
+ *  - Graph API:              https://developers.facebook.com/docs/graph-api
+ *  - Instagram Platform:     https://developers.facebook.com/docs/instagram-platform
+ *  - TikTok Login Kit:       https://developers.tiktok.com/doc/login-kit-web
+ *  - TikTok Display API:     https://developers.tiktok.com/doc/tiktok-api-v2-get-user-info
+ *
+ * Nothing here uses unofficial endpoints, scraping, or browser-session emulation.
+ */
+
+export const META_GRAPH_BASE = 'https://graph.facebook.com';
+export const META_OAUTH_DIALOG_BASE = 'https://www.facebook.com';
+export const TIKTOK_AUTH_BASE = 'https://www.tiktok.com';
+export const TIKTOK_API_BASE = 'https://open.tiktokapis.com';
+
+function env(name: string): string {
+  return (process.env[name] || '').trim();
+}
+
+function appBaseUrl(): string {
+  return (env('PUBLIC_APP_URL') || env('APP_URL') || '').trim().replace(/\/+$/, '');
+}
+
+export function buildSocialWebhookBaseUrl(): string | undefined {
+  const base = appBaseUrl();
+  return base ? `${base}/api/v1/webhooks/social` : undefined;
+}
+
+export interface MetaConfig {
+  appId: string;
+  appSecret: string;
+  graphVersion: string;
+  /** Exact redirect URIs configured in the Meta App dashboard → Facebook Login → Settings. */
+  facebookRedirectUri: string;
+  instagramRedirectUri: string;
+  webhookVerifyToken: string;
+  stateSecret: string;
+}
+
+export function getMetaConfig(): MetaConfig {
+  const base = appBaseUrl();
+  return {
+    appId: env('META_APP_ID'),
+    appSecret: env('META_APP_SECRET'),
+    graphVersion: env('META_GRAPH_VERSION') || 'v23.0',
+    facebookRedirectUri: env('META_FACEBOOK_REDIRECT_URI') || (base ? `${base}/api/v1/social/oauth/callback/facebook` : ''),
+    instagramRedirectUri: env('META_INSTAGRAM_REDIRECT_URI') || (base ? `${base}/api/v1/social/oauth/callback/instagram` : ''),
+    webhookVerifyToken: env('META_WEBHOOK_VERIFY_TOKEN'),
+    stateSecret: env('SOCIAL_STATE_SECRET') || env('GHL_STATE_SECRET') || env('AUTH_SESSION_SECRET'),
+  };
+}
+
+export interface TikTokConfig {
+  clientKey: string;
+  clientSecret: string;
+  redirectUri: string;
+  stateSecret: string;
+}
+
+export function getTikTokConfig(): TikTokConfig {
+  const base = appBaseUrl();
+  return {
+    clientKey: env('TIKTOK_CLIENT_KEY'),
+    clientSecret: env('TIKTOK_CLIENT_SECRET'),
+    redirectUri: env('TIKTOK_REDIRECT_URI') || (base ? `${base}/api/v1/social/oauth/callback/tiktok` : ''),
+    stateSecret: env('SOCIAL_STATE_SECRET') || env('GHL_STATE_SECRET') || env('AUTH_SESSION_SECRET'),
+  };
+}
+
+export function isMetaConfigured(): boolean {
+  const cfg = getMetaConfig();
+  return Boolean(cfg.appId && cfg.appSecret);
+}
+
+export function isTikTokConfigured(): boolean {
+  const cfg = getTikTokConfig();
+  return Boolean(cfg.clientKey && cfg.clientSecret);
+}
+
+export function isSocialPlatformConfigured(platform: SocialPlatform): boolean {
+  return platform === 'tiktok' ? isTikTokConfigured() : isMetaConfigured();
+}
+
+/** Dedicated social token key; falls back to the shared credential encryption key. */
+export function resolveSocialTokenKey(): Buffer {
+  const override = env('SOCIAL_TOKEN_ENCRYPTION_KEY');
+  const key = override ? resolveEncryptionKey(override) : resolveEncryptionKey();
+  if (!key) {
+    throw new Error(
+      'Social token encryption key is not configured. Set SOCIAL_TOKEN_ENCRYPTION_KEY or WA_AUTH_ENCRYPTION_KEY.'
+    );
+  }
+  return key;
+}
+
+export function isSocialEncryptionConfigured(): boolean {
+  try {
+    resolveSocialTokenKey();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function getMissingConfig(platform: SocialPlatform): string[] {
+  const missing: string[] = [];
+  if (platform === 'facebook' || platform === 'instagram') {
+    const cfg = getMetaConfig();
+    if (!cfg.appId) missing.push('META_APP_ID');
+    if (!cfg.appSecret) missing.push('META_APP_SECRET');
+    if (platform === 'facebook' && !cfg.facebookRedirectUri) missing.push('META_FACEBOOK_REDIRECT_URI');
+    if (platform === 'instagram' && !cfg.instagramRedirectUri) missing.push('META_INSTAGRAM_REDIRECT_URI');
+  } else {
+    const cfg = getTikTokConfig();
+    if (!cfg.clientKey) missing.push('TIKTOK_CLIENT_KEY');
+    if (!cfg.clientSecret) missing.push('TIKTOK_CLIENT_SECRET');
+    if (!cfg.redirectUri) missing.push('TIKTOK_REDIRECT_URI');
+  }
+  return missing;
+}

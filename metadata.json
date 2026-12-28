@@ -1,0 +1,6 @@
+{
+  "name": "MARKA CRM",
+  "description": "Multi-tenant SaaS CRM turning WhatsApp conversations into organized sales operations, automated workflows, and AI agents.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

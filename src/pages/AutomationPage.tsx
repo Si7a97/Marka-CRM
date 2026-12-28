@@ -1,0 +1,732 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  Activity,
+  CheckCircle2,
+  Copy,
+  History,
+  Loader2,
+  Pause,
+  Play,
+  Plus,
+  Redo2,
+  Save,
+  ShieldCheck,
+  Trash2,
+  Undo2,
+  Webhook,
+  Workflow as WorkflowIcon,
+  Zap,
+} from 'lucide-react';
+import type {
+  AIAgent,
+  Contact,
+  DurableNodeExecutionTrace,
+  DurableWorkflowExecution,
+  Pipeline,
+  RegisteredEventDefinition,
+  Tag,
+  TeamUser,
+  TriggerLibraryCategory,
+  WebhookTriggerPublic,
+  Workflow,
+  WorkflowActionDefinitionPublic,
+  WorkflowExecution,
+  WorkflowGraphDefinition,
+  WorkflowNode,
+  WorkflowNodeKind,
+  WorkflowValidationResult,
+  WorkflowVariableField,
+  WorkflowVersionSnapshot,
+} from '../types.ts';
+import { api } from '../lib/api.ts';
+import { formatRelativeTime } from '../lib/format.ts';
+import type { Lang } from '../lib/i18n.ts';
+import { TriggerLibraryPanel } from '../components/TriggerLibraryPanel.tsx';
+import { WebhookTriggersPanel } from '../components/WebhookTriggersPanel.tsx';
+import { WorkflowCanvas } from '../components/workflows/WorkflowCanvas.tsx';
+import { NodeLibraryPanel } from '../components/workflows/NodeLibraryPanel.tsx';
+import { NodeConfigDrawer } from '../components/workflows/NodeConfigDrawer.tsx';
+import {
+  ExecutionTraceBanner,
+  TestRunModal,
+  ValidationModal,
+  VersionHistoryModal,
+} from '../components/workflows/WorkflowModals.tsx';
+
+interface AutomationPageProps {
+  tenantId: string;
+  workflows: Workflow[];
+  executions: WorkflowExecution[];
+  tags: Tag[];
+  users: TeamUser[];
+  pipelines: Pipeline[];
+  agents: AIAgent[];
+  lang: Lang;
+  onCreateWorkflow: (body: Partial<Workflow>) => Promise<void>;
+  onUpdateWorkflow: (id: string, body: Partial<Workflow>) => Promise<void>;
+  onDuplicateWorkflow: (id: string) => Promise<void>;
+  onDeleteWorkflow: (id: string) => Promise<void>;
+  onTestRunWorkflow: (id: string, payload?: Record<string, any>) => Promise<WorkflowExecution>;
+}
+
+const EMPTY_GRAPH: WorkflowGraphDefinition = { nodes: [], edges: [], viewport: { x: 40, y: 20, zoom: 0.92 } };
+
+export function AutomationPage({
+  tenantId,
+  workflows,
+  tags,
+  users,
+  pipelines,
+  lang,
+  onCreateWorkflow,
+  onDuplicateWorkflow,
+  onDeleteWorkflow,
+}: AutomationPageProps) {
+  const isAr = lang === 'ar';
+  const [section, setSection] = useState<'builder' | 'executions' | 'triggers' | 'webhooks'>('builder');
+  const [selectedWorkflowId, setSelectedWorkflowId] = useState(workflows[0]?.id || '');
+
+  // Registry & metadata
+  const [actions, setActions] = useState<WorkflowActionDefinitionPublic[]>([]);
+  const [events, setEvents] = useState<RegisteredEventDefinition[]>([]);
+  const [triggerCategories, setTriggerCategories] = useState<TriggerLibraryCategory[]>([]);
+  const [webhooks, setWebhooks] = useState<WebhookTriggerPublic[]>([]);
+  const [contacts, setContacts] = useState<Contact[]>([]);
+  const [variables, setVariables] = useState<WorkflowVariableField[]>([]);
+  const [durableExecutions, setDurableExecutions] = useState<DurableWorkflowExecution[]>([]);
+
+  // Active graph editor state with Undo/Redo
+  const [graph, setGraph] = useState<WorkflowGraphDefinition>(EMPTY_GRAPH);
+  const [undoStack, setUndoStack] = useState<WorkflowGraphDefinition[]>([]);
+  const [redoStack, setRedoStack] = useState<WorkflowGraphDefinition[]>([]);
+  const [versions, setVersions] = useState<WorkflowVersionSnapshot[]>([]);
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [dirty, setDirty] = useState(false);
+  const [loadingGraph, setLoadingGraph] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [publishing, setPublishing] = useState(false);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [migratedBanner, setMigratedBanner] = useState(false);
+
+  // Modals & visual trace
+  const [validationResult, setValidationResult] = useState<WorkflowValidationResult | null>(null);
+  const [showTestModal, setShowTestModal] = useState(false);
+  const [showVersionsModal, setShowVersionsModal] = useState(false);
+  const [activeTrace, setActiveTrace] = useState<DurableWorkflowExecution | null>(null);
+
+  const activeWorkflow = useMemo(
+    () => workflows.find((w) => w.id === selectedWorkflowId) || workflows[0] || null,
+    [workflows, selectedWorkflowId]
+  );
+
+  const selectedNode = useMemo(
+    () => graph.nodes.find((n) => n.id === selectedNodeId) || null,
+    [graph.nodes, selectedNodeId]
+  );
+
+  const traceByNodeId = useMemo(() => {
+    const map = new Map<string, DurableNodeExecutionTrace>();
+    if (!activeTrace) return map;
+    for (const tr of activeTrace.nodeTraces) {
+      map.set(tr.nodeId, tr);
+    }
+    return map;
+  }, [activeTrace]);
+
+  const toast = (msg: string) => {
+    setStatusMsg(msg);
+    setTimeout(() => setStatusMsg((prev) => (prev === msg ? null : prev)), 4000);
+  };
+
+  // Load dynamic Actions, Events, Webhooks, Executions, Contacts
+  const loadRegistries = useCallback(async () => {
+    const [actRes, evRes, whRes, exRes, ctRes] = await Promise.all([
+      api.getWorkflowV2Actions(tenantId).catch(() => ({ actions: [] })),
+      api.getAutomationEvents(tenantId).catch(() => ({ events: [], categories: [] })),
+      api.getWebhookTriggers(tenantId).catch(() => ({ webhooks: [] })),
+      api.getWorkflowV2Executions(tenantId).catch(() => ({ executions: [], migrationBackups: [] })),
+      api.getWorkspace(tenantId).catch(() => null),
+    ]);
+    setActions(actRes.actions || []);
+    setEvents(evRes.events || []);
+    setTriggerCategories(evRes.categories || []);
+    setWebhooks(whRes.webhooks || []);
+    setDurableExecutions(exRes.executions || []);
+    if (ctRes?.contacts) setContacts(ctRes.contacts);
+  }, [tenantId]);
+
+  useEffect(() => {
+    void loadRegistries();
+  }, [loadRegistries]);
+
+  useEffect(() => {
+    if (!workflows.find((w) => w.id === selectedWorkflowId)) {
+      setSelectedWorkflowId(workflows[0]?.id || '');
+    }
+  }, [workflows, selectedWorkflowId]);
+
+  // Load active workflow graph + versions
+  useEffect(() => {
+    if (!activeWorkflow) {
+      setGraph(EMPTY_GRAPH);
+      setVersions([]);
+      return;
+    }
+    let cancelled = false;
+    setLoadingGraph(true);
+    setSelectedNodeId(null);
+    setActiveTrace(null);
+    setUndoStack([]);
+    setRedoStack([]);
+    api
+      .getWorkflowV2Graph(tenantId, activeWorkflow.id)
+      .then((res) => {
+        if (cancelled) return;
+        setGraph(res.graph);
+        setVersions(res.versions || []);
+        setMigratedBanner(Boolean(res.migrated));
+        setDirty(false);
+      })
+      .catch(() => {
+        if (!cancelled) setGraph(activeWorkflow.graph || EMPTY_GRAPH);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingGraph(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeWorkflow?.id, tenantId]);
+
+  // Load contextual variables for selected node
+  useEffect(() => {
+    if (!activeWorkflow) return;
+    api
+      .getWorkflowV2Variables(tenantId, activeWorkflow.id, selectedNodeId || undefined)
+      .then((res) => setVariables(res.variables || []))
+      .catch(() => {});
+  }, [tenantId, activeWorkflow?.id, selectedNodeId, graph.edges.length]);
+
+  const mutateGraph = useCallback(
+    (updater: (prev: WorkflowGraphDefinition) => WorkflowGraphDefinition) => {
+      setGraph((prev) => {
+        const next = updater(prev);
+        setUndoStack((u) => [...u.slice(-24), prev]);
+        setRedoStack([]);
+        setDirty(true);
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleUndo = useCallback(() => {
+    setUndoStack((u) => {
+      if (u.length === 0) return u;
+      const prev = u[u.length - 1];
+      setRedoStack((r) => [...r, graph]);
+      setGraph(prev);
+      setDirty(true);
+      return u.slice(0, -1);
+    });
+  }, [graph]);
+
+  const handleRedo = useCallback(() => {
+    setRedoStack((r) => {
+      if (r.length === 0) return r;
+      const next = r[r.length - 1];
+      setUndoStack((u) => [...u, graph]);
+      setGraph(next);
+      setDirty(true);
+      return r.slice(0, -1);
+    });
+  }, [graph]);
+
+  // Keyboard shortcuts for Undo / Redo
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [handleUndo, handleRedo]);
+
+  const handleAddControlNode = (
+    kind: WorkflowNodeKind,
+    label: string,
+    subtitle: string,
+    config: Record<string, any> = {}
+  ) => {
+    const id = `n_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+    const yMax = graph.nodes.reduce((m, n) => Math.max(m, n.position?.y || 0), 40);
+    const newNode: WorkflowNode = {
+      id,
+      kind,
+      label,
+      subtitle,
+      enabled: true,
+      retries: 1,
+      onError: 'fail',
+      position: { x: 260, y: yMax + 140 },
+      config: JSON.parse(JSON.stringify(config)),
+    };
+    mutateGraph((prev) => ({
+      ...prev,
+      nodes: [...prev.nodes, newNode],
+    }));
+    setSelectedNodeId(id);
+  };
+
+  const handleAddActionNode = (action: WorkflowActionDefinitionPublic) => {
+    const id = `act_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+    const yMax = graph.nodes.reduce((m, n) => Math.max(m, n.position?.y || 0), 40);
+    const newNode: WorkflowNode = {
+      id,
+      kind: action.id === 'http.request' ? 'http_request' : 'action',
+      label: action.displayName,
+      subtitle: action.category,
+      actionId: action.id,
+      enabled: true,
+      retries: action.retryPolicy.maxRetries,
+      onError: action.errorHandling === 'skip_continue' ? 'skip_continue' : 'fail',
+      position: { x: 260, y: yMax + 140 },
+      config: { params: {} },
+    };
+    mutateGraph((prev) => ({
+      ...prev,
+      nodes: [...prev.nodes, newNode],
+    }));
+    setSelectedNodeId(id);
+  };
+
+  const handleMoveNode = (nodeId: string, position: { x: number; y: number }) => {
+    setGraph((prev) => ({
+      ...prev,
+      nodes: prev.nodes.map((n) => (n.id === nodeId ? { ...n, position } : n)),
+    }));
+    setDirty(true);
+  };
+
+  const handleUpdateNode = (nodeId: string, patch: Partial<WorkflowNode>) => {
+    mutateGraph((prev) => ({
+      ...prev,
+      nodes: prev.nodes.map((n) => (n.id === nodeId ? { ...n, ...patch } : n)),
+    }));
+  };
+
+  const handleDeleteNode = (nodeId: string) => {
+    mutateGraph((prev) => ({
+      ...prev,
+      nodes: prev.nodes.filter((n) => n.id !== nodeId),
+      edges: prev.edges.filter((e) => e.sourceNodeId !== nodeId && e.targetNodeId !== nodeId),
+    }));
+    if (selectedNodeId === nodeId) setSelectedNodeId(null);
+  };
+
+  const handleConnect = (sourceNodeId: string, sourceHandle: string, targetNodeId: string, label?: string) => {
+    mutateGraph((prev) => {
+      const filtered = prev.edges.filter(
+        (e) => !(e.sourceNodeId === sourceNodeId && e.sourceHandle === sourceHandle)
+      );
+      return {
+        ...prev,
+        edges: [
+          ...filtered,
+          { id: `e_${sourceNodeId}_${sourceHandle}_${targetNodeId}`, sourceNodeId, sourceHandle, targetNodeId, label },
+        ],
+      };
+    });
+  };
+
+  const handleDeleteEdge = (edgeId: string) => {
+    mutateGraph((prev) => ({ ...prev, edges: prev.edges.filter((e) => e.id !== edgeId) }));
+  };
+
+  const handleSaveDraft = async () => {
+    if (!activeWorkflow) return;
+    setSaving(true);
+    try {
+      const res = await api.saveWorkflowV2Graph(tenantId, activeWorkflow.id, { graph });
+      setVersions(res.versions || []);
+      setDirty(false);
+      toast(isAr ? 'تم حفظ مسودة المخطط.' : `Saved draft v${res.workflow.version}.`);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Save failed.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleValidate = async () => {
+    if (!activeWorkflow) return;
+    const res = await api.validateWorkflowV2(tenantId, activeWorkflow.id, graph);
+    setValidationResult(res);
+  };
+
+  const handlePublish = async () => {
+    if (!activeWorkflow) return;
+    setPublishing(true);
+    try {
+      await api.saveWorkflowV2Graph(tenantId, activeWorkflow.id, { graph });
+      const res = await api.publishWorkflowV2(tenantId, activeWorkflow.id);
+      setVersions(res.versions || []);
+      setDirty(false);
+      toast(isAr ? `تم نشر النسخة v${res.snapshot.version}` : `Published workflow v${res.snapshot.version}.`);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Publish failed.');
+      await handleValidate();
+    } finally {
+      setPublishing(false);
+    }
+  };
+
+  const handleTestRun = async (opts: { contactId?: string; payload: Record<string, unknown> }) => {
+    if (!activeWorkflow) return;
+    if (dirty) await api.saveWorkflowV2Graph(tenantId, activeWorkflow.id, { graph });
+    const res = await api.testWorkflowV2(tenantId, activeWorkflow.id, opts);
+    setActiveTrace(res.execution);
+    await loadRegistries();
+    toast(`Dry-run trace loaded (${res.execution.status}, ${res.execution.nodeTraces.length} nodes).`);
+  };
+
+  const handleRestoreVersion = async (version: number) => {
+    if (!activeWorkflow) return;
+    const res = await api.restoreWorkflowV2Version(tenantId, activeWorkflow.id, version);
+    setGraph(res.graph);
+    setVersions(res.versions || []);
+    setDirty(false);
+    toast(`Restored v${version} as draft.`);
+  };
+
+  return (
+    <div className="h-full flex flex-col overflow-hidden" style={{ backgroundColor: 'var(--ar-bg)' }}>
+      {/* Top Bar */}
+      <div
+        className="px-4 py-2.5 border-b flex flex-wrap items-center justify-between gap-2 shrink-0"
+        style={{ backgroundColor: 'var(--ar-surface)', borderColor: 'var(--ar-border)' }}
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1 p-0.5 rounded-lg" style={{ backgroundColor: 'var(--ar-surface-muted)' }}>
+            {(
+              [
+                ['builder', isAr ? 'مصمم المخططات' : 'Visual Builder', WorkflowIcon],
+                ['executions', isAr ? `السجلات (${durableExecutions.length})` : `Executions (${durableExecutions.length})`, Activity],
+                ['triggers', isAr ? 'مكتبة المشغلات' : 'Trigger Library', Zap],
+                ['webhooks', isAr ? 'ويب هوك' : 'Webhooks', Webhook],
+              ] as const
+            ).map(([k, label, Icon]) => (
+              <button
+                key={k}
+                type="button"
+                onClick={() => setSection(k)}
+                className="px-2.5 py-1 rounded-md text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                style={
+                  section === k
+                    ? { backgroundColor: 'var(--ar-surface)', color: 'var(--ar-text)' }
+                    : { color: 'var(--ar-text-muted)' }
+                }
+              >
+                <Icon className="w-3.5 h-3.5" />
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {section === 'builder' && (
+            <>
+              <select
+                value={activeWorkflow?.id || ''}
+                onChange={(e) => setSelectedWorkflowId(e.target.value)}
+                className="px-2.5 py-1.5 rounded-lg border text-xs font-medium max-w-[240px]"
+                style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+              >
+                {workflows.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    {w.name} (v{w.version} · {w.status})
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() =>
+                  void onCreateWorkflow({
+                    name: `Workflow ${workflows.length + 1}`,
+                    triggerType: 'message.incoming.received',
+                  })
+                }
+                className="px-2.5 py-1.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
+                style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+              >
+                <Plus className="w-3.5 h-3.5" /> {isAr ? 'جديد' : 'New'}
+              </button>
+            </>
+          )}
+        </div>
+
+        {section === 'builder' && activeWorkflow && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {statusMsg && (
+              <span className="text-[11px] font-medium px-2" style={{ color: 'var(--ar-success)' }}>
+                {statusMsg}
+              </span>
+            )}
+            <button type="button" onClick={handleUndo} disabled={undoStack.length === 0} className="p-1.5 rounded border cursor-pointer disabled:opacity-40" style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }} title="Undo">
+              <Undo2 className="w-3.5 h-3.5" />
+            </button>
+            <button type="button" onClick={handleRedo} disabled={redoStack.length === 0} className="p-1.5 rounded border cursor-pointer disabled:opacity-40" style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }} title="Redo">
+              <Redo2 className="w-3.5 h-3.5" />
+            </button>
+            <button type="button" onClick={() => setShowVersionsModal(true)} className="px-2 py-1.5 rounded border text-xs inline-flex items-center gap-1 cursor-pointer" style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-text-secondary)' }}>
+              <History className="w-3.5 h-3.5" /> v{activeWorkflow.version}
+            </button>
+            <button type="button" onClick={() => void onDuplicateWorkflow(activeWorkflow.id)} className="p-1.5 rounded border cursor-pointer" style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-text-secondary)' }} title="Duplicate">
+              <Copy className="w-3.5 h-3.5" />
+            </button>
+            <button type="button" onClick={() => void onDeleteWorkflow(activeWorkflow.id)} className="p-1.5 rounded border cursor-pointer" style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-danger)' }} title="Delete">
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+            <button type="button" onClick={() => void handleValidate()} className="px-2.5 py-1.5 rounded border text-xs font-medium inline-flex items-center gap-1 cursor-pointer" style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}>
+              <ShieldCheck className="w-3.5 h-3.5" /> Validate
+            </button>
+            <button type="button" onClick={() => setShowTestModal(true)} className="px-2.5 py-1.5 rounded border text-xs font-medium inline-flex items-center gap-1 cursor-pointer" style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-primary-ink)' }}>
+              <Play className="w-3.5 h-3.5" /> Test
+            </button>
+            <button type="button" onClick={() => void handleSaveDraft()} disabled={saving} className="px-2.5 py-1.5 rounded border text-xs font-medium inline-flex items-center gap-1 cursor-pointer" style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}>
+              {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+              {dirty ? 'Save*' : 'Save'}
+            </button>
+            <button type="button" onClick={() => void handlePublish()} disabled={publishing} className="px-3 py-1.5 rounded text-xs font-medium inline-flex items-center gap-1 cursor-pointer" style={{ backgroundColor: 'var(--ar-primary)', color: 'var(--ar-primary-foreground)' }}>
+              {publishing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
+              Publish
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Main Content */}
+      <div className="flex-1 min-h-0 overflow-hidden p-3 flex flex-col gap-2">
+        {section === 'builder' && (
+          <>
+            {migratedBanner && (
+              <div className="px-3 py-1.5 rounded-lg border text-[11px]" style={{ backgroundColor: 'var(--ar-surface-muted)', borderColor: 'var(--ar-border)', color: 'var(--ar-text-secondary)' }}>
+                Legacy linear workflow safely migrated to directed graph. Original linear backup preserved in PostgreSQL.
+              </div>
+            )}
+            {activeTrace && <ExecutionTraceBanner execution={activeTrace} onClear={() => setActiveTrace(null)} />}
+
+            {!activeWorkflow ? (
+              <div className="flex-1 flex items-center justify-center text-sm" style={{ color: 'var(--ar-text-muted)' }}>
+                Create a workflow to open the visual graph builder.
+              </div>
+            ) : loadingGraph ? (
+              <div className="flex-1 flex items-center justify-center text-xs" style={{ color: 'var(--ar-text-muted)' }}>
+                <Loader2 className="w-4 h-4 animate-spin me-2" /> Loading workflow graph...
+              </div>
+            ) : (
+              <div className={`flex-1 min-h-0 grid gap-3 ${selectedNode ? 'grid-cols-1 lg:grid-cols-[248px_1fr_320px]' : 'grid-cols-1 lg:grid-cols-[248px_1fr]'}`}>
+                <NodeLibraryPanel
+                  actions={actions}
+                  onAddControlNode={handleAddControlNode}
+                  onAddActionNode={handleAddActionNode}
+                />
+                <WorkflowCanvas
+                  graph={graph}
+                  selectedNodeId={selectedNodeId}
+                  traceByNodeId={activeTrace ? traceByNodeId : undefined}
+                  onSelectNode={setSelectedNodeId}
+                  onMoveNode={handleMoveNode}
+                  onConnect={handleConnect}
+                  onDeleteEdge={handleDeleteEdge}
+                  onDeleteNode={handleDeleteNode}
+                />
+                {selectedNode && (
+                  <NodeConfigDrawer
+                    node={selectedNode}
+                    actions={actions}
+                    events={events}
+                    variables={variables}
+                    tags={tags}
+                    users={users}
+                    pipelines={pipelines}
+                    workflows={workflows}
+                    trace={traceByNodeId.get(selectedNode.id)}
+                    onUpdateNode={handleUpdateNode}
+                    onClose={() => setSelectedNodeId(null)}
+                  />
+                )}
+              </div>
+            )}
+          </>
+        )}
+
+        {section === 'executions' && (
+          <div className="flex-1 overflow-y-auto space-y-2">
+            {durableExecutions.length === 0 ? (
+              <div className="rounded-xl border p-8 text-center text-xs" style={{ backgroundColor: 'var(--ar-surface)', borderColor: 'var(--ar-border)', color: 'var(--ar-text-muted)' }}>
+                No durable workflow executions yet. Run a Test Run from the Visual Builder to inspect traces.
+              </div>
+            ) : (
+              durableExecutions.map((ex) => (
+                <div
+                  key={ex.id}
+                  className="rounded-xl border p-3.5 flex flex-wrap items-center justify-between gap-3"
+                  style={{ backgroundColor: 'var(--ar-surface)', borderColor: 'var(--ar-border)' }}
+                >
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="font-semibold" style={{ color: 'var(--ar-text)' }}>{ex.workflowName}</span>
+                      <span className="font-mono text-[10px] px-1.5 py-0.5 rounded border" style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-text-muted)' }}>
+                        v{ex.pinnedVersion}
+                      </span>
+                      <span className="text-[11px] font-medium" style={{ color: ex.status === 'failed' ? 'var(--ar-danger)' : ex.status === 'completed' || ex.status === 'exited_goal' ? 'var(--ar-success)' : 'var(--ar-primary-ink)' }}>
+                        {ex.status}
+                      </span>
+                      {ex.testMode && <span className="text-[10px] font-mono px-1.5 rounded bg-black/10">DRY-RUN</span>}
+                    </div>
+                    <div className="text-[11px]" style={{ color: 'var(--ar-text-muted)' }}>
+                      {ex.triggerEvent} · {ex.contactName || 'no contact'} · {ex.nodeTraces.length} nodes · {ex.durationMs}ms · {formatRelativeTime(ex.startedAt)}
+                    </div>
+                    {ex.error && <div className="text-[11px]" style={{ color: 'var(--ar-danger)' }}>{ex.error}</div>}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedWorkflowId(ex.workflowId);
+                        setActiveTrace(ex);
+                        setSection('builder');
+                      }}
+                      className="px-2.5 py-1 rounded border text-[11px] font-medium cursor-pointer"
+                      style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-primary-ink)' }}
+                    >
+                      Inspect Trace
+                    </button>
+                    {(ex.status === 'waiting' || ex.status === 'running') && (
+                      <button
+                        type="button"
+                        onClick={() => void api.pauseWorkflowV2Execution(tenantId, ex.id).then(loadRegistries)}
+                        className="p-1.5 rounded border cursor-pointer"
+                        style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+                        title="Pause"
+                      >
+                        <Pause className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    {ex.status === 'paused' && (
+                      <button
+                        type="button"
+                        onClick={() => void api.resumeWorkflowV2Execution(tenantId, ex.id).then(loadRegistries)}
+                        className="p-1.5 rounded border cursor-pointer"
+                        style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-success)' }}
+                        title="Resume"
+                      >
+                        <Play className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                    {(ex.status === 'waiting' || ex.status === 'paused' || ex.status === 'running') && (
+                      <button
+                        type="button"
+                        onClick={() => void api.cancelWorkflowV2Execution(tenantId, ex.id).then(loadRegistries)}
+                        className="px-2 py-1 rounded border text-[11px] cursor-pointer"
+                        style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-danger)' }}
+                      >
+                        Cancel
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+
+        {section === 'triggers' && (
+          <div className="flex-1 overflow-y-auto">
+            <TriggerLibraryPanel
+              events={events}
+              categories={triggerCategories}
+              categoryCounts={events.reduce<Record<string, number>>((acc, ev) => {
+                acc[ev.category] = (acc[ev.category] || 0) + 1;
+                acc['All Events'] = (acc['All Events'] || 0) + 1;
+                return acc;
+              }, {})}
+              selectedEventId={String(graph.nodes.find((n) => n.kind === 'trigger')?.config?.eventType || '')}
+              onRegisterCustomEvent={async (input) => {
+                const res = await api.registerCustomEvent(tenantId, input);
+                await loadRegistries();
+                return res.event;
+              }}
+              onSelectEvent={(ev) => {
+                if (activeWorkflow) {
+                  mutateGraph((prev) => ({
+                    ...prev,
+                    nodes: prev.nodes.map((n) =>
+                      n.kind === 'trigger'
+                        ? { ...n, label: ev.displayName, config: { ...n.config, eventType: ev.eventId } }
+                        : n
+                    ),
+                  }));
+                  setSection('builder');
+                  toast(`Trigger set to ${ev.displayName}`);
+                }
+              }}
+            />
+          </div>
+        )}
+
+        {section === 'webhooks' && (
+          <div className="flex-1 overflow-y-auto">
+            <WebhookTriggersPanel
+              webhooks={webhooks}
+              onRefresh={loadRegistries}
+              onCreate={async (input) => {
+                const res = await api.createWebhookTrigger(tenantId, input);
+                await loadRegistries();
+                return res;
+              }}
+              onToggleEnabled={async (id, enabled) => {
+                await api.updateWebhookTrigger(tenantId, id, { enabled });
+                await loadRegistries();
+              }}
+              onRotateSecret={async (id) => {
+                const res = await api.rotateWebhookSecret(tenantId, id);
+                await loadRegistries();
+                return res;
+              }}
+              onDelete={async (id) => {
+                await api.deleteWebhookTrigger(tenantId, id);
+                await loadRegistries();
+              }}
+              onLoadLogs={async (id) => {
+                const res = await api.getWebhookLogs(tenantId, id);
+                return res.logs;
+              }}
+            />
+          </div>
+        )}
+      </div>
+
+      {validationResult && (
+        <ValidationModal result={validationResult} onClose={() => setValidationResult(null)} />
+      )}
+      {showTestModal && (
+        <TestRunModal
+          contacts={contacts}
+          onRun={handleTestRun}
+          onClose={() => setShowTestModal(false)}
+        />
+      )}
+      {showVersionsModal && (
+        <VersionHistoryModal
+          versions={versions}
+          onRestore={handleRestoreVersion}
+          onClose={() => setShowVersionsModal(false)}
+        />
+      )}
+    </div>
+  );
+}

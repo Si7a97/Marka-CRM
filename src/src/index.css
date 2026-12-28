@@ -1,0 +1,181 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+/*
+ * AutoRebh CRM — Centralized Design Tokens
+ * Update these variables to match the exact AutoRebh Landing Page palette at any time.
+ */
+:root {
+  --ar-bg: #f6f7f9;
+  --ar-surface: #ffffff;
+  --ar-surface-muted: #f0f2f5;
+  --ar-surface-elevated: #ffffff;
+  --ar-border: #e2e6ec;
+  --ar-border-subtle: #edf0f4;
+  --ar-text: #0f172a;
+  --ar-text-secondary: #475569;
+  --ar-text-muted: #64748b;
+
+  /* Brand Tokens (Aligned to AutoRebh Logo Turquoise-Emerald) */
+  --ar-primary: #0d9488;
+  --ar-primary-hover: #0f766e;
+  --ar-primary-soft: #e6f9f6;
+  --ar-primary-ink: #0f766e;
+  --ar-on-primary: #ffffff;
+
+  /* Semantic Tokens */
+  --ar-success: #15803d;
+  --ar-success-soft: #eaf6ee;
+  --ar-warning: #b45309;
+  --ar-warning-soft: #fef5e7;
+  --ar-danger: #b91c1c;
+  --ar-danger-soft: #fcecec;
+  --ar-info: #1d4ed8;
+  --ar-info-soft: #ebf2fe;
+
+  /* Typography */
+  --ar-font-display: "Plus Jakarta Sans", "IBM Plex Sans Arabic", system-ui, sans-serif;
+  --ar-font-body: "DM Sans", "IBM Plex Sans Arabic", system-ui, sans-serif;
+  --ar-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  /* Radius Scale */
+  --ar-radius-sm: 6px;
+  --ar-radius-md: 8px;
+  --ar-radius-lg: 12px;
+}
+
+.dark {
+  --ar-bg: #07121e;
+  --ar-surface: #0e1c2b;
+  --ar-surface-muted: #142538;
+  --ar-surface-elevated: #122234;
+  --ar-border: #1e334a;
+  --ar-border-subtle: #16283c;
+  --ar-text: #f1f5f9;
+  --ar-text-secondary: #cbd5e1;
+  --ar-text-muted: #8fa5bc;
+
+  /* Brand Tokens in Dark Mode (AutoRebh AR Monogram Glow) */
+  --ar-primary: #1ad1b4;
+  --ar-primary-hover: #36e2c6;
+  --ar-primary-soft: rgba(26, 209, 180, 0.14);
+  --ar-primary-ink: #4be8ce;
+  --ar-on-primary: #06211e;
+
+  /* Semantic Tokens in Dark Mode */
+  --ar-success: #4ade80;
+  --ar-success-soft: rgba(34, 197, 94, 0.14);
+  --ar-warning: #fbbf24;
+  --ar-warning-soft: rgba(245, 158, 11, 0.14);
+  --ar-danger: #f87171;
+  --ar-danger-soft: rgba(239, 68, 68, 0.14);
+  --ar-info: #60a5fa;
+  --ar-info-soft: rgba(59, 130, 246, 0.14);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    background-color: var(--ar-bg);
+    color: var(--ar-text);
+    font-family: var(--ar-font-body);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4,
+  .font-display {
+    font-family: var(--ar-font-display);
+  }
+
+  .font-mono,
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.ar-surface {
+  background-color: var(--ar-surface);
+  border: 1px solid var(--ar-border);
+}
+
+.ar-surface-muted {
+  background-color: var(--ar-surface-muted);
+}
+
+.ar-btn-primary {
+  background-color: var(--ar-primary);
+  color: var(--ar-on-primary);
+  transition: background-color 160ms cubic-bezier(0.16, 1, 0.3, 1), opacity 160ms ease;
+}
+
+.ar-btn-primary:hover:not(:disabled) {
+  background-color: var(--ar-primary-hover);
+}
+
+.ar-btn-primary:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.ar-btn-secondary {
+  background-color: var(--ar-surface);
+  color: var(--ar-text);
+  border: 1px solid var(--ar-border);
+  transition: background-color 160ms cubic-bezier(0.16, 1, 0.3, 1), border-color 160ms ease;
+}
+
+.ar-btn-secondary:hover:not(:disabled) {
+  background-color: var(--ar-surface-muted);
+}
+
+.ar-input {
+  background-color: var(--ar-surface);
+  color: var(--ar-text);
+  border: 1px solid var(--ar-border);
+  transition: border-color 160ms ease, box-shadow 160ms ease;
+}
+
+.ar-input:focus {
+  outline: none;
+  border-color: var(--ar-primary);
+  box-shadow: 0 0 0 2px var(--ar-primary-soft);
+}
+
+/* Subtle custom scrollbars for inbox & kanban */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--ar-border);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--ar-text-muted);
+}
+
+/* Reduced motion compliance */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

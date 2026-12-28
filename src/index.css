@@ -1,0 +1,389 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+/*
+ * MARKA CRM — Centralized Design Tokens
+ *
+ * Source of truth: ART/لوحة الهوية.pdf (MarKa brand identity board).
+ *  - Ink Navy       #1C1B2E  (60% — base surfaces, text, sidebar)
+ *  - Mustard Yellow #F4B731  (30% — fills, active states, primary actions)
+ *  - Tomato Red     #E8432E  (10% — single accent: alerts, hard shadows, brand stripe)
+ *  - Cream          #F3EAD9  (board background, light-mode canvas)
+ *  - Display: Lalezar (single 400 weight, headings)
+ *  - Body:    IBM Plex Sans Arabic (400–700, Arabic + Latin)
+ *
+ * Derived neutrals (borders / muted text / dark-mode tints) are ink- and cream-based tints.
+ * Every legacy --ar-* name is kept so existing components keep working.
+ */
+
+@theme {
+  --font-sans: "IBM Plex Sans Arabic", system-ui, sans-serif;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-xl: 10px;
+  --radius-2xl: 14px;
+}
+
+:root {
+  /* Raw brand palette */
+  --marka-ink: #1c1b2e;
+  --marka-mustard: #f4b731;
+  --marka-red: #e8432e;
+  --marka-cream: #f3ead9;
+
+  /* Surfaces & text */
+  --ar-bg: #f3ead9;
+  --ar-surface: #fffcf4;
+  --ar-surface-muted: #f6eee0;
+  --ar-surface-elevated: #ffffff;
+  --ar-border: #d6cbb3;
+  --ar-border-subtle: #e6dcc8;
+  --ar-text: #1c1b2e;
+  --ar-text-secondary: #4b4a60;
+  --ar-text-muted: #76728a;
+
+  /* Brand action tokens */
+  --ar-primary: #f4b731;
+  --ar-primary-hover: #e6a821;
+  --ar-primary-soft: #fbedc4;
+  --ar-primary-ink: #1c1b2e;
+  --ar-primary-foreground: #1c1b2e;
+  --ar-on-primary: #1c1b2e;
+  --ar-btn-border: #1c1b2e;
+  --ar-accent: #e8432e;
+  --ar-accent-soft: #fce4df;
+  --ar-halftone-dot: rgba(232, 67, 46, 0.22);
+
+  /* Semantic tokens */
+  --ar-success: #1e7b4b;
+  --ar-success-soft: #e3f3ea;
+  --ar-warning: #a86a00;
+  --ar-warning-soft: #fcefcf;
+  --ar-danger: #c8321e;
+  --ar-danger-soft: #fbe3de;
+  --ar-info: #2a4fa8;
+  --ar-info-soft: #e6ecfa;
+
+  /* Chart series (brand colors only) */
+  --ar-chart-1: #1c1b2e;
+  --ar-chart-2: #e8432e;
+  --ar-chart-3: #d99a1e;
+
+  /* Sidebar (ink panel in light mode) */
+  --ar-sidebar-bg: #1c1b2e;
+  --ar-sidebar-border: #2f2e46;
+  --ar-sidebar-text: #ece5d2;
+  --ar-sidebar-muted: #9d99b0;
+  --ar-sidebar-hover: rgba(243, 234, 217, 0.08);
+  --ar-sidebar-accent: #f4b731;
+  --ar-sidebar-card: rgba(243, 234, 217, 0.06);
+
+  /* Typography */
+  --ar-font-display: "Lalezar", "IBM Plex Sans Arabic", system-ui, sans-serif;
+  --ar-font-body: "IBM Plex Sans Arabic", system-ui, sans-serif;
+  --ar-font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  /* Radius scale */
+  --ar-radius-sm: 4px;
+  --ar-radius-md: 6px;
+  --ar-radius-lg: 8px;
+  --ar-radius-xl: 10px;
+
+  /* Brand elevation: hard offset shadows (no blur) */
+  --ar-shadow-card: 0 1px 0 rgba(28, 27, 46, 0.06);
+  --ar-shadow-brand: 3px 3px 0 var(--marka-red);
+  --ar-shadow-ink: 3px 3px 0 var(--marka-ink);
+  --ar-shadow-pop: 0 14px 34px -14px rgba(28, 27, 46, 0.38);
+  --ar-shadow-btn-hover: 3px 3px 0 var(--marka-ink);
+}
+
+.dark {
+  --ar-bg: #131223;
+  --ar-surface: #1c1b2e;
+  --ar-surface-muted: #252439;
+  --ar-surface-elevated: #232238;
+  --ar-border: #3a3852;
+  --ar-border-subtle: #2b2a41;
+  --ar-text: #f6f0e0;
+  --ar-text-secondary: #d7d0bc;
+  --ar-text-muted: #9e9ab4;
+
+  --ar-primary: #f4b731;
+  --ar-primary-hover: #ffc54a;
+  --ar-primary-soft: rgba(244, 183, 49, 0.16);
+  --ar-primary-ink: #f4b731;
+  --ar-primary-foreground: #1c1b2e;
+  --ar-on-primary: #1c1b2e;
+  --ar-btn-border: transparent;
+  --ar-accent: #ff6a52;
+  --ar-accent-soft: rgba(232, 67, 46, 0.16);
+  --ar-halftone-dot: rgba(232, 67, 46, 0.28);
+
+  --ar-success: #4ade80;
+  --ar-success-soft: rgba(74, 222, 128, 0.14);
+  --ar-warning: #fbbf24;
+  --ar-warning-soft: rgba(244, 183, 49, 0.14);
+  --ar-danger: #ff7a66;
+  --ar-danger-soft: rgba(232, 67, 46, 0.16);
+  --ar-info: #7aa2ff;
+  --ar-info-soft: rgba(122, 162, 255, 0.14);
+
+  --ar-chart-1: #f6f0e0;
+  --ar-chart-2: #ff6a52;
+  --ar-chart-3: #f4b731;
+
+  --ar-sidebar-bg: #100f1d;
+  --ar-sidebar-border: #25243a;
+
+  --ar-shadow-card: 0 1px 0 rgba(0, 0, 0, 0.3);
+  --ar-shadow-brand: 3px 3px 0 var(--marka-red);
+  --ar-shadow-ink: 3px 3px 0 #000000;
+  --ar-shadow-pop: 0 18px 40px -16px rgba(0, 0, 0, 0.7);
+  --ar-shadow-btn-hover: 3px 3px 0 var(--marka-red);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
+  body {
+    background-color: var(--ar-bg);
+    color: var(--ar-text);
+    font-family: var(--ar-font-body);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  ::selection {
+    background-color: var(--marka-mustard);
+    color: var(--marka-ink);
+  }
+
+  /* Lalezar ships a single 400 weight; keep headings un-synthesized. */
+  h1,
+  h2,
+  h3,
+  h4,
+  .font-display {
+    font-family: var(--ar-font-display);
+    font-weight: 400;
+    letter-spacing: 0;
+  }
+
+  .font-mono,
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--ar-primary);
+    outline-offset: 2px;
+  }
+
+  /* Tailwind v4 applies divide-* borders to children, so parent inline border-color does not inherit. */
+  .divide-y > :not(:last-child),
+  .divide-x > :not(:last-child) {
+    border-color: var(--ar-border-subtle);
+  }
+}
+
+.ar-surface {
+  background-color: var(--ar-surface);
+  border: 1px solid var(--ar-border);
+  box-shadow: var(--ar-shadow-card);
+}
+
+.ar-surface-muted {
+  background-color: var(--ar-surface-muted);
+}
+
+/* Featured panel: brand hard offset shadow */
+.ar-surface-brand {
+  box-shadow: var(--ar-shadow-ink);
+}
+
+/* Brand texture: halftone dot field (login hero, empty states) */
+.ar-halftone {
+  background-image: radial-gradient(var(--ar-halftone-dot) 1.2px, transparent 1.4px);
+  background-size: 14px 14px;
+}
+
+/* Brand accent stripe: short red underline under section titles */
+.ar-accent-stripe {
+  display: inline-block;
+  height: 3px;
+  width: 28px;
+  border-radius: 2px;
+  background-color: var(--ar-accent);
+}
+
+.ar-btn-primary {
+  background-color: var(--ar-primary);
+  color: var(--ar-on-primary);
+  border: 1.5px solid var(--ar-btn-border);
+  font-weight: 600;
+  transition:
+    background-color 160ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 160ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 160ms cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 160ms ease;
+}
+
+.ar-btn-primary:hover:not(:disabled) {
+  background-color: var(--ar-primary-hover);
+  box-shadow: var(--ar-shadow-btn-hover);
+  transform: translate(-1px, -1px);
+}
+
+.ar-btn-primary:active:not(:disabled) {
+  transform: translate(0, 0);
+  box-shadow: none;
+}
+
+.ar-btn-primary:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.ar-btn-secondary {
+  background-color: var(--ar-surface);
+  color: var(--ar-text);
+  border: 1px solid var(--ar-border);
+  font-weight: 500;
+  transition: background-color 160ms cubic-bezier(0.16, 1, 0.3, 1), border-color 160ms ease;
+}
+
+.ar-btn-secondary:hover:not(:disabled) {
+  background-color: var(--ar-surface-muted);
+  border-color: var(--ar-text-muted);
+}
+
+/* Buttons that sit on the ink sidebar panel */
+.ar-sidebar-btn {
+  background-color: transparent;
+  color: var(--ar-sidebar-text);
+  border: 1px solid var(--ar-sidebar-border);
+  transition: background-color 160ms ease, border-color 160ms ease;
+}
+
+.ar-sidebar-btn:hover {
+  background-color: var(--ar-sidebar-hover);
+  border-color: var(--ar-sidebar-muted);
+}
+
+.ar-input {
+  background-color: var(--ar-surface);
+  color: var(--ar-text);
+  border: 1px solid var(--ar-border);
+  transition: border-color 160ms ease, box-shadow 160ms ease;
+}
+
+.ar-input::placeholder {
+  color: var(--ar-text-muted);
+  opacity: 0.85;
+}
+
+.ar-input:focus {
+  outline: none;
+  border-color: var(--ar-primary);
+  box-shadow: 0 0 0 3px var(--ar-primary-soft);
+}
+
+/* Ink sidebar panel: re-map surface/text tokens so existing children stay legible on Ink Navy */
+.marka-sidebar {
+  --ar-surface: var(--ar-sidebar-bg);
+  --ar-surface-muted: var(--ar-sidebar-card);
+  --ar-border: var(--ar-sidebar-border);
+  --ar-border-subtle: var(--ar-sidebar-border);
+  --ar-text: var(--ar-sidebar-text);
+  --ar-text-secondary: #c9c2ae;
+  --ar-text-muted: var(--ar-sidebar-muted);
+  --ar-primary-soft: #f4b731;
+  --ar-primary-ink: #1c1b2e;
+  --ar-success: #4ade80;
+  --ar-warning: #fbbf24;
+  --ar-danger: #ff7a66;
+  --ar-danger-soft: rgba(232, 67, 46, 0.18);
+}
+
+.marka-sidebar .ar-btn-secondary {
+  background-color: transparent;
+  color: var(--ar-sidebar-text);
+  border-color: var(--ar-sidebar-border);
+}
+
+.marka-sidebar .ar-btn-secondary:hover:not(:disabled) {
+  background-color: var(--ar-sidebar-hover);
+  border-color: var(--ar-sidebar-muted);
+}
+
+.marka-sidebar .ar-input {
+  background-color: var(--ar-sidebar-card);
+  color: var(--ar-sidebar-text);
+  border-color: var(--ar-sidebar-border);
+}
+
+.marka-sidebar .ar-input option {
+  background-color: var(--ar-sidebar-bg);
+  color: var(--ar-sidebar-text);
+}
+
+/* Brand controls: checkboxes / radios / range sliders use the Mustard accent */
+input[type='checkbox'],
+input[type='radio'],
+input[type='range'] {
+  accent-color: var(--ar-primary);
+}
+
+/* Brand tables: tinted header row, capitalized English headers, mustard row hover.
+   (No letter-spacing here — it would disconnect Arabic script.) */
+.ar-surface table thead tr {
+  background-color: var(--ar-surface-muted);
+}
+
+.ar-surface table thead th {
+  text-transform: uppercase;
+  font-weight: 600;
+}
+
+.ar-surface table tbody tr {
+  transition: background-color 120ms ease;
+}
+
+.ar-surface table tbody tr:hover {
+  background-color: var(--ar-primary-soft);
+}
+
+/* Subtle custom scrollbars for inbox & kanban */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--ar-border);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--ar-text-muted);
+}
+
+/* Reduced motion compliance */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

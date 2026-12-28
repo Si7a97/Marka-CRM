@@ -1,0 +1,2131 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { EventEmitter } from 'node:events';
+import { afterEach, describe, it } from 'node:test';
+import type { BaileysEventMap } from '@whiskeysockets/baileys';
+import { createAuthService, type AuthRateLimitOptions } from '../server/auth.ts';
+import { createCrmApp } from '../server/createApp.ts';
+import {
+  decryptAuthPayload,
+  encryptAuthPayload,
+  inspectEncryptedAuthDir,
+  migratePlaintextAuthDirectory,
+  useEncryptedMultiFileAuthState,
+  WA_AUTH_ENVELOPE_TAG,
+} from '../server/credentialCrypto.ts';
+import { validateRuntimeSecurityConfig } from '../server/securityConfig.ts';
+import { createWhatsAppManager, type SocketLike } from '../server/whatsapp.ts';
+import type { AppStoreData, Tenant, WhatsAppSession } from '../src/types.ts';
+
+const TEST_BOOTSTRAP_SECRET = 'test-bootstrap-secret-0123456789abcd';
+
+function makeTenant(id: string, name: string, subOwnerId?: string): Tenant {
+  return {
+    id,
+    name,
+    slug: id,
+    industry: 'SaaS',
+    status: 'active',
+    plan: 'Growth Plan',
+    aiActionLimit: 10,
+    timezone: 'Africa/Cairo',
+    currency: 'EGP',
+    parentType: subOwnerId ? 'sub_owner' : 'owner',
+    subOwnerId,
+    createdAt: new Date().toISOString(),
+  };
+}
+
+function makeSession(tenantId: string, overrides: Partial<WhatsAppSession> = {}): WhatsAppSession {
+  return {
+    id: `wa_${tenantId}`,
+    tenantId,
+    phoneNumber: '+201001112233',
+    displayName: `${tenantId} WhatsApp`,
+    status: 'Connected',
+    library: 'Baileys',
+    workerId: `worker-${tenantId}-01`,
+    credentialsEncrypted: false,
+    credentialEncryptionStatus: 'key_missing',
+    lastSeenAt: new Date().toISOString(),
+    messagesToday: 0,
+    reconnectAttempts: 0,
+    qrPayload: `SECRET_QR_${tenantId}`,
+    qrImageDataUrl: `data:image/png;base64,SECRET_IMG_${tenantId}`,
+    pairingCode: `PAIR-${tenantId}`,
+    ...overrides,
+  };
+}
+
+function buildMultiTenantStore(): AppStoreData {
+  const now = new Date().toISOString();
+  return {
+    ownerProfile: {
+      id: 'owner_root',
+      name: 'Mohamed Mahmoud',
+      email: 'owner@autorebh.test',
+      phone: '+201000000001',
+      phoneLocked: true,
+      updatedAt: now,
+    },
+    subOwners: [
+      {
+        id: 'so_1',
+        name: 'Partner One',
+        email: 'partner@autorebh.test',
+        phone: '+201000000002',
+        companyName: 'Partner Co',
+        status: 'active',
+        plan: 'Growth Partner',
+        maxBusinesses: 5,
+        monthlyPriceUsd: 99,
+        billingCycle: 'monthly',
+        renewalDate: '2027-01-01',
+        permissions: {
+          canCreateBusiness: true,
+          canEditBusinessBuild: true,
+          canManageWhatsApp: true,
+          canManageAutomation: true,
+          canManageAISettings: true,
+          canManageAdmins: true,
+          canViewAnalytics: true,
+          canExportData: true,
+        },
+        createdAt: now,
+      },
+    ],
+    accountAdmins: [
+      {
+        id: 'adm_b',
+        scopeType: 'business',
+        scopeId: 't_beta',
+        name: 'Beta Assistant',
+        email: 'beta-assistant@beta.test',
+        title: 'Business User',
+        status: 'active',
+        createdByName: 'Owner',
+        createdAt: now,
+      },
+    ],
+    tenants: [
+      makeTenant('t_alpha', 'Alpha Corp'),
+      makeTenant('t_beta', 'Beta Corp', 'so_1'),
+    ],
+    users: [
+      {
+        id: 'u_alpha_owner',
+        tenantId: 't_alpha',
+        name: 'Alpha Owner',
+        email: 'owner@autorebh.test',
+        role: 'Owner',
+        title: 'Root Owner',
+        status: 'active',
+        activeConversations: 0,
+        avgResponseMinutes: 2,
+      },
+      {
+        id: 'u_beta_admin',
+        tenantId: 't_beta',
+        name: 'Beta Admin',
+        email: 'admin@beta.test',
+        role: 'Admin',
+        title: 'Company Admin',
+        status: 'active',
+        activeConversations: 0,
+        avgResponseMinutes: 3,
+      },
+    ],
+    sessions: [
+      makeSession('t_alpha', { status: 'QR Required' }),
+      makeSession('t_beta', { status: 'QR Required' }),
+    ],
+    tags: [
+      { id: 'tag_alpha', tenantId: 't_alpha', name: 'AlphaVIP', color: '#10b981' },
+      { id: 'tag_beta', tenantId: 't_beta', name: 'BetaVIP', color: '#3b82f6' },
+    ],
+    customFields: [],
+    contacts: [
+      {
+        id: 'c_alpha',
+        tenantId: 't_alpha',
+        name: 'Alpha Customer',
+        phone: '+201011111111',
+        whatsappId: '201011111111@s.whatsapp.net',
+        source: 'WhatsApp',
+        leadStatus: 'new',
+        tags: [],
+        customFields: {},
+        createdAt: now,
+        lastActivityAt: now,
+      },
+      {
+        id: 'c_beta',
+        tenantId: 't_beta',
+        name: 'Beta Secret Customer',
+        phone: '+201022222222',
+        whatsappId: '201022222222@s.whatsapp.net',
+        source: 'WhatsApp',
+        leadStatus: 'qualified',
+        tags: [],
+        customFields: {},
+        createdAt: now,
+        lastActivityAt: now,
+      },
+    ],
+    conversations: [
+      {
+        id: 'cv_alpha',
+        tenantId: 't_alpha',
+        externalChatId: '201011111111@s.whatsapp.net',
+        type: 'private',
+        contactId: 'c_alpha',
+        subject: 'Alpha Customer',
+        status: 'open',
+        tags: [],
+        unreadCount: 1,
+        aiEnabled: true,
+        aiPausedByHuman: false,
+        lastMessagePreview: 'Hi Alpha',
+        lastMessageAt: now,
+      },
+      {
+        id: 'cv_beta',
+        tenantId: 't_beta',
+        externalChatId: '201022222222@s.whatsapp.net',
+        type: 'private',
+        contactId: 'c_beta',
+        subject: 'Beta Secret Customer',
+        status: 'open',
+        tags: [],
+        unreadCount: 1,
+        aiEnabled: true,
+        aiPausedByHuman: false,
+        lastMessagePreview: 'Secret Beta msg',
+        lastMessageAt: now,
+      },
+    ],
+    messages: [
+      {
+        id: 'm_alpha',
+        tenantId: 't_alpha',
+        conversationId: 'cv_alpha',
+        externalMessageId: 'ext_m_alpha',
+        senderName: 'Alpha Customer',
+        senderType: 'contact',
+        messageType: 'text',
+        content: 'Alpha hello',
+        status: 'delivered',
+        createdAt: now,
+      },
+      {
+        id: 'm_beta',
+        tenantId: 't_beta',
+        conversationId: 'cv_beta',
+        externalMessageId: 'ext_m_beta',
+        senderName: 'Beta Secret Customer',
+        senderType: 'contact',
+        messageType: 'text',
+        content: 'Beta confidential deal',
+        status: 'delivered',
+        createdAt: now,
+      },
+    ],
+    notes: [],
+    pipelines: [
+      {
+        id: 'pipe_alpha',
+        tenantId: 't_alpha',
+        name: 'Alpha Pipeline',
+        stages: [{ id: 'st_alpha_1', name: 'New', position: 0, probability: 20 }],
+      },
+      {
+        id: 'pipe_beta',
+        tenantId: 't_beta',
+        name: 'Beta Pipeline',
+        stages: [{ id: 'st_beta_1', name: 'New', position: 0, probability: 20 }],
+      },
+    ],
+    opportunities: [
+      {
+        id: 'opp_beta',
+        tenantId: 't_beta',
+        contactId: 'c_beta',
+        pipelineId: 'pipe_beta',
+        stageId: 'st_beta_1',
+        title: 'Beta Secret Deal',
+        value: 50000,
+        status: 'open',
+        expectedCloseDate: '2027-01-15',
+        createdAt: now,
+        updatedAt: now,
+      },
+    ],
+    tasks: [],
+    workflows: [
+      {
+        id: 'wf_beta',
+        tenantId: 't_beta',
+        name: 'Beta Secret Workflow',
+        description: 'Beta workflow',
+        status: 'active',
+        version: 1,
+        triggerType: 'inbound_message',
+        nodes: [],
+        runsTotal: 0,
+        runsSuccess: 0,
+        runsFailed: 0,
+        createdAt: now,
+      },
+    ],
+    executions: [],
+    aiProviders: [],
+    aiAgents: [
+      {
+        id: 'ag_alpha',
+        tenantId: 't_alpha',
+        name: 'Alpha Bot',
+        description: 'Alpha',
+        provider: 'Google Gemini',
+        model: 'gemini-helium',
+        systemPrompt: 'Alpha bot',
+        responseLanguage: 'English',
+        confidenceThreshold: 0.7,
+        handoffRules: 'Escalate',
+        groupPolicy: 'mention_only',
+        allowedActions: ['Suggest Reply'],
+        operatingSchedule: '24/7',
+        status: 'active',
+        totalRuns: 0,
+        resolutionRate: 0,
+        handoffs: 0,
+      },
+      {
+        id: 'ag_beta',
+        tenantId: 't_beta',
+        name: 'Beta Secret Bot',
+        description: 'Beta',
+        provider: 'Google Gemini',
+        model: 'gemini-helium',
+        systemPrompt: 'Beta secret bot',
+        responseLanguage: 'English',
+        confidenceThreshold: 0.7,
+        handoffRules: 'Escalate',
+        groupPolicy: 'mention_only',
+        allowedActions: ['Suggest Reply'],
+        operatingSchedule: '24/7',
+        status: 'active',
+        totalRuns: 0,
+        resolutionRate: 0,
+        handoffs: 0,
+      },
+    ],
+    knowledgeDocs: [
+      {
+        id: 'kb_beta',
+        tenantId: 't_beta',
+        name: 'Beta Confidential Pricing',
+        sourceType: 'Manual Text',
+        content: 'Beta only pricing',
+        chunksCount: 1,
+        processingStatus: 'indexed',
+        updatedAt: now,
+      },
+    ],
+    auditLogs: [],
+    outgoingQueue: [],
+    authUsers: [],
+    authSessions: [],
+  };
+}
+
+class FakeSocket implements SocketLike {
+  public user: { id?: string; name?: string } | null = null;
+  public closedCount = 0;
+  public loggedOut = false;
+  private emitter = new EventEmitter();
+
+  public ev = {
+    on: <T extends keyof BaileysEventMap>(event: T, listener: (arg: BaileysEventMap[T]) => void) => {
+      this.emitter.on(event, listener as (...args: unknown[]) => void);
+    },
+    removeAllListeners: (event?: keyof BaileysEventMap) => {
+      if (event) this.emitter.removeAllListeners(event);
+      else this.emitter.removeAllListeners();
+    },
+  };
+
+  emitConnectionUpdate(update: Partial<BaileysEventMap['connection.update']>) {
+    this.emitter.emit('connection.update', update);
+  }
+
+  end() {
+    this.closedCount += 1;
+  }
+
+  async logout() {
+    this.loggedOut = true;
+  }
+
+  async sendMessage() {
+    return { key: { id: `wa_msg_${Date.now()}` } };
+  }
+
+  async requestPairingCode() {
+    return 'PAIR-9999';
+  }
+
+  async groupFetchAllParticipating() {
+    return {};
+  }
+}
+
+async function startTestServer(
+  options: {
+    sessionTtlMs?: number;
+    encryptionKeyOverride?: string;
+    bootstrapSecret?: string;
+    nodeEnv?: string;
+    rateLimitOptions?: AuthRateLimitOptions;
+  } = {}
+) {
+  const store = buildMultiTenantStore();
+  const waDir = fs.mkdtempSync(path.join(os.tmpdir(), 'autorebh-sec-wa-'));
+  const waKey = options.encryptionKeyOverride ?? crypto.randomBytes(32).toString('hex');
+
+  const waManager = createWhatsAppManager({
+    getStore: () => store,
+    saveStore: () => {},
+    addAuditLog: () => ({} as never),
+    authBaseDir: waDir,
+    encryptionKey: waKey,
+    createSocket: () => new FakeSocket(),
+  });
+
+  const { app, authService } = createCrmApp({
+    getStore: () => store,
+    saveStore: () => {},
+    addAuditLog: (tenantId, userName, action, entityType, entityId) => {
+      const log = {
+        id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+        tenantId,
+        userName,
+        action,
+        entityType,
+        entityId,
+        createdAt: new Date().toISOString(),
+      };
+      store.auditLogs.unshift(log);
+      return log;
+    },
+    sessionSecret: 'test-session-secret-0123456789abcdef',
+    bootstrapSecret: options.bootstrapSecret !== undefined ? options.bootstrapSecret : TEST_BOOTSTRAP_SECRET,
+    nodeEnv: options.nodeEnv,
+    sessionTtlMs: options.sessionTtlMs,
+    rateLimitOptions: options.rateLimitOptions,
+    encryptionKeyOverride: waKey,
+    whatsapp: {
+      disconnectLiveWhatsApp: waManager.disconnectLiveWhatsApp,
+      getAuthStateStatus: waManager.getAuthStateStatus,
+      isLiveSocketConnected: waManager.isLiveSocketConnected,
+      isSessionInitializing: waManager.isSessionInitializing,
+      reconcileSessionStatus: waManager.reconcileSessionStatus,
+      requestLivePairingCode: waManager.requestLivePairingCode,
+      sendLiveWhatsAppMessage: waManager.sendLiveWhatsAppMessage,
+      startLiveWhatsAppSession: waManager.startLiveWhatsAppSession,
+      registerLiveIngestHandler: waManager.registerLiveIngestHandler,
+      registerMessageUpdateHandler: waManager.registerMessageUpdateHandler,
+      registerSessionOpenHandler: waManager.registerSessionOpenHandler,
+    },
+  });
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  const port = typeof address === 'object' && address ? address.port : 0;
+  const baseUrl = `http://127.0.0.1:${port}/api/v1`;
+
+  async function req(
+    route: string,
+    opts: {
+      method?: string;
+      token?: string;
+      headers?: Record<string, string>;
+      body?: unknown;
+    } = {}
+  ) {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      ...(opts.headers || {}),
+    };
+    if (opts.token) {
+      headers.Authorization = `Bearer ${opts.token}`;
+    }
+    const res = await fetch(`${baseUrl}${route}`, {
+      method: opts.method || 'GET',
+      headers,
+      body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    });
+    const data = (await res.json().catch(() => ({}))) as Record<string, any>;
+    return { status: res.status, data, setCookie: res.headers.get('set-cookie') || '' };
+  }
+
+  return {
+    store,
+    authService,
+    waDir,
+    waKey,
+    waManager,
+    req,
+    close: async () => {
+      waManager.disposeAll();
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      fs.rmSync(waDir, { recursive: true, force: true });
+    },
+  };
+}
+
+const cleanupQueue: Array<() => Promise<void> | void> = [];
+
+afterEach(async () => {
+  while (cleanupQueue.length > 0) {
+    const fn = cleanupQueue.pop()!;
+    await fn();
+  }
+});
+
+describe('Phase 3 Production Security, Tenant Isolation, RBAC & Credential Encryption', () => {
+  it('1. Rejects unauthenticated requests across all protected CRM, WhatsApp, and hierarchy routes', async () => {
+    const env = await startTestServer();
+    cleanupQueue.push(() => env.close());
+
+    const protectedPaths: Array<[string, string]> = [
+      ['GET', '/workspace'],
+      ['GET', '/analytics/dashboard'],
+      ['GET', '/contacts'],
+      ['GET', '/conversations'],
+      ['GET', '/conversations/cv_alpha/messages'],
+      ['POST', '/conversations/cv_alpha/messages'],
+      ['GET', '/whatsapp/status'],
+      ['POST', '/whatsapp/connect'],
+      ['POST', '/whatsapp/pairing-code'],
+      ['POST', '/whatsapp/disconnect'],
+      ['GET', '/whatsapp/outgoing-queue'],
+      ['GET', '/hierarchy'],
+      ['GET', '/users'],
+      ['GET', '/ai/providers'],
+    ];
+
+    for (const [method, route] of protectedPaths) {
+      const res = await env.req(route, { method });
+      assert.equal(res.status, 401, `Expected 401 for unauthenticated ${method} ${route}`);
+    }
+  });
+
+  it('2. Rejects invalid, tampered, expired, and logged-out tokens', async () => {
+    const env = await startTestServer({ sessionTtlMs: 350 });
+    cleanupQueue.push(() => env.close());
+
+    const setup = await env.req('/auth/setup', {
+      method: 'POST',
+      body: {
+        name: 'Root Owner',
+        email: 'owner@autorebh.test',
+        password: 'StrongPassword#2026',
+        setupSecret: TEST_BOOTSTRAP_SECRET,
+        tenantId: 't_alpha',
+      },
+    });
+    assert.equal(setup.status, 201);
+    const token = setup.data.token as string;
+    assert.ok(token.includes('.'));
+
+    // Valid token succeeds immediately
+    const okRes = await env.req('/auth/me', { token });
+    assert.equal(okRes.status, 200);
+
+    // Random garbage token fails
+    const badRes = await env.req('/contacts', { token: 'invalid.token.value' });
+    assert.equal(badRes.status, 401);
+
+    // Tampered HMAC signature fails
+    const [payloadB64, sig] = token.split('.');
+    const flippedSig = (sig[0] === 'a' ? 'b' : 'a') + sig.slice(1);
+    const tamperedRes = await env.req('/contacts', { token: `${payloadB64}.${flippedSig}` });
+    assert.equal(tamperedRes.status, 401);
+
+    // Wait for TTL expiry
+    await new Promise((r) => setTimeout(r, 420));
+    const expiredRes = await env.req('/contacts', { token });
+    assert.equal(expiredRes.status, 401);
+
+    // Login again with longer-lived token and revoke via /auth/logout
+    const env2 = await startTestServer({ sessionTtlMs: 60_000 });
+    cleanupQueue.push(() => env2.close());
+    const setup2 = await env2.req('/auth/setup', {
+      method: 'POST',
+      body: {
+        name: 'Root Owner',
+        email: 'owner@autorebh.test',
+        password: 'StrongPassword#2026',
+        setupSecret: TEST_BOOTSTRAP_SECRET,
+        tenantId: 't_alpha',
+      },
+    });
+    const token2 = setup2.data.token as string;
+    assert.equal((await env2.req('/contacts', { token: token2 })).status, 200);
+
+    const logoutRes = await env2.req('/auth/logout', { method: 'POST', token: token2 });
+    assert.equal(logoutRes.status, 200);
+
+    const afterLogout = await env2.req('/contacts', { token: token2 });
+    assert.equal(afterLogout.status, 401);
+  });
+
+  it('3. Ignores forged x-tenant-id, x-actor-*, query tenantId, and body tenantId across all requests', async () => {
+    const env = await startTestServer();
+    cleanupQueue.push(() => env.close());
+
+    // Initialize owner first
+    await env.req('/auth/setup', {
+      method: 'POST',
+      body: {
+        name: 'Root Owner',
+        email: 'owner@autorebh.test',
+        password: 'StrongPassword#2026',
+        setupSecret: TEST_BOOTSTRAP_SECRET,
+        tenantId: 't_alpha',
+      },
+    });
+
+    // Register a tenant-scoped Admin strictly for t_alpha
+    env.authService.registerAuthUser({
+      email: 'alpha-admin@alpha.test',
+      name: 'Alpha Admin',
+      password: 'AlphaPassword#2026',
+      role: 'Admin',
+      actorRole: 'business_user',
+      tenantId: 't_alpha',
+      allowedTenantIds: ['t_alpha'],
+      platformScope: 'tenant',
+    });
+
+    const login = await env.req('/auth/login', {
+      method: 'POST',
+      body: { email: 'alpha-admin@alpha.test', password: 'AlphaPassword#2026' },
+    });
+    assert.equal(login.status, 200);
+    const alphaToken = login.data.token as string;
+
+    // Attempt header, query, and role spoofing toward t_beta and Owner role
+    const contactsRes = await env.req('/contacts?tenantId=t_beta', {
+      token: alphaToken,
+      headers: {
+        'x-tenant-id': 't_beta',
+        'x-actor-role': 'owner',
+        'x-actor-id': 'owner_root',
+      },
+    });
+    assert.equal(contactsRes.status, 200);
+    assert.equal(contactsRes.data.contacts.length, 1);
+    assert.equal(contactsRes.data.contacts[0].id, 'c_alpha');
+
+    // Attempt creating contact with forged body.tenantId = 't_beta' -> must still save to t_alpha
+    const createRes = await env.req('/contacts?tenantId=t_beta', {
+      method: 'POST',
+      token: alphaToken,
+      headers: { 'x-tenant-id': 't_beta' },
+      body: {
+        name: 'Injected Contact',
+        phone: '+201033334444',
+        tenantId: 't_beta',
+      },
+    });
+    assert.equal(createRes.status, 201);
+    assert.equal(createRes.data.contact.tenantId, 't_alpha');
+    assert.equal(env.store.contacts.some((c) => c.name === 'Injected Contact' && c.tenantId === 't_beta'), false);
+
+    // Spoofing x-actor-role=owner does not grant platform hierarchy access
+    const hierarchyRes = await env.req('/hierarchy', {
+      token: alphaToken,
+      headers: { 'x-actor-role': 'owner' },
+    });
+    assert.equal(hierarchyRes.status, 403);
+  });
+
+  it('4. Blocks cross-tenant access to Tenant B entities, indirect references, and unauthorized tenant switches', async () => {
+    const env = await startTestServer();
+    cleanupQueue.push(() => env.close());
+
+    await env.req('/auth/setup', {
+      method: 'POST',
+      body: {
+        name: 'Root Owner',
+        email: 'owner@autorebh.test',
+        password: 'StrongPassword#2026',
+        setupSecret: TEST_BOOTSTRAP_SECRET,
+        tenantId: 't_alpha',
+      },
+    });
+
+    env.authService.registerAuthUser({
+      email: 'alpha-admin@alpha.test',
+      name: 'Alpha Admin',
+      password: 'AlphaPassword#2026',
+      role: 'Admin',
+      actorRole: 'owner_admin',
+      tenantId: 't_alpha',
+      allowedTenantIds: ['t_alpha'],
+      platformScope: 'tenant',
+    });
+
+    const login = await env.req('/auth/login', {
+      method: 'POST',
+      body: { email: 'alpha-admin@alpha.test', password: 'AlphaPassword#2026' },
+    });
+    const alphaToken = login.data.token as string;
+
+    // Cross-tenant lookups by ID fail with 404/403
+    assert.equal((await env.req('/conversations/cv_beta/messages', { token: alphaToken })).status, 404);
+    assert.equal(
+      (await env.req('/conversations/cv_beta/messages', { method: 'POST', token: alphaToken, body: { content: 'hi' } })).status,
+      404
+    );
+    assert.equal(
+      (await env.req('/contacts/c_beta', { method: 'PATCH', token: alphaToken, body: { name: 'Hacked' } })).status,
+      404
+    );
+    assert.equal((await env.req('/contacts/c_beta', { method: 'DELETE', token: alphaToken })).status, 404);
+    assert.equal(
+      (await env.req('/opportunities/opp_beta', { method: 'PATCH', token: alphaToken, body: { value: 1 } })).status,
+      404
+    );
+    assert.equal(
+      (await env.req('/workflows/wf_beta', { method: 'PATCH', token: alphaToken, body: { name: 'Hacked' } })).status,
+      404
+    );
+    assert.equal(
+      (await env.req('/ai/agents/ag_beta/test', { method: 'POST', token: alphaToken, body: { message: 'hi' } })).status,
+      404
+    );
+    assert.equal((await env.req('/knowledge/kb_beta', { method: 'DELETE', token: alphaToken })).status, 404);
+
+    // Cross-tenant admin/tenant/switch-tenant routes return 403
+    assert.equal(
+      (await env.req('/tenants/t_beta/build', { method: 'PATCH', token: alphaToken, body: { name: 'Hacked' } })).status,
+      403
+    );
+    assert.equal(
+      (await env.req('/tenants/t_beta/plan', { method: 'PATCH', token: alphaToken, body: { plan: 'Enterprise Plan', aiActionLimit: 20 } })).status,
+      403
+    );
+    assert.equal((await env.req('/admins/adm_b', { method: 'DELETE', token: alphaToken })).status, 403);
+    assert.equal(
+      (await env.req('/auth/switch-tenant', { method: 'POST', token: alphaToken, body: { tenantId: 't_beta' } })).status,
+      403
+    );
+
+    // Indirect cross-tenant entity reference (creating Opportunity in Alpha pointing to Beta contact or pipeline)
+    const crossRefOpp = await env.req('/opportunities', {
+      method: 'POST',
+      token: alphaToken,
+      body: {
+        title: 'Cross Ref Deal',
+        contactId: 'c_beta',
+        pipelineId: 'pipe_alpha',
+        stageId: 'st_alpha_1',
+        value: 1000,
+      },
+    });
+    assert.equal(crossRefOpp.status, 404);
+  });
+
+  it('5. Enforces WhatsApp QR, pairing-code, queue, and session reset protection by role & redacts secrets', async () => {
+    const env = await startTestServer();
+    cleanupQueue.push(() => env.close());
+
+    const setup = await env.req('/auth/setup', {
+      method: 'POST',
+      body: {
+        name: 'Root Owner',
+        email: 'owner@autorebh.test',
+        password: 'StrongPassword#2026',
+        setupSecret: TEST_BOOTSTRAP_SECRET,
+        tenantId: 't_alpha',
+      },
+    });
+    const ownerToken = setup.data.token as string;
+
+    env.authService.registerAuthUser({
+      email: 'agent@alpha.test',
+      name: 'Alpha Agent',
+      password: 'AgentPassword#2026',
+      role: 'Agent',
+      actorRole: 'business_user',
+      tenantId: 't_alpha',
+      allowedTenantIds: ['t_alpha'],
+      platformScope: 'tenant',
+    });
+    env.authService.registerAuthUser({
+      email: 'manager@alpha.test',
+      name: 'Alpha Manager',
+      password: 'ManagerPassword#2026',
+      role: 'Manager',
+      actorRole: 'business_user',
+      tenantId: 't_alpha',
+      allowedTenantIds: ['t_alpha'],
+      platformScope: 'tenant',
+    });
+
+    const agentToken = (
+      await env.req('/auth/login', {
+        method: 'POST',
+        body: { email: 'agent@alpha.test', password: 'AgentPassword#2026' },
+      })
+    ).data.token as string;
+    const managerToken = (
+      await env.req('/auth/login', {
+        method: 'POST',
+        body: { email: 'manager@alpha.test', password: 'ManagerPassword#2026' },
+      })
+    ).data.token as string;
+
+    // Agent blocked from all QR, pairing, session control, and queue routes
+    assert.equal((await env.req('/whatsapp/status', { token: agentToken })).status, 403);
+    assert.equal((await env.req('/whatsapp/connect', { method: 'POST', token: agentToken, body: {} })).status, 403);
+    assert.equal(
+      (await env.req('/whatsapp/pairing-code', { method: 'POST', token: agentToken, body: { phoneNumber: '+201001112233' } })).status,
+      403
+    );
+    assert.equal((await env.req('/whatsapp/disconnect', { method: 'POST', token: agentToken })).status, 403);
+    assert.equal((await env.req('/whatsapp/outgoing-queue', { token: agentToken })).status, 403);
+
+    // Agent /workspace redacts QR payload, QR image, and pairing code
+    const agentWs = await env.req('/workspace', { token: agentToken });
+    assert.equal(agentWs.status, 200);
+    assert.equal(agentWs.data.session.qrPayload, undefined);
+    assert.equal(agentWs.data.session.qrImageDataUrl, undefined);
+    assert.equal(agentWs.data.session.pairingCode, undefined);
+    assert.equal(agentWs.data.session.canManageSession, false);
+
+    // Manager can view status without QR/pairing secrets, but cannot connect/pair/disconnect/reset
+    const mgrStatus = await env.req('/whatsapp/status', { token: managerToken });
+    assert.equal(mgrStatus.status, 200);
+    assert.equal(mgrStatus.data.session.qrPayload, undefined);
+    assert.equal(mgrStatus.data.session.pairingCode, undefined);
+    assert.equal((await env.req('/whatsapp/connect', { method: 'POST', token: managerToken, body: { forceReplace: true } })).status, 403);
+    assert.equal((await env.req('/whatsapp/disconnect', { method: 'POST', token: managerToken })).status, 403);
+
+    // Owner sees QR secrets & can inspect queue
+    const ownerStatus = await env.req('/whatsapp/status', { token: ownerToken });
+    assert.equal(ownerStatus.status, 200);
+    assert.equal(ownerStatus.data.session.qrPayload, 'SECRET_QR_t_alpha');
+    assert.equal(ownerStatus.data.session.pairingCode, 'PAIR-t_alpha');
+    assert.equal((await env.req('/whatsapp/outgoing-queue', { token: ownerToken })).status, 200);
+  });
+
+  it('6. Enforces RBAC permissions across Viewer, Agent, Manager, Admin and prevents Owner role escalation', async () => {
+    const env = await startTestServer();
+    cleanupQueue.push(() => env.close());
+
+    await env.req('/auth/setup', {
+      method: 'POST',
+      body: {
+        name: 'Root Owner',
+        email: 'owner@autorebh.test',
+        password: 'StrongPassword#2026',
+        setupSecret: TEST_BOOTSTRAP_SECRET,
+        tenantId: 't_alpha',
+      },
+    });
+
+    env.authService.registerAuthUser({
+      email: 'viewer@alpha.test',
+      name: 'Viewer',
+      password: 'ViewerPassword#2026',
+      role: 'Viewer',
+      actorRole: 'business_user',
+      tenantId: 't_alpha',
+      allowedTenantIds: ['t_alpha'],
+      platformScope: 'tenant',
+    });
+    env.authService.registerAuthUser({
+      email: 'agent@alpha.test',
+      name: 'Agent',
+      password: 'AgentPassword#2026',
+      role: 'Agent',
+      actorRole: 'business_user',
+      tenantId: 't_alpha',
+      allowedTenantIds: ['t_alpha'],
+      platformScope: 'tenant',
+    });
+    env.authService.registerAuthUser({
+      email: 'admin@alpha.test',
+      name: 'Alpha Admin',
+      password: 'AdminPassword#2026',
+      role: 'Admin',
+      actorRole: 'owner_admin',
+      tenantId: 't_alpha',
+      allowedTenantIds: ['t_alpha'],
+      platformScope: 'tenant',
+    });
+
+    const viewerToken = (
+      await env.req('/auth/login', { method: 'POST', body: { email: 'viewer@alpha.test', password: 'ViewerPassword#2026' } })
+    ).data.token as string;
+    const agentToken = (
+      await env.req('/auth/login', { method: 'POST', body: { email: 'agent@alpha.test', password: 'AgentPassword#2026' } })
+    ).data.token as string;
+    const adminToken = (
+      await env.req('/auth/login', { method: 'POST', body: { email: 'admin@alpha.test', password: 'AdminPassword#2026' } })
+    ).data.token as string;
+
+    // Viewer cannot send messages or edit contacts
+    assert.equal(
+      (await env.req('/conversations/cv_alpha/messages', { method: 'POST', token: viewerToken, body: { content: 'hi' } })).status,
+      403
+    );
+    assert.equal(
+      (await env.req('/contacts', { method: 'POST', token: viewerToken, body: { name: 'X', phone: '+201099990000' } })).status,
+      403
+    );
+
+    // Agent can send private message & create contacts, but blocked from workflows, AI management, users, settings
+    assert.equal(
+      (await env.req('/conversations/cv_alpha/messages', { method: 'POST', token: agentToken, body: { content: 'Agent reply' } })).status,
+      201
+    );
+    assert.equal(
+      (await env.req('/workflows', { method: 'POST', token: agentToken, body: { name: 'WF' } })).status,
+      403
+    );
+    assert.equal(
+      (await env.req('/ai/agents', { method: 'POST', token: agentToken, body: { name: 'Bot', systemPrompt: 'Hi' } })).status,
+      403
+    );
+    assert.equal(
+      (await env.req('/users', { method: 'POST', token: agentToken, body: { name: 'U', email: 'u@alpha.test' } })).status,
+      403
+    );
+    assert.equal(
+      (await env.req('/tenants/current', { method: 'PATCH', token: agentToken, body: { name: 'Renamed' } })).status,
+      403
+    );
+
+    // Admin cannot escalate themselves or a newly created user to Owner
+    const escRes = await env.req('/users', {
+      method: 'POST',
+      token: adminToken,
+      body: { name: 'Fake Owner', email: 'fake-owner@alpha.test', role: 'Owner', password: 'StrongPassword#2026' },
+    });
+    assert.equal(escRes.status, 403);
+  });
+
+  it('7. Encrypts WhatsApp Baileys credentials at rest with AES-256-GCM and rejects wrong keys', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'autorebh-crypto-'));
+    cleanupQueue.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+    const key1 = crypto.randomBytes(32).toString('hex');
+    const key2 = crypto.randomBytes(32).toString('hex');
+    const tenantDir = path.join(dir, 't_enc');
+
+    const { state, saveCreds } = await useEncryptedMultiFileAuthState(tenantDir, key1);
+    state.creds.me = { id: '201001112233@s.whatsapp.net', name: 'AutoRebh Live' };
+    state.creds.registered = true;
+    await saveCreds();
+    await state.keys.set({
+      'pre-key': {
+        '1': {
+          private: Buffer.from('super-secret-private-key-material'),
+          public: Buffer.from('public-key-material'),
+        },
+      },
+    });
+
+    // Disk file must be ciphertext envelope with zero plaintext secret leakage
+    const rawCreds = fs.readFileSync(path.join(tenantDir, 'creds.json'), 'utf8');
+    const parsedEnvelope = JSON.parse(rawCreds);
+    assert.equal(parsedEnvelope.enc, WA_AUTH_ENVELOPE_TAG);
+    assert.equal(rawCreds.includes('201001112233@s.whatsapp.net'), false);
+
+    const rawPreKey = fs.readFileSync(path.join(tenantDir, 'pre-key-1.json'), 'utf8');
+    assert.equal(rawPreKey.includes('super-secret-private-key-material'), false);
+
+    // Reloading with the same key recovers both creds and Buffer values accurately
+    const reloaded = await useEncryptedMultiFileAuthState(tenantDir, key1);
+    assert.equal(reloaded.state.creds.me?.id, '201001112233@s.whatsapp.net');
+    const keys = await reloaded.state.keys.get('pre-key', ['1']);
+    assert.equal(Buffer.from(keys['1']!.private).toString('utf8'), 'super-secret-private-key-material');
+
+    // Wrong key fails loudly on decrypt instead of returning corrupt data
+    await assert.rejects(() => useEncryptedMultiFileAuthState(tenantDir, key2));
+
+    // Tampered ciphertext tag fails GCM authentication
+    const tampered = JSON.parse(encryptAuthPayload(JSON.stringify({ hello: 'world' }), Buffer.from(key1, 'hex')));
+    tampered.tag = Buffer.alloc(16, 0).toString('base64');
+    assert.throws(() => decryptAuthPayload(JSON.stringify(tampered), Buffer.from(key1, 'hex')));
+  });
+
+  it('8. Migrates plaintext wa_auth directories non-destructively and rolls back safely on failure', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'autorebh-mig-'));
+    cleanupQueue.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+    const key = crypto.randomBytes(32).toString('hex');
+    const tenantDir = path.join(dir, 't_legacy');
+    fs.mkdirSync(tenantDir, { recursive: true });
+    const legacyCreds = JSON.stringify({
+      noiseKey: { private: 'n', public: 'p' },
+      signedIdentityKey: { private: 's', public: 'sp' },
+      me: { id: '201099887766@s.whatsapp.net' },
+      registered: true,
+    });
+    const legacyKey = JSON.stringify({ secret: 'signal-session-secret-123' });
+    fs.writeFileSync(path.join(tenantDir, 'creds.json'), legacyCreds, 'utf8');
+    fs.writeFileSync(path.join(tenantDir, 'session-1.json'), legacyKey, 'utf8');
+
+    assert.equal(inspectEncryptedAuthDir(tenantDir, key).state, 'plaintext_unmigrated');
+
+    // Missing encryption key must NEVER destroy plaintext files
+    const missingKeyRes = migratePlaintextAuthDirectory(tenantDir, '');
+    assert.equal(missingKeyRes.migrated, false);
+    assert.equal(missingKeyRes.errorCode, 'ENCRYPTION_KEY_MISSING');
+    assert.equal(fs.readFileSync(path.join(tenantDir, 'creds.json'), 'utf8'), legacyCreds);
+
+    // Simulated swap failure triggers atomic rollback leaving originals untouched
+    const failRes = migratePlaintextAuthDirectory(tenantDir, key, {
+      beforeSwap: (filename) => {
+        if (filename === 'session-1.json') throw new Error('Simulated mid-swap disk failure');
+      },
+    });
+    assert.equal(failRes.migrated, false);
+    assert.equal(failRes.errorCode, 'MIGRATION_FAILED');
+    assert.equal(fs.readFileSync(path.join(tenantDir, 'creds.json'), 'utf8'), legacyCreds);
+    assert.equal(fs.readFileSync(path.join(tenantDir, 'session-1.json'), 'utf8'), legacyKey);
+
+    // Successful migration encrypts all files cleanly and passes decrypt round-trip
+    const okRes = migratePlaintextAuthDirectory(tenantDir, key);
+    assert.equal(okRes.migrated, true);
+    assert.equal(okRes.migratedFiles.length, 2);
+    assert.equal(inspectEncryptedAuthDir(tenantDir, key).state, 'authenticated');
+    assert.equal(fs.readFileSync(path.join(tenantDir, 'creds.json'), 'utf8').includes('201099887766'), false);
+
+    // Verify Baileys state reads migrated creds cleanly
+    const restored = await useEncryptedMultiFileAuthState(tenantDir, key);
+    assert.equal(restored.state.creds.me?.id, '201099887766@s.whatsapp.net');
+  });
+
+  it('9. Recovers encrypted sessions on server boot cleanly and refuses plaintext sockets when key is missing', async () => {
+    const waDir = fs.mkdtempSync(path.join(os.tmpdir(), 'autorebh-boot-'));
+    cleanupQueue.push(() => fs.rmSync(waDir, { recursive: true, force: true }));
+    const key = crypto.randomBytes(32).toString('hex');
+
+    const tenantDir = path.join(waDir, 't_alpha');
+    const authInit = await useEncryptedMultiFileAuthState(tenantDir, key);
+    authInit.state.creds.me = { id: '201055556666@s.whatsapp.net', name: 'Alpha Live' };
+    authInit.state.creds.registered = true;
+    await authInit.saveCreds();
+
+    const sockets: FakeSocket[] = [];
+    const store = buildMultiTenantStore();
+    store.sessions = [
+      makeSession('t_alpha', {
+        status: 'Disconnected',
+        credentialsEncrypted: false,
+        credentialEncryptionStatus: 'encrypted',
+      }),
+    ];
+
+    // Boot WITHOUT key first -> refuses plaintext start and preserves encrypted creds safely
+    const noKeyMgr = createWhatsAppManager({
+      getStore: () => store,
+      saveStore: () => {},
+      addAuditLog: () => ({} as never),
+      authBaseDir: waDir,
+      encryptionKey: null,
+      httpSettleWaitMs: 30,
+      createSocket: () => {
+        const s = new FakeSocket();
+        sockets.push(s);
+        return s;
+      },
+    });
+    cleanupQueue.push(() => noKeyMgr.disposeAll());
+
+    await noKeyMgr.recoverLiveWhatsAppSessions();
+    assert.equal(sockets.length, 0);
+    assert.equal(store.sessions[0].credentialsEncrypted, false);
+    assert.equal(store.sessions[0].credentialEncryptionStatus, 'key_missing');
+    assert.equal(fs.existsSync(path.join(tenantDir, 'creds.json')), true);
+
+    // Boot WITH valid key -> recovers encrypted creds and marks credentialsEncrypted truthfully
+    const validMgr = createWhatsAppManager({
+      getStore: () => store,
+      saveStore: () => {},
+      addAuditLog: () => ({} as never),
+      authBaseDir: waDir,
+      encryptionKey: key,
+      httpSettleWaitMs: 30,
+      createSocket: () => {
+        const s = new FakeSocket();
+        sockets.push(s);
+        return s;
+      },
+    });
+    cleanupQueue.push(() => validMgr.disposeAll());
+
+    await validMgr.recoverLiveWhatsAppSessions();
+    assert.equal(sockets.length, 1);
+    sockets[0].user = { id: '201055556666:1@s.whatsapp.net', name: 'Alpha Live' };
+    sockets[0].emitConnectionUpdate({ connection: 'open' });
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(store.sessions[0].status, 'Connected');
+    assert.equal(store.sessions[0].credentialsEncrypted, true);
+    assert.equal(store.sessions[0].credentialEncryptionStatus, 'encrypted');
+  });
+});
+
+describe('Phase 3.1 Security Hardening & Production Readiness', () => {
+  it('10. Rejects initial Root Owner setup when ROOT_OWNER_SETUP_SECRET is missing, blank, or invalid', async () => {
+    const noSecretEnv = await startTestServer({ bootstrapSecret: '' });
+    cleanupQueue.push(() => noSecretEnv.close());
+
+    const statusNoSecret = await noSecretEnv.req('/auth/status');
+    assert.equal(statusNoSecret.status, 200);
+    assert.equal(statusNoSecret.data.needsSetup, true);
+    assert.equal(statusNoSecret.data.bootstrapConfigured, false);
+    assert.equal(JSON.stringify(statusNoSecret.data).includes(TEST_BOOTSTRAP_SECRET), false);
+
+    const disabledSetup = await noSecretEnv.req('/auth/setup', {
+      method: 'POST',
+      body: {
+        name: 'Attacker',
+        email: 'attacker@evil.test',
+        password: 'StrongPassword#2026',
+        setupSecret: 'anything',
+        tenantId: 't_alpha',
+      },
+    });
+    assert.equal(disabledSetup.status, 403);
+    assert.equal(noSecretEnv.store.authUsers?.length, 0);
+
+    const validEnv = await startTestServer({ bootstrapSecret: TEST_BOOTSTRAP_SECRET });
+    cleanupQueue.push(() => validEnv.close());
+
+    const badSecret = await validEnv.req('/auth/setup', {
+      method: 'POST',
+      headers: { 'x-forwarded-for': '198.51.100.77' },
+      body: {
+        name: 'Attacker',
+        email: 'attacker@evil.test',
+        password: 'StrongPassword#2026',
+        setupSecret: 'wrong-bootstrap-secret-value-1234',
+        tenantId: 't_alpha',
+      },
+    });
+    assert.equal(badSecret.status, 401);
+    assert.equal(JSON.stringify(badSecret.data).includes(TEST_BOOTSTRAP_SECRET), false);
+    assert.equal(validEnv.store.authUsers?.length, 0);
+
+    // Repeated bad setup secrets get rate-limited (429)
+    for (let i = 0; i < 4; i++) {
+      await validEnv.req('/auth/setup', {
+        method: 'POST',
+        headers: { 'x-forwarded-for': '198.51.100.77' },
+        body: {
+          name: 'Attacker',
+          email: 'attacker@evil.test',
+          password: 'StrongPassword#2026',
+          setupSecret: 'wrong-bootstrap-secret-value-1234',
+          tenantId: 't_alpha',
+        },
+      });
+    }
+    const throttledSetup = await validEnv.req('/auth/setup', {
+      method: 'POST',
+      headers: { 'x-forwarded-for': '198.51.100.77' },
+      body: {
+        name: 'Attacker',
+        email: 'attacker@evil.test',
+        password: 'StrongPassword#2026',
+        setupSecret: TEST_BOOTSTRAP_SECRET,
+        tenantId: 't_alpha',
+      },
+    });
+    assert.equal(throttledSetup.status, 429);
+    assert.equal(validEnv.store.authUsers?.length, 0);
+  });
+
+  it('11. Atomically claims Root Owner under concurrent setup attempts and permanently locks bootstrap', async () => {
+    const env = await startTestServer({
+      bootstrapSecret: TEST_BOOTSTRAP_SECRET,
+      rateLimitOptions: { maxFreeAttempts: 20 },
+    });
+    cleanupQueue.push(() => env.close());
+
+    const attempts = await Promise.all(
+      Array.from({ length: 5 }, (_, idx) =>
+        env.req('/auth/setup', {
+          method: 'POST',
+          body: {
+            name: `Owner ${idx}`,
+            email: `owner${idx}@autorebh.test`,
+            password: 'StrongPassword#2026',
+            setupSecret: TEST_BOOTSTRAP_SECRET,
+            tenantId: 't_alpha',
+          },
+        })
+      )
+    );
+
+    const succeeded = attempts.filter((r) => r.status === 201);
+    const rejected = attempts.filter((r) => r.status === 409);
+    assert.equal(succeeded.length, 1);
+    assert.equal(rejected.length, 4);
+    assert.equal(env.store.authUsers?.length, 1);
+    assert.equal(env.store.authBootstrap?.locked, true);
+
+    // Subsequent setup calls are permanently blocked even with the bootstrap secret
+    const retry = await env.req('/auth/setup', {
+      method: 'POST',
+      body: {
+        name: 'Second Root',
+        email: 'second@autorebh.test',
+        password: 'StrongPassword#2026',
+        setupSecret: TEST_BOOTSTRAP_SECRET,
+        tenantId: 't_alpha',
+      },
+    });
+    assert.equal(retry.status, 409);
+
+    // Programmatic Root Owner recreation/replacement is also rejected
+    assert.throws(() =>
+      env.authService.registerAuthUser({
+        email: 'rogue-root@autorebh.test',
+        name: 'Rogue Root',
+        password: 'StrongPassword#2026',
+        role: 'Owner',
+        actorRole: 'owner',
+        tenantId: 't_alpha',
+        allowedTenantIds: ['t_alpha'],
+        platformScope: 'platform',
+      })
+    );
+  });
+
+  it('12. Applies progressive non-permanent throttling on repeated failed logins while isolating accounts/IPs', async () => {
+    const env = await startTestServer({
+      rateLimitOptions: {
+        maxFreeAttempts: 2,
+        baseCooldownMs: 120,
+        maxCooldownMs: 600,
+        windowResetMs: 5_000,
+      },
+    });
+    cleanupQueue.push(() => env.close());
+
+    await env.req('/auth/setup', {
+      method: 'POST',
+      body: {
+        name: 'Root Owner',
+        email: 'owner@autorebh.test',
+        password: 'StrongPassword#2026',
+        setupSecret: TEST_BOOTSTRAP_SECRET,
+        tenantId: 't_alpha',
+      },
+    });
+
+    env.authService.registerAuthUser({
+      email: 'other@alpha.test',
+      name: 'Other User',
+      password: 'OtherPassword#2026',
+      role: 'Agent',
+      actorRole: 'business_user',
+      tenantId: 't_alpha',
+      allowedTenantIds: ['t_alpha'],
+      platformScope: 'tenant',
+    });
+
+    // 3 failed attempts from IP1 trigger cooldown on 4th attempt
+    for (let i = 0; i < 3; i++) {
+      const fail = await env.req('/auth/login', {
+        method: 'POST',
+        headers: { 'x-forwarded-for': '203.0.113.10' },
+        body: { email: 'owner@autorebh.test', password: 'WrongPassword!' },
+      });
+      assert.equal(fail.status, 401);
+      assert.equal(fail.data.error, 'Invalid email or password.');
+    }
+
+    const throttled = await env.req('/auth/login', {
+      method: 'POST',
+      headers: { 'x-forwarded-for': '203.0.113.10' },
+      body: { email: 'owner@autorebh.test', password: 'StrongPassword#2026' },
+    });
+    assert.equal(throttled.status, 429);
+
+    // Different IP & different user remain unaffected (no cross-account DoS)
+    const otherOk = await env.req('/auth/login', {
+      method: 'POST',
+      headers: { 'x-forwarded-for': '203.0.113.55' },
+      body: { email: 'other@alpha.test', password: 'OtherPassword#2026' },
+    });
+    assert.equal(otherOk.status, 200);
+
+    // Wait for cooldown expiration -> not permanently locked out!
+    await new Promise((r) => setTimeout(r, 180));
+    const recovered = await env.req('/auth/login', {
+      method: 'POST',
+      headers: { 'x-forwarded-for': '203.0.113.10' },
+      body: { email: 'owner@autorebh.test', password: 'StrongPassword#2026' },
+    });
+    assert.equal(recovered.status, 200);
+    assert.ok(recovered.data.token);
+  });
+
+  it('13. Fails closed in production when AUTH_SESSION_SECRET or WA_AUTH_ENCRYPTION_KEY is missing or weak', () => {
+    const validSession = crypto.randomBytes(32).toString('hex');
+    const validEnc = crypto.randomBytes(32).toString('hex');
+
+    assert.throws(
+      () =>
+        validateRuntimeSecurityConfig({
+          nodeEnv: 'production',
+          sessionSecret: '',
+          encryptionKey: validEnc,
+        }),
+      /fail-closed/i
+    );
+    assert.throws(
+      () =>
+        validateRuntimeSecurityConfig({
+          nodeEnv: 'production',
+          sessionSecret: 'short-weak',
+          encryptionKey: validEnc,
+        }),
+      /at least 32 characters/i
+    );
+    assert.throws(
+      () =>
+        validateRuntimeSecurityConfig({
+          nodeEnv: 'production',
+          sessionSecret: validSession,
+          encryptionKey: null,
+        }),
+      /WA_AUTH_ENCRYPTION_KEY is missing/i
+    );
+
+    // In production mode, createAuthService refuses ephemeral signing fallback
+    const store = buildMultiTenantStore();
+    const prodAuth = createAuthService({
+      getStore: () => store,
+      saveStore: () => {},
+      nodeEnv: 'production',
+      sessionSecret: '',
+      bootstrapSecret: TEST_BOOTSTRAP_SECRET,
+    });
+    assert.throws(() =>
+      prodAuth.claimInitialRootOwner({
+        name: 'Prod Owner',
+        email: 'prod@autorebh.test',
+        password: 'StrongPassword#2026',
+        setupSecret: TEST_BOOTSTRAP_SECRET,
+        defaultTenantId: 't_alpha',
+        allTenantIds: ['t_alpha'],
+      })
+    );
+
+    // Valid production secrets succeed cleanly
+    const okConfig = validateRuntimeSecurityConfig({
+      nodeEnv: 'production',
+      sessionSecret: validSession,
+      encryptionKey: validEnc,
+    });
+    assert.equal(okConfig.isProduction, true);
+    assert.equal(okConfig.sessionSecretValid, true);
+    assert.equal(okConfig.encryptionKeyValid, true);
+  });
+
+  it('14. Revokes sessions on logout and invalidates other active sessions on password change', async () => {
+    const env = await startTestServer();
+    cleanupQueue.push(() => env.close());
+
+    const setup = await env.req('/auth/setup', {
+      method: 'POST',
+      body: {
+        name: 'Root Owner',
+        email: 'owner@autorebh.test',
+        password: 'StrongPassword#2026',
+        setupSecret: TEST_BOOTSTRAP_SECRET,
+        tenantId: 't_alpha',
+      },
+    });
+    const sessionA = setup.data.token as string;
+
+    const loginB = await env.req('/auth/login', {
+      method: 'POST',
+      body: { email: 'owner@autorebh.test', password: 'StrongPassword#2026' },
+    });
+    const sessionB = loginB.data.token as string;
+
+    // Wrong current password rejected
+    const badChange = await env.req('/auth/change-password', {
+      method: 'POST',
+      token: sessionA,
+      body: { currentPassword: 'WrongPassword!', newPassword: 'NewStrongPassword#2026' },
+    });
+    assert.equal(badChange.status, 401);
+
+    // Valid password change keeps sessionA active and revokes sessionB immediately
+    const okChange = await env.req('/auth/change-password', {
+      method: 'POST',
+      token: sessionA,
+      body: { currentPassword: 'StrongPassword#2026', newPassword: 'NewStrongPassword#2026' },
+    });
+    assert.equal(okChange.status, 200);
+    assert.equal(okChange.data.revokedOtherSessions, 1);
+
+    assert.equal((await env.req('/auth/me', { token: sessionA })).status, 200);
+    assert.equal((await env.req('/auth/me', { token: sessionB })).status, 401);
+
+    // Explicit logout revokes sessionA
+    assert.equal((await env.req('/auth/logout', { method: 'POST', token: sessionA })).status, 200);
+    assert.equal((await env.req('/auth/me', { token: sessionA })).status, 401);
+  });
+
+  it('15. Immediately revokes active sessions when a team user, assistant admin, or sub-owner is deactivated or deleted', async () => {
+    const env = await startTestServer();
+    cleanupQueue.push(() => env.close());
+
+    const setup = await env.req('/auth/setup', {
+      method: 'POST',
+      body: {
+        name: 'Root Owner',
+        email: 'owner@autorebh.test',
+        password: 'StrongPassword#2026',
+        setupSecret: TEST_BOOTSTRAP_SECRET,
+        tenantId: 't_alpha',
+      },
+    });
+    const ownerToken = setup.data.token as string;
+
+    // Team user created & disabled
+    const createdUser = await env.req('/users', {
+      method: 'POST',
+      token: ownerToken,
+      body: { name: 'Agent X', email: 'agentx@alpha.test', role: 'Agent', password: 'AgentXPassword#2026' },
+    });
+    assert.equal(createdUser.status, 201);
+    const agentToken = (
+      await env.req('/auth/login', {
+        method: 'POST',
+        body: { email: 'agentx@alpha.test', password: 'AgentXPassword#2026' },
+      })
+    ).data.token as string;
+    assert.equal((await env.req('/contacts', { token: agentToken })).status, 200);
+
+    await env.req(`/users/${createdUser.data.user.id}`, {
+      method: 'PATCH',
+      token: ownerToken,
+      body: { status: 'disabled' },
+    });
+    assert.equal((await env.req('/contacts', { token: agentToken })).status, 401);
+
+    // Assistant admin created & suspended
+    const createdAdm = await env.req('/admins', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        scopeType: 'business',
+        scopeId: 't_alpha',
+        name: 'Adm X',
+        email: 'admx@alpha.test',
+        password: 'AdmXPassword#2026',
+        role: 'Admin',
+      },
+    });
+    assert.equal(createdAdm.status, 201);
+    const admToken = (
+      await env.req('/auth/login', {
+        method: 'POST',
+        body: { email: 'admx@alpha.test', password: 'AdmXPassword#2026' },
+      })
+    ).data.token as string;
+    assert.equal((await env.req('/auth/me', { token: admToken })).status, 200);
+
+    await env.req(`/admins/${createdAdm.data.admin.id}`, {
+      method: 'PATCH',
+      token: ownerToken,
+      body: { status: 'suspended' },
+    });
+    assert.equal((await env.req('/auth/me', { token: admToken })).status, 401);
+
+    // Sub-owner created, assigned a business, logged in, then suspended -> immediately revoked
+    const createdSub = await env.req('/sub-owners', {
+      method: 'POST',
+      token: ownerToken,
+      body: {
+        name: 'Sub X',
+        email: 'subx@partner.test',
+        password: 'SubXPassword#2026',
+        plan: 'Starter Partner',
+      },
+    });
+    assert.equal(createdSub.status, 201);
+    env.store.tenants[1].subOwnerId = createdSub.data.subOwner.id;
+    const subToken = (
+      await env.req('/auth/login', {
+        method: 'POST',
+        body: { email: 'subx@partner.test', password: 'SubXPassword#2026' },
+      })
+    ).data.token as string;
+    assert.equal((await env.req('/auth/me', { token: subToken })).status, 200);
+
+    await env.req(`/sub-owners/${createdSub.data.subOwner.id}`, {
+      method: 'PATCH',
+      token: ownerToken,
+      body: { status: 'suspended' },
+    });
+    assert.equal((await env.req('/auth/me', { token: subToken })).status, 401);
+
+    // Root Owner account cannot be disabled or demoted
+    const rootBlock = await env.req('/users/u_alpha_owner', {
+      method: 'PATCH',
+      token: ownerToken,
+      body: { status: 'disabled', role: 'Viewer' },
+    });
+    assert.equal(rootBlock.status, 403);
+  });
+
+  it('16. Blocks unauthorized tenant switches and throttles repeated tampering attempts', async () => {
+    const env = await startTestServer({
+      rateLimitOptions: { maxFreeAttempts: 2, baseCooldownMs: 250, maxCooldownMs: 1_000 },
+    });
+    cleanupQueue.push(() => env.close());
+
+    await env.req('/auth/setup', {
+      method: 'POST',
+      body: {
+        name: 'Root Owner',
+        email: 'owner@autorebh.test',
+        password: 'StrongPassword#2026',
+        setupSecret: TEST_BOOTSTRAP_SECRET,
+        tenantId: 't_alpha',
+      },
+    });
+
+    env.authService.registerAuthUser({
+      email: 'alpha-only@alpha.test',
+      name: 'Alpha Only',
+      password: 'AlphaOnlyPassword#2026',
+      role: 'Admin',
+      actorRole: 'business_user',
+      tenantId: 't_alpha',
+      allowedTenantIds: ['t_alpha'],
+      platformScope: 'tenant',
+    });
+
+    const alphaToken = (
+      await env.req('/auth/login', {
+        method: 'POST',
+        body: { email: 'alpha-only@alpha.test', password: 'AlphaOnlyPassword#2026' },
+      })
+    ).data.token as string;
+
+    for (let i = 0; i < 3; i++) {
+      const deny = await env.req('/auth/switch-tenant', {
+        method: 'POST',
+        token: alphaToken,
+        body: { tenantId: 't_beta' },
+      });
+      assert.equal(deny.status, 403);
+    }
+    const throttled = await env.req('/auth/switch-tenant', {
+      method: 'POST',
+      token: alphaToken,
+      body: { tenantId: 't_beta' },
+    });
+    assert.equal(throttled.status, 429);
+  });
+
+  it('17. Verifies multi-file Signal/Baileys encrypted migration, backup preservation, and partial migration rejection', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'autorebh-mig-full-'));
+    cleanupQueue.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const key = crypto.randomBytes(32).toString('hex');
+
+    const tenantDir = path.join(dir, 't_alpha');
+    fs.mkdirSync(tenantDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(tenantDir, 'creds.json'),
+      JSON.stringify({
+        noiseKey: { private: 'nk', public: 'np' },
+        signedIdentityKey: { private: 'ik', public: 'ip' },
+        me: { id: '201077778888@s.whatsapp.net', name: 'Full Session' },
+        registered: true,
+      }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(tenantDir, 'app-state-sync-key-1.json'),
+      JSON.stringify({ keyData: Buffer.from('app-state-secret').toString('base64') }),
+      'utf8'
+    );
+
+    const mig = migratePlaintextAuthDirectory(tenantDir, key);
+    assert.equal(mig.migrated, true);
+    assert.equal(mig.migratedFiles.length, 2);
+    // Encrypted backups are kept rather than silently deleted
+    assert.equal(fs.existsSync(path.join(tenantDir, 'creds.json.bak')), true);
+
+    // Full Baileys auth state loads encrypted creds + Signal keys cleanly
+    const { state } = await useEncryptedMultiFileAuthState(tenantDir, key);
+    assert.equal(state.creds.me?.id, '201077778888@s.whatsapp.net');
+    const appState = await state.keys.get('app-state-sync-key', ['1']);
+    assert.equal(Buffer.from(appState['1']!.keyData!).toString('utf8'), 'app-state-secret');
+
+    // Dropping an unencrypted file alongside encrypted files creates a partial migration -> rejected loudly
+    fs.writeFileSync(path.join(tenantDir, 'session-rogue.json'), JSON.stringify({ rogue: true }), 'utf8');
+    const inspection = inspectEncryptedAuthDir(tenantDir, key);
+    assert.equal(inspection.state, 'invalid');
+    assert.equal(inspection.credentialsEncrypted, false);
+
+    // WhatsApp manager refuses to connect a partially migrated directory and flags partial_migration
+    const store = buildMultiTenantStore();
+    store.sessions = [makeSession('t_alpha', { status: 'Disconnected' })];
+    let socketCalls = 0;
+    const mgr = createWhatsAppManager({
+      getStore: () => store,
+      saveStore: () => {},
+      addAuditLog: () => ({} as never),
+      authBaseDir: dir,
+      encryptionKey: key,
+      createSocket: () => {
+        socketCalls += 1;
+        return new FakeSocket();
+      },
+    });
+    cleanupQueue.push(() => mgr.disposeAll());
+
+    const rec = await mgr.recoverLiveWhatsAppSessions();
+    assert.equal(socketCalls, 0);
+    assert.equal(rec[0].action, 'reconciled_auth_failed');
+    assert.equal(store.sessions[0].credentialsEncrypted, false);
+    assert.equal(store.sessions[0].credentialEncryptionStatus, 'partial_migration');
+  });
+
+  it('18. Persists session via HttpOnly cookie across page reloads and enforces anti-CSRF header on cookie mutations', async () => {
+    const env = await startTestServer();
+    cleanupQueue.push(() => env.close());
+
+    const setup = await env.req('/auth/setup', {
+      method: 'POST',
+      body: {
+        name: 'Root Owner',
+        email: 'owner@autorebh.test',
+        password: 'StrongPassword#2026',
+        setupSecret: TEST_BOOTSTRAP_SECRET,
+        tenantId: 't_alpha',
+      },
+    });
+    assert.equal(setup.status, 201);
+    assert.ok(setup.setCookie.includes('ar_session='));
+    assert.ok(setup.setCookie.includes('HttpOnly'));
+
+    const cookiePair = setup.setCookie.split(';')[0];
+
+    // Simulated browser refresh: /auth/status with cookie and NO Bearer header stays authenticated
+    const statusRes = await env.req('/auth/status', {
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(statusRes.status, 200);
+    assert.equal(statusRes.data.authenticated, true);
+    assert.equal(statusRes.data.user.email, 'owner@autorebh.test');
+
+    // Cookie-authenticated mutation without X-Requested-With fails with 403 (CSRF protection)
+    const csrfBlocked = await env.req('/contacts', {
+      method: 'POST',
+      headers: { Cookie: cookiePair },
+      body: { name: 'CSRF Probe', phone: '+201055512345' },
+    });
+    assert.equal(csrfBlocked.status, 403);
+
+    // Cookie-authenticated mutation WITH X-Requested-With: AutoRebh-SPA succeeds
+    const allowed = await env.req('/contacts', {
+      method: 'POST',
+      headers: { Cookie: cookiePair, 'X-Requested-With': 'AutoRebh-SPA' },
+      body: { name: 'Cookie Contact', phone: '+201055512345' },
+    });
+    assert.equal(allowed.status, 201);
+
+    // Logout clears cookie and invalidates session
+    const logout = await env.req('/auth/logout', {
+      method: 'POST',
+      headers: { Cookie: cookiePair, 'X-Requested-With': 'AutoRebh-SPA' },
+    });
+    assert.equal(logout.status, 200);
+    assert.ok(logout.setCookie.includes('Max-Age=0'));
+
+    const afterLogout = await env.req('/auth/status', {
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(afterLogout.data.authenticated, false);
+  });
+});
+
+describe('Feature: Personal User Profile & Account Settings', () => {
+  it('19. GET and PATCH /users/me updates personal profile and synchronizes linked entities without role elevation', async () => {
+    const env = await startTestServer();
+    cleanupQueue.push(() => env.close());
+
+    // Setup initial Root Owner
+    const setup = await env.req('/auth/setup', {
+      method: 'POST',
+      body: {
+        name: 'Initial Root Owner',
+        email: 'owner@autorebh.test',
+        password: 'StrongPassword#2026',
+        setupSecret: TEST_BOOTSTRAP_SECRET,
+        tenantId: 't_alpha',
+      },
+    });
+    assert.equal(setup.status, 201);
+    const token = setup.data.token;
+
+    // 1. GET /users/me returns authenticated user context and tenant
+    const getRes = await env.req('/users/me', { token });
+    assert.equal(getRes.status, 200);
+    assert.equal(getRes.data.user.email, 'owner@autorebh.test');
+    assert.equal(getRes.data.user.name, 'Initial Root Owner');
+    assert.equal(getRes.data.tenant.id, 't_alpha');
+
+    // 2. PATCH /users/me updates Full Name
+    const patchRes = await env.req('/users/me', {
+      method: 'PATCH',
+      token,
+      body: { name: 'Eng Mohamed Mahmoud' },
+    });
+    assert.equal(patchRes.status, 200);
+    assert.equal(patchRes.data.ok, true);
+    assert.equal(patchRes.data.user.name, 'Eng Mohamed Mahmoud');
+
+    // Verify linked ownerProfile was updated
+    assert.equal(env.store.ownerProfile?.name, 'Eng Mohamed Mahmoud');
+
+    // 3. Name validation: reject too short (< 2 chars)
+    const shortNameRes = await env.req('/users/me', {
+      method: 'PATCH',
+      token,
+      body: { name: 'A' },
+    });
+    assert.equal(shortNameRes.status, 400);
+
+    // 4. Role elevation attempt is ignored/prevented
+    const exploitRes = await env.req('/users/me', {
+      method: 'PATCH',
+      token,
+      body: { role: 'Viewer', tenantId: 't_beta', permissions: ['fake:permission'] },
+    });
+    assert.equal(exploitRes.status, 200);
+    assert.equal(exploitRes.data.user.role, 'Owner');
+    assert.equal(exploitRes.data.user.tenantId, 't_alpha');
+  });
+
+  it('20. POST /users/me/avatar validates magic bytes, size limits, serves safely, and cleans up on DELETE', async () => {
+    const env = await startTestServer();
+    cleanupQueue.push(() => env.close());
+
+    const setup = await env.req('/auth/setup', {
+      method: 'POST',
+      body: {
+        name: 'Avatar Tester',
+        email: 'avatar@autorebh.test',
+        password: 'StrongPassword#2026',
+        setupSecret: TEST_BOOTSTRAP_SECRET,
+        tenantId: 't_alpha',
+      },
+    });
+    const token = setup.data.token;
+
+    // 1. Reject plain text / invalid format
+    const invalidFormat = await env.req('/users/me/avatar', {
+      method: 'POST',
+      token,
+      body: { dataUrl: 'data:image/png;base64,' + Buffer.from('not an image').toString('base64') },
+    });
+    assert.equal(invalidFormat.status, 400);
+    assert.match(invalidFormat.data.error, /Unsupported image format/i);
+
+    // 2. Upload valid PNG image (valid magic bytes: 89 50 4E 47 ...)
+    const pngMagicBytes = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+      0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    ]);
+    const validUpload = await env.req('/users/me/avatar', {
+      method: 'POST',
+      token,
+      body: { dataUrl: 'data:image/png;base64,' + pngMagicBytes.toString('base64') },
+    });
+    assert.equal(validUpload.status, 200);
+    assert.equal(validUpload.data.ok, true);
+    assert.ok(validUpload.data.avatarUrl.startsWith('/api/v1/avatars/avatar_'));
+    assert.ok(validUpload.data.avatarUrl.endsWith('.png'));
+
+    const avatarUrl = validUpload.data.avatarUrl;
+    const avatarFilename = avatarUrl.split('/').pop();
+
+    // 3. GET /avatars/:filename returns image
+    const fetchAvatar = await env.req(`/avatars/${avatarFilename}`);
+    assert.equal(fetchAvatar.status, 200);
+
+    // 4. Path traversal attempt is blocked
+    const traversal = await env.req('/avatars/%2e%2e%2f%2e%2e%2fpackage.json');
+    assert.equal(traversal.status, 400);
+
+    // 5. DELETE /users/me/avatar removes picture
+    const deleteAvatar = await env.req('/users/me/avatar', {
+      method: 'DELETE',
+      token,
+    });
+    assert.equal(deleteAvatar.status, 200);
+    assert.equal(deleteAvatar.data.ok, true);
+    assert.equal(deleteAvatar.data.user.avatarUrl, undefined);
+
+    // After deletion, avatar file should be gone
+    const fetchAfterDelete = await env.req(`/avatars/${avatarFilename}`);
+    assert.equal(fetchAfterDelete.status, 404);
+  });
+
+  it('21. POST /users/me/change-password validates current password, confirmation, and revokes active sessions', async () => {
+    const env = await startTestServer();
+    cleanupQueue.push(() => env.close());
+
+    const setup = await env.req('/auth/setup', {
+      method: 'POST',
+      body: {
+        name: 'Password Tester',
+        email: 'pw@autorebh.test',
+        password: 'InitialPassword#2026',
+        setupSecret: TEST_BOOTSTRAP_SECRET,
+        tenantId: 't_alpha',
+      },
+    });
+    const token = setup.data.token;
+
+    // 1. Mismatched confirmation fails
+    const mismatch = await env.req('/users/me/change-password', {
+      method: 'POST',
+      token,
+      body: {
+        currentPassword: 'InitialPassword#2026',
+        newPassword: 'BrandNewPassword#2026',
+        confirmPassword: 'DifferentPassword#2026',
+      },
+    });
+    assert.equal(mismatch.status, 400);
+    assert.match(mismatch.data.error, /do not match/i);
+
+    // 2. Wrong current password fails with 401
+    const wrongCurrent = await env.req('/users/me/change-password', {
+      method: 'POST',
+      token,
+      body: {
+        currentPassword: 'WrongPassword#2026',
+        newPassword: 'BrandNewPassword#2026',
+        confirmPassword: 'BrandNewPassword#2026',
+      },
+    });
+    assert.equal(wrongCurrent.status, 401);
+    assert.match(wrongCurrent.data.error, /Current password is incorrect/i);
+
+    // 3. Short new password fails (< 8 chars)
+    const shortPw = await env.req('/users/me/change-password', {
+      method: 'POST',
+      token,
+      body: {
+        currentPassword: 'InitialPassword#2026',
+        newPassword: 'short',
+        confirmPassword: 'short',
+      },
+    });
+    assert.equal(shortPw.status, 400);
+    assert.match(shortPw.data.error, /at least 8 characters/i);
+
+    // 4. Successful password change revokes active session
+    const successChange = await env.req('/users/me/change-password', {
+      method: 'POST',
+      token,
+      body: {
+        currentPassword: 'InitialPassword#2026',
+        newPassword: 'BrandNewPassword#2026',
+        confirmPassword: 'BrandNewPassword#2026',
+      },
+    });
+    assert.equal(successChange.status, 200);
+    assert.equal(successChange.data.ok, true);
+    assert.equal(successChange.data.requireRelogin, true);
+
+    // Old session token is now revoked
+    const testOldToken = await env.req('/users/me', { token });
+    assert.equal(testOldToken.status, 401);
+
+    // Signing in with new password succeeds
+    const newLogin = await env.req('/auth/login', {
+      method: 'POST',
+      body: {
+        email: 'pw@autorebh.test',
+        password: 'BrandNewPassword#2026',
+      },
+    });
+    assert.equal(newLogin.status, 200);
+    assert.ok(newLogin.data.token);
+
+    // GET /users/me works with fresh token
+    const testNewToken = await env.req('/users/me', { token: newLogin.data.token });
+    assert.equal(testNewToken.status, 200);
+    assert.equal(testNewToken.data.user.email, 'pw@autorebh.test');
+  });
+
+  it('22. Enforces strict lower-role hierarchy on DELETE /users/:id and DELETE /admins/:id with session revocation', async () => {
+    const env = await startTestServer();
+    cleanupQueue.push(() => env.close());
+
+    const setupRes = await env.req('/auth/setup', {
+      method: 'POST',
+      body: {
+        name: 'Root Owner',
+        email: 'owner@autorebh.test',
+        password: 'RootPassword#2026',
+        setupSecret: TEST_BOOTSTRAP_SECRET,
+      },
+    });
+    assert.equal(setupRes.status, 201);
+    const rootToken = setupRes.data.token as string;
+
+    // Create Owner Admin (rank 5) via /admins
+    const oa1Res = await env.req('/admins', {
+      method: 'POST',
+      token: rootToken,
+      body: {
+        scopeType: 'owner',
+        scopeId: 'owner',
+        name: 'Owner Admin 1',
+        email: 'oa1@autorebh.test',
+        password: 'Password#2026',
+      },
+    });
+    assert.equal(oa1Res.status, 201);
+    const oa2Res = await env.req('/admins', {
+      method: 'POST',
+      token: rootToken,
+      body: {
+        scopeType: 'owner',
+        scopeId: 'owner',
+        name: 'Owner Admin 2',
+        email: 'oa2@autorebh.test',
+        password: 'Password#2026',
+      },
+    });
+    assert.equal(oa2Res.status, 201);
+
+    const oa1Token = (
+      await env.req('/auth/login', {
+        method: 'POST',
+        body: { email: 'oa1@autorebh.test', password: 'Password#2026' },
+      })
+    ).data.token as string;
+
+    // Create Sub-Owner (rank 4) assigned to Alpha
+    const subRes = await env.req('/sub-owners', {
+      method: 'POST',
+      token: rootToken,
+      body: {
+        name: 'Sub Partner',
+        email: 'sub@autorebh.test',
+        password: 'Password#2026',
+        plan: 'Growth Partner',
+      },
+    });
+    assert.equal(subRes.status, 201);
+    const subId = subRes.data.subOwner.id as string;
+    env.store.tenants[0].subOwnerId = subId;
+
+    const subToken = (
+      await env.req('/auth/login', {
+        method: 'POST',
+        body: { email: 'sub@autorebh.test', password: 'Password#2026' },
+      })
+    ).data.token as string;
+
+    // Create Sub-Owner Admin (rank 3)
+    const soa1Res = await env.req('/admins', {
+      method: 'POST',
+      token: subToken,
+      body: {
+        scopeType: 'sub_owner',
+        scopeId: subId,
+        name: 'Sub Admin 1',
+        email: 'soa1@autorebh.test',
+        password: 'Password#2026',
+      },
+    });
+    assert.equal(soa1Res.status, 201);
+    const soa2Res = await env.req('/admins', {
+      method: 'POST',
+      token: subToken,
+      body: {
+        scopeType: 'sub_owner',
+        scopeId: subId,
+        name: 'Sub Admin 2',
+        email: 'soa2@autorebh.test',
+        password: 'Password#2026',
+      },
+    });
+    assert.equal(soa2Res.status, 201);
+
+    const soa1Token = (
+      await env.req('/auth/login', {
+        method: 'POST',
+        body: { email: 'soa1@autorebh.test', password: 'Password#2026' },
+      })
+    ).data.token as string;
+
+    // Create Business Admin (rank 2) and Editor (rank 1) inside Alpha via /users
+    const baRes = await env.req('/users', {
+      method: 'POST',
+      token: rootToken,
+      body: {
+        name: 'Biz Admin',
+        email: 'ba@alpha.test',
+        role: 'Admin',
+        password: 'Password#2026',
+      },
+    });
+    assert.equal(baRes.status, 201);
+    const baUserId = baRes.data.user.id as string;
+
+    const baToken = (
+      await env.req('/auth/login', {
+        method: 'POST',
+        body: { email: 'ba@alpha.test', password: 'Password#2026' },
+      })
+    ).data.token as string;
+
+    const edRes = await env.req('/users', {
+      method: 'POST',
+      token: baToken,
+      body: {
+        name: 'Editor User',
+        email: 'ed@alpha.test',
+        role: 'Agent',
+        password: 'Password#2026',
+      },
+    });
+    assert.equal(edRes.status, 201);
+    const edUserId = edRes.data.user.id as string;
+
+    const edToken = (
+      await env.req('/auth/login', {
+        method: 'POST',
+        body: { email: 'ed@alpha.test', password: 'Password#2026' },
+      })
+    ).data.token as string;
+
+    // Also add Beta team user to confirm cross-tenant DELETE returns 404
+    const betaUser = {
+      id: 'u_beta_agent_del',
+      tenantId: 't_beta',
+      name: 'Beta Agent',
+      email: 'betaagent@beta.test',
+      role: 'Agent' as const,
+      title: 'Agent',
+      status: 'active' as const,
+      activeConversations: 0,
+      avgResponseMinutes: 5,
+    };
+    env.store.users.push(betaUser);
+
+    // 1. Root Owner cannot be removed
+    assert.equal(
+      (await env.req('/users/u_alpha_owner', { method: 'DELETE', token: rootToken })).status,
+      403
+    );
+
+    // 2. Self-deletion blocked
+    assert.equal(
+      (await env.req(`/admins/${oa1Res.data.admin.id}`, { method: 'DELETE', token: oa1Token })).status,
+      403
+    );
+    assert.equal(
+      (await env.req(`/users/${baUserId}`, { method: 'DELETE', token: baToken })).status,
+      403
+    );
+
+    // 3. Equal-role deletion blocked (owner_admin != owner_admin, sub_owner_admin != sub_owner_admin)
+    assert.equal(
+      (await env.req(`/admins/${oa2Res.data.admin.id}`, { method: 'DELETE', token: oa1Token })).status,
+      403
+    );
+    assert.equal(
+      (await env.req(`/admins/${soa2Res.data.admin.id}`, { method: 'DELETE', token: soa1Token })).status,
+      403
+    );
+
+    // 4. Editor cannot delete anyone (403)
+    assert.equal(
+      (await env.req(`/users/${baUserId}`, { method: 'DELETE', token: edToken })).status,
+      403
+    );
+
+    // 5. Business Admin cannot delete higher role (Owner/Sub-Owner) or cross-tenant user
+    assert.equal(
+      (await env.req('/users/u_alpha_owner', { method: 'DELETE', token: baToken })).status,
+      403
+    );
+    assert.equal(
+      (await env.req(`/users/${betaUser.id}`, { method: 'DELETE', token: baToken })).status,
+      404
+    );
+
+    // 6. Business Admin CAN delete lower-ranked Editor in same tenant, revoking Editor's active session immediately
+    assert.equal((await env.req('/contacts', { token: edToken })).status, 200);
+    const delEd = await env.req(`/users/${edUserId}`, { method: 'DELETE', token: baToken });
+    assert.equal(delEd.status, 200);
+    assert.equal(delEd.data.ok, true);
+    assert.equal((await env.req('/contacts', { token: edToken })).status, 401);
+    assert.equal(
+      env.store.users.some((u) => u.id === edUserId),
+      false
+    );
+
+    // 7. Sub-Owner Admin CAN delete lower-ranked Business Admin
+    const delBa = await env.req(`/users/${baUserId}`, { method: 'DELETE', token: soa1Token });
+    assert.equal(delBa.status, 200);
+    assert.equal((await env.req('/contacts', { token: baToken })).status, 401);
+
+    // 8. Sub-Owner CAN delete their own Sub-Owner Admin
+    const delSoa2 = await env.req(`/admins/${soa2Res.data.admin.id}`, { method: 'DELETE', token: subToken });
+    assert.equal(delSoa2.status, 200);
+
+    // 9. Root Owner CAN delete Owner Admin (and immediately revokes their session)
+    assert.equal((await env.req('/auth/me', { token: oa1Token })).status, 200);
+    const delOa1 = await env.req(`/admins/${oa1Res.data.admin.id}`, { method: 'DELETE', token: rootToken });
+    assert.equal(delOa1.status, 200);
+    assert.equal((await env.req('/auth/me', { token: oa1Token })).status, 401);
+
+    // 10. Owner Admin cannot delete Sub-Owner? No, Owner Admin (5) > Sub-Owner (4) -> allowed!
+    // Verify oa2 (rank 5) can delete sub-owner (rank 4)
+    const oa2Token = (
+      await env.req('/auth/login', {
+        method: 'POST',
+        body: { email: 'oa2@autorebh.test', password: 'Password#2026' },
+      })
+    ).data.token as string;
+    const delSub = await env.req(`/sub-owners/${subId}`, { method: 'DELETE', token: oa2Token });
+    assert.equal(delSub.status, 200);
+  });
+});
+

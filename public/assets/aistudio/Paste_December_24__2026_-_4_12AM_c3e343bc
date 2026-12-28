@@ -1,0 +1,1823 @@
+# AUTOREBH CRM
+## Complete Product & Technical Documentation
+**Version:** 1.0 — Product Foundation  
+**Project Type:** Multi-Tenant SaaS CRM  
+**Deployment:** Cloud-Based  
+**Primary Integration:** WhatsApp Web Sessions  
+**Product Status:** Planning & Architecture
+
+---
+
+# 1. PROJECT OVERVIEW
+
+## 1.1 فكرة المشروع
+
+AutoRebh CRM هو نظام CRM سحابي متعدد الشركات (Multi-Tenant SaaS)، مصمم لإدارة علاقات العملاء والمحادثات والمبيعات من خلال واجهة موحدة تجمع بين:
+
+- إدارة محادثات WhatsApp الخاصة والجماعية.
+- إدارة جهات الاتصال والعملاء.
+- متابعة العملاء المحتملين والفرص البيعية.
+- بناء أنظمة Automation Workflows.
+- تشغيل AI Agents للتعامل مع المحادثات وتأهيل العملاء.
+- إدارة فرق العمل والصلاحيات.
+- تقارير وتحليلات الأداء.
+- إدارة اشتراكات الشركات واستهلاك الخدمات.
+
+الهدف الأساسي هو تحويل WhatsApp من مجرد وسيلة للمراسلة إلى نظام متكامل لإدارة العملاء والمبيعات والأتمتة.
+
+## 1.2 الرؤية
+
+بناء منصة تجمع بين وظائف CRM التقليدي، وإدارة محادثات WhatsApp، والأتمتة، والذكاء الاصطناعي، في منتج واحد قابل للتوسع والبيع باشتراكات شهرية.
+
+## 1.3 طبيعة المنتج
+
+AutoRebh CRM سيكون:
+
+- Cloud SaaS.
+- Multi-Tenant Architecture.
+- Subscription-Based.
+- Multi-User per Company.
+- Modular Architecture.
+- API-Driven.
+- قابل لإضافة Integrations مستقبلية.
+
+سيكون AutoRebh نفسه أول مستخدم فعلي للنظام، وبالتالي يجب تصميم النظام بحيث يدعم الاستخدام الداخلي وإدارة العملاء الحقيقيين، وليس مجرد نسخة تجريبية.
+
+---
+
+# 2. PRODUCT STRUCTURE
+
+## 2.1 Multi-Tenant System
+
+يجب أن يدعم النظام وجود عدة شركات داخل نفس المنصة، مع عزل بيانات كل شركة عن الشركات الأخرى.
+
+كل شركة تمتلك:
+
+- بياناتها الخاصة.
+- مستخدميها وموظفيها.
+- إعدادات النظام الخاصة بها.
+- WhatsApp Session مستقلة.
+- جهات الاتصال الخاصة بها.
+- المحادثات الخاصة بها.
+- Workflows مستقلة.
+- AI Agents مستقلة.
+- Knowledge Base مستقلة.
+- Pipelines مستقلة.
+- تقارير واستهلاك خاص بها.
+
+### قواعد أساسية
+
+1. لا يمكن لشركة الاطلاع على بيانات شركة أخرى.
+2. كل سجل تابع لشركة يجب أن يحمل Tenant ID.
+3. يجب تطبيق العزل على مستوى Backend وDatabase، وليس الواجهة فقط.
+4. يجب أن تكون جميع العمليات مرتبطة بالشركة الحالية.
+5. يجب تسجيل العمليات الحساسة داخل Audit Logs.
+
+### Tenant Architecture
+
+Tenant هو الكيان الرئيسي الذي يمثل الشركة المشتركة في الخدمة.
+
+العلاقة الأساسية:
+
+Platform
+→ Tenants
+→ Users
+→ WhatsApp Sessions
+→ Contacts
+→ Conversations
+→ Workflows
+→ AI Agents
+
+---
+
+# 3. WHATSAPP INTEGRATION
+
+هذا هو أهم جزء تقني في المشروع، ويجب اختباره مبكرًا قبل بناء باقي النظام بالكامل.
+
+## 3.1 طريقة الاتصال
+
+المطلوب هو استخدام حساب WhatsApp عادي من خلال WhatsApp Web Linked Device Session، وليس الاعتماد على WhatsApp Cloud API كوسيلة الاتصال الأساسية.
+
+المكتبات المرشحة:
+
+- Baileys.
+- whatsapp-web.js.
+
+الاختيار النهائي يتم بعد اختبار عملي للاستقرار والخصائص المطلوبة.
+
+### ملاحظة مهمة
+
+هذه المكتبات تعتمد على واجهة WhatsApp Web غير الرسمية، وقد تتعرض للتوقف أو التغيير نتيجة تحديثات WhatsApp، كما أن استخدامها قد يخالف شروط WhatsApp ويعرض الحسابات لمخاطر التقييد أو الحظر.
+
+يجب تقييم هذه المخاطر قانونيًا وتشغيليًا قبل إطلاق الخدمة تجاريًا.
+
+## 3.2 WhatsApp Session Management
+
+في الإصدار الأول:
+
+- كل شركة تربط رقم WhatsApp واحدًا.
+- لكل شركة Session مستقلة.
+- يجب ألا تتداخل جلسات الشركات.
+- يجب تخزين بيانات المصادقة بطريقة مشفرة.
+- يجب مراقبة حالة الاتصال باستمرار.
+
+الحالات المحتملة:
+
+- Disconnected.
+- Connecting.
+- QR Required.
+- Connected.
+- Reconnecting.
+- Authentication Failed.
+- Session Expired.
+
+### Session Manager
+
+مكون مسؤول عن:
+
+- إنشاء الجلسة.
+- إظهار QR Code.
+- استقبال حالة الاتصال.
+- تخزين بيانات المصادقة.
+- إعادة الاتصال تلقائيًا.
+- إيقاف الجلسة.
+- معالجة أخطاء الاتصال.
+- منع تشغيل أكثر من Worker للجلسة نفسها.
+
+يجب فصل WhatsApp Session Workers عن Backend الرئيسي لضمان عدم تعطل النظام بالكامل عند حدوث مشكلة في إحدى الجلسات.
+
+## 3.3 WhatsApp Inbox Structure
+
+يحتوي النظام على صندوقي وارد منفصلين:
+
+### A. Private Inbox
+
+مخصص للمحادثات الفردية بين الشركة والعملاء.
+
+الخصائص:
+
+- عرض جميع المحادثات الخاصة.
+- إرسال واستقبال الرسائل.
+- البحث عن المحادثات.
+- تعيين المحادثة لموظف.
+- إضافة Tags.
+- إضافة Notes.
+- عرض بيانات العميل.
+- عرض سجل المحادثة.
+- متابعة حالة المحادثة.
+- تشغيل AI Agent.
+- إيقاف AI مؤقتًا عند تدخل الموظف.
+
+### B. Group Inbox
+
+مخصص لمجموعات WhatsApp.
+
+الخصائص:
+
+- عرض المجموعات المرتبطة بالحساب.
+- استقبال رسائل المجموعات.
+- عرض اسم المجموعة وصورتها.
+- معرفة مرسل كل رسالة.
+- الرد داخل المجموعة.
+- متابعة نشاط المجموعة.
+- البحث داخل الرسائل.
+- ربط المجموعات بالعملاء أو الفرص عند الحاجة.
+- تشغيل قواعد Automation على رسائل المجموعات.
+
+## 3.4 Unified Contact Profile
+
+رغم فصل صناديق الوارد، يجب أن تكون بيانات الأشخاص موحدة.
+
+إذا ظهر نفس الشخص في محادثة خاصة وفي مجموعة، يجب أن يستطيع النظام ربط المحادثتين بملف جهة اتصال واحد متى أمكن التأكد من هويته.
+
+Contact Profile يتضمن:
+
+- الاسم.
+- رقم الهاتف.
+- WhatsApp ID.
+- الصورة الشخصية عند توفرها.
+- Tags.
+- Custom Fields.
+- Notes.
+- Assigned User.
+- Opportunities.
+- Tasks.
+- Conversation History.
+- مصدر العميل.
+- تاريخ الإنشاء وآخر نشاط.
+
+## 3.5 Message Processing Pipeline
+
+عند استقبال أي رسالة:
+
+1. استقبال الحدث من WhatsApp Session.
+2. تحديد الشركة المالكة للجلسة.
+3. تحديد نوع المحادثة: Private أو Group.
+4. تحديد المحادثة.
+5. تحديد المرسل.
+6. تحديد جهة الاتصال إن أمكن.
+7. التحقق من عدم تكرار الرسالة.
+8. تخزين الرسالة في Database.
+9. تحديث المحادثة وآخر نشاط.
+10. إرسال تحديث لحظي إلى الواجهة.
+11. إطلاق Event لمحرك Automation.
+12. تقييم قواعد AI Agent إذا كانت مفعلة.
+
+يجب دعم Idempotency حتى لا تؤدي إعادة إرسال الحدث إلى إنشاء رسائل مكررة.
+
+## 3.6 Message Types
+
+يجب تصميم النظام لدعم:
+
+- Text.
+- Images.
+- Videos.
+- Audio.
+- Voice Notes.
+- Documents.
+- Stickers.
+- Location.
+- Contacts.
+- Replies / Quoted Messages.
+- Reactions.
+- Message Status.
+
+بعض الخصائص قد لا تكون مدعومة بصورة مستقرة في المكتبة المختارة، لذلك يجب اختبار كل نوع وتوثيق حدود الدعم.
+
+## 3.7 WhatsApp History
+
+يجب أن تكون بنية النظام قابلة لاستيعاب استيراد سجل المحادثات السابق إذا أمكن.
+
+لكن استيراد الرسائل القديمة ليس مضمونًا بنفس الطريقة لكل مكتبة أو حساب.
+
+القرار المبدئي للإصدار الأول: التركيز على الرسائل التي تصل بعد ربط الجلسة، ثم دراسة إمكانية استيراد التاريخ القديم في مرحلة لاحقة.
+
+---
+
+# 4. CRM CORE
+
+## 4.1 Contacts Management
+
+قسم إدارة جهات الاتصال.
+
+الوظائف:
+
+- إنشاء Contact.
+- تعديل بيانات Contact.
+- حذف أو أرشفة Contact.
+- البحث والتصفية.
+- Import / Export.
+- إضافة Tags.
+- إدارة Custom Fields.
+- تعيين مسؤول عن العميل.
+- عرض سجل الأنشطة.
+- ربط المحادثات.
+- ربط الفرص البيعية.
+- إضافة ملاحظات ومهام.
+
+يجب منع التكرار قدر الإمكان باستخدام WhatsApp ID ورقم الهاتف مع مراعاة اختلاف صيغ الأرقام.
+
+## 4.2 Tags
+
+نظام Tags مرن لتصنيف العملاء والمحادثات.
+
+أمثلة:
+
+- New Lead.
+- Qualified.
+- Interested.
+- Hot Lead.
+- Customer.
+- VIP.
+- Follow Up.
+- Not Interested.
+
+الوظائف:
+
+- إنشاء Tag.
+- تعديل Tag.
+- حذف Tag.
+- إضافة Tag إلى Contact.
+- إزالة Tag.
+- تشغيل Workflow عند إضافة أو إزالة Tag.
+- استخدام Tags في شروط Automation.
+
+## 4.3 Custom Fields
+
+يجب السماح لكل شركة بإنشاء حقول مخصصة تناسب طبيعة عملها.
+
+أمثلة:
+
+- نوع الخدمة المطلوبة.
+- الميزانية.
+- المدينة.
+- مصدر العميل.
+- موعد التواصل.
+- حجم الشركة.
+
+أنواع الحقول:
+
+- Text.
+- Number.
+- Date.
+- Dropdown.
+- Multi-Select.
+- Checkbox.
+- URL.
+
+يجب أن تكون الحقول مرتبطة بالـTenant وأن يمكن استخدامها في شروط Workflows وAI.
+
+## 4.4 Pipelines & Opportunities
+
+إدارة مراحل المبيعات.
+
+كل شركة يمكنها إنشاء Pipeline أو أكثر.
+
+مثال:
+
+New Lead
+→ Contacted
+→ Qualified
+→ Proposal Sent
+→ Negotiation
+→ Won / Lost
+
+الخصائص:
+
+- إنشاء Pipelines.
+- إنشاء Stages.
+- تعديل ترتيب المراحل.
+- إنشاء Opportunity.
+- ربط Opportunity بجهة اتصال.
+- تحديد القيمة المالية.
+- تعيين مسؤول.
+- تحديد تاريخ الإغلاق المتوقع.
+- إضافة ملاحظات.
+- نقل الفرصة بين المراحل.
+- تشغيل Workflow عند تغيير المرحلة.
+
+يجب دعم وجود أكثر من Opportunity لنفس جهة الاتصال.
+
+---
+
+# 5. WORKFLOW AUTOMATION ENGINE
+
+هذا المكون من أهم مكونات AutoRebh CRM.
+
+الهدف هو إنشاء Automation Builder مرئي يسمح للشركة ببناء سيناريوهات آلية دون الحاجة إلى كتابة كود.
+
+## 5.1 Workflow Builder
+
+واجهة مرئية تعتمد على Nodes متصلة ببعضها.
+
+كل Workflow يتكون من:
+
+- Trigger.
+- Conditions.
+- Branches.
+- Actions.
+- Delays.
+- Execution Logs.
+
+## 5.2 Triggers
+
+الأحداث التي يمكن أن تبدأ Workflow.
+
+### Conversation Triggers
+
+- New Message Received.
+- Private Message Received.
+- Group Message Received.
+- New Conversation Created.
+
+### Contact Triggers
+
+- Contact Created.
+- Tag Added.
+- Tag Removed.
+- Custom Field Changed.
+
+### Opportunity Triggers
+
+- Opportunity Created.
+- Pipeline Stage Changed.
+- Opportunity Won.
+- Opportunity Lost.
+
+### System Triggers
+
+- Scheduled Trigger.
+- Webhook Received.
+- Manual Trigger.
+
+## 5.3 Conditions
+
+تحديد ما إذا كان Workflow سيستمر في التنفيذ أو ينتقل لمسار آخر.
+
+أمثلة:
+
+- Message Contains.
+- Contact Has Tag.
+- Contact Does Not Have Tag.
+- Conversation Type.
+- Message Source.
+- AI Intent.
+- Contact Custom Field.
+- Opportunity Stage.
+- Assigned User.
+- Time / Date Conditions.
+
+يجب دعم AND / OR Groups وMultiple Branches.
+
+## 5.4 Actions
+
+الأوامر التي ينفذها Workflow.
+
+### Messaging Actions
+
+- Send Private WhatsApp Message.
+- Send Group WhatsApp Message.
+- Send Media.
+- Reply to Message عند توفر الدعم.
+
+### CRM Actions
+
+- Add Tag.
+- Remove Tag.
+- Update Contact.
+- Create Contact.
+- Create Opportunity.
+- Update Opportunity.
+- Change Pipeline Stage.
+- Assign User.
+- Add Note.
+- Create Task.
+
+### AI Actions
+
+- Run AI Agent.
+- Detect Intent.
+- Qualify Lead.
+- Generate Summary.
+- Extract Information.
+- Generate Suggested Reply.
+
+### Integration Actions
+
+- Webhook Request.
+- External API Call.
+
+## 5.5 Delays
+
+يجب دعم الانتظار بين الخطوات.
+
+أمثلة:
+
+- Wait 5 Minutes.
+- Wait 1 Hour.
+- Wait 1 Day.
+- Wait Until Specific Time.
+- Wait Until Condition.
+
+لا يجب إبقاء Worker مشغولًا أثناء الانتظار.
+
+يتم تخزين حالة التنفيذ والوقت المطلوب لاستكماله، ثم إعادة تشغيله من Queue في الموعد المحدد.
+
+## 5.6 Execution Engine
+
+التوصية باستخدام:
+
+- Redis.
+- BullMQ.
+- PostgreSQL.
+
+يجب أن يكون لكل تنفيذ سجل مستقل.
+
+Workflow Execution يحتوي على:
+
+- Workflow ID.
+- Tenant ID.
+- Trigger Event.
+- Current Node.
+- Execution Status.
+- Started At.
+- Completed At.
+- Error Details.
+- Retry Count.
+
+Execution Steps تحتوي على:
+
+- Node ID.
+- Action Type.
+- Input Data.
+- Output Data.
+- Status.
+- Started At.
+- Completed At.
+- Error Message.
+
+الحالات:
+
+- Pending.
+- Running.
+- Waiting.
+- Completed.
+- Failed.
+- Cancelled.
+
+## 5.7 Reliability
+
+متطلبات أساسية:
+
+- Retry Policies.
+- Idempotency.
+- Durable Execution.
+- Error Handling.
+- Execution Logs.
+- Rate Limiting.
+- Dead Letter Queue.
+- Workflow Versioning.
+
+يجب استخدام Outbox Pattern لضمان عدم فقد الأحداث المهمة بين Database وQueue.
+
+---
+
+# 6. AI AGENTS SYSTEM
+
+الهدف هو توفير نظام يسمح لكل شركة بإنشاء AI Agents مخصصة للتعامل مع العملاء.
+
+## 6.1 AI Providers
+
+يجب أن يدعم النظام أكثر من مزود للذكاء الاصطناعي.
+
+المزودون المستهدفون:
+
+- OpenAI.
+- Google Gemini.
+- Anthropic Claude.
+- Custom API-Compatible Providers.
+
+يجب بناء AI Gateway لتوحيد الاتصال بمختلف المزودين بدل ربط كل جزء من النظام بمزود واحد.
+
+## 6.2 AI Agent Configuration
+
+كل شركة يمكنها إنشاء Agent أو أكثر.
+
+إعدادات Agent:
+
+- Agent Name.
+- Description.
+- AI Provider.
+- Model.
+- API Key Configuration.
+- System Prompt.
+- Temperature.
+- Max Tokens.
+- Knowledge Base.
+- Allowed Actions.
+- Response Language.
+- Confidence Threshold.
+- Handoff Rules.
+- Operating Schedule.
+
+## 6.3 Agent Capabilities
+
+### Customer Support
+
+- الرد على أسئلة العملاء.
+- فهم سياق المحادثة.
+- استخدام Knowledge Base.
+- تقديم معلومات عن الخدمات.
+- تصعيد الحالات غير المعروفة لموظف.
+
+### Lead Qualification
+
+- معرفة احتياج العميل.
+- طرح أسئلة تأهيلية.
+- استخراج الميزانية.
+- تحديد مستوى اهتمام العميل.
+- تسجيل البيانات في CRM.
+- تصنيف العميل.
+
+### Intent Detection
+
+تصنيف الرسائل حسب النية.
+
+أمثلة:
+
+- Asking About Price.
+- Interested in Service.
+- Requesting Support.
+- Complaint.
+- Booking Request.
+- Follow-up.
+- Not Interested.
+
+### Conversation Summary
+
+إنشاء ملخص للمحادثة يشمل:
+
+- احتياج العميل.
+- المعلومات التي قدمها.
+- الاعتراضات.
+- مستوى الاهتمام.
+- الخطوة التالية المقترحة.
+
+## 6.4 Knowledge Base
+
+يجب أن تتمكن كل شركة من رفع مصادر معلومات خاصة بها.
+
+المصادر المستهدفة:
+
+- PDF.
+- DOCX.
+- TXT.
+- URLs.
+- FAQs.
+- Manual Text.
+
+يتم تجهيز المحتوى من خلال:
+
+1. استخراج النص.
+2. تقسيم المحتوى إلى Chunks.
+3. إنشاء Embeddings.
+4. تخزين المتجهات.
+5. استرجاع المعلومات المناسبة عند السؤال.
+
+التقنيات المقترحة:
+
+- PostgreSQL.
+- pgvector.
+- Embedding Provider.
+- Retrieval-Augmented Generation (RAG).
+
+يجب عزل Knowledge Base لكل Tenant.
+
+## 6.5 AI Safety & Human Handoff
+
+يجب أن يكون للموظف تحكم كامل في المحادثة.
+
+القواعد:
+
+- إيقاف AI عند تدخل الموظف يدويًا.
+- إمكانية إعادة تفعيل AI.
+- عدم تنفيذ Actions غير مسموح بها.
+- التحقق من مخرجات AI قبل تنفيذ العمليات الحساسة.
+- عدم اختراع معلومات غير موجودة في Knowledge Base.
+- عند عدم معرفة الإجابة، يتم التصعيد للموظف.
+- تسجيل AI Runs ونتائجها.
+
+مثال لسلوك مطلوب:
+
+إذا سأل العميل سؤالًا لا توجد إجابته في Knowledge Base، يرد Agent بأنه سيحوّل الاستفسار لفريق الدعم أو المسؤول، ثم ينشئ Handoff.
+
+## 6.6 Group AI Policy
+
+يجب عدم جعل AI يرد على كل رسالة في كل مجموعة تلقائيًا.
+
+يجب توفير إعدادات تحدد متى يتدخل:
+
+- عند ذكر اسم الشركة أو Agent.
+- عند عمل Mention للحساب.
+- عند سؤال مباشر.
+- عند تحقق Intent محدد.
+- عند وصول الرسالة إلى Confidence Threshold معين.
+
+ويجب توفير وضع مراقبة وتصنيف دون إرسال ردود.
+
+أي تواصل خاص مع أعضاء المجموعات يجب أن يخضع لقواعد واضحة وموافقة مناسبة، وليس مجرد استخراج أرقام الأعضاء ومراسلتهم تلقائيًا.
+
+---
+
+# 7. USER EXPERIENCE & INTERFACE
+
+## 7.1 Main Navigation
+
+القائمة الجانبية الأساسية:
+
+1. Dashboard.
+2. Contacts.
+3. Group Inbox.
+4. Private Inbox.
+5. Opportunities.
+6. Automation.
+7. AI Agents.
+8. Analytics.
+9. Settings.
+
+## 7.2 Dashboard
+
+يعرض مؤشرات الأداء الأساسية:
+
+- Total Contacts.
+- New Leads.
+- Active Conversations.
+- Unassigned Conversations.
+- Open Opportunities.
+- Won Opportunities.
+- Conversion Rate.
+- Team Activity.
+- Workflow Performance.
+- AI Usage.
+
+## 7.3 Inbox Layout
+
+التركيب المقترح:
+
+Column 1: Conversation List.
+
+Column 2: Active Conversation.
+
+Column 3: Contact Profile / Details.
+
+يجب دعم:
+
+- Search.
+- Filters.
+- Unread.
+- Assigned to Me.
+- Unassigned.
+- Tags.
+- Conversation Status.
+- Message Composer.
+- Attachments.
+- Notes.
+- AI Controls.
+
+## 7.4 Design System
+
+الهدف البصري هو أن يكون AutoRebh CRM امتدادًا لهوية AutoRebh التسويقية، وليس قالب CRM عام.
+
+المرجع البصري الأساسي هو صفحة AutoRebh Landing Page:
+
+https://links.autorebh.com/preview/BMA7Q9Hs3vrgosKdidIz
+
+لم نتمكن من استخراج ألوان الصفحة وخطوطها فعليًا من الرابط، لذلك لا يجب اعتماد Hex Colors أو Typography من التخمين.
+
+### المطلوب استخراجه عند توفر المرجع:
+
+- Primary Brand Color.
+- Secondary Brand Color.
+- Accent Color.
+- Background Colors.
+- Surface Colors.
+- Text Colors.
+- Typography.
+- Border Radius.
+- Button Styles.
+- Shadows.
+- Icon Style.
+- Spacing System.
+
+### Design Principles
+
+- Professional SaaS Interface.
+- Clear Visual Hierarchy.
+- Consistent Brand Identity.
+- Minimal Visual Clutter.
+- High Readability.
+- Responsive Layout.
+- Reusable UI Components.
+
+يجب بناء Design Tokens مركزية حتى يمكن تغيير الهوية البصرية دون إعادة تصميم جميع الشاشات.
+
+### Theme Support
+
+يفضل دعم:
+
+- Light Mode.
+- Dark Mode.
+
+مع المحافظة على ألوان الهوية الأساسية في الوضعين.
+
+---
+
+# 8. SAAS ADMINISTRATION
+
+يجب أن يحتوي النظام على Platform Administration مستقلة عن لوحة تحكم الشركات.
+
+## 8.1 Platform Admin
+
+المهام:
+
+- إنشاء الشركات.
+- إدارة الشركات.
+- تعطيل الحسابات.
+- إدارة الاشتراكات.
+- مراقبة استهلاك الموارد.
+- إدارة الخطط.
+- متابعة WhatsApp Sessions.
+- متابعة System Health.
+- مراجعة Logs.
+- إدارة الدعم الفني.
+
+## 8.2 Tenant Settings
+
+كل شركة يمكنها إدارة:
+
+- Company Profile.
+- Team Members.
+- Roles & Permissions.
+- WhatsApp Connection.
+- AI Providers.
+- AI Agents.
+- Workflows.
+- Pipelines.
+- Custom Fields.
+- Tags.
+- Notifications.
+- Usage.
+
+## 8.3 Roles & Permissions
+
+الأدوار المقترحة:
+
+### Owner
+صلاحية كاملة على الشركة والاشتراك والإعدادات.
+
+### Admin
+إدارة المستخدمين والنظام والعمليات.
+
+### Manager
+إدارة الفريق والمحادثات والفرص.
+
+### Agent
+إدارة المحادثات والعملاء المسندين إليه.
+
+### Viewer
+صلاحية مشاهدة محدودة.
+
+يجب أن تكون الصلاحيات قابلة للتخصيص مستقبلًا.
+
+## 8.4 Subscription & Usage
+
+يجب أن يدعم النظام:
+
+- Subscription Plans.
+- Monthly Billing.
+- Usage Limits.
+- Usage Records.
+- Plan Upgrades.
+- Plan Downgrades.
+- Suspension.
+- Trial Period.
+
+مؤشرات الاستهلاك المحتملة:
+
+- Number of Users.
+- Contacts.
+- Messages.
+- AI Requests.
+- AI Tokens.
+- Storage.
+- Active Workflows.
+
+يتم تحديد أسعار الخطط وحدودها لاحقًا بناءً على تكلفة التشغيل الفعلية.
+
+---
+
+# 9. TECHNICAL ARCHITECTURE
+
+## 9.1 Recommended Stack
+
+### Frontend
+
+- Next.js.
+- React.
+- TypeScript.
+- Tailwind CSS.
+- shadcn/ui.
+
+### Backend
+
+- NestJS.
+- Node.js.
+- TypeScript.
+- REST API.
+- WebSocket / Socket.IO.
+
+### Database
+
+- PostgreSQL.
+- Prisma ORM.
+- pgvector for AI Knowledge Retrieval.
+
+### Queue & Background Jobs
+
+- Redis.
+- BullMQ.
+
+### WhatsApp Integration
+
+- Baileys أو whatsapp-web.js بعد اختبار Proof of Concept.
+
+### Storage
+
+- S3-Compatible Object Storage.
+
+### Deployment
+
+- Docker.
+- Docker Compose في البداية.
+- Caddy أو Nginx.
+- Cloud VPS أو Cloud Infrastructure.
+
+### Monitoring
+
+- Sentry.
+- Prometheus.
+- Grafana.
+- Centralized Logs.
+
+## 9.2 Architecture Pattern
+
+التوصية هي Modular Monolith في البداية، مع فصل WhatsApp Workers والمهام الثقيلة إلى Processes مستقلة.
+
+لا ننصح بالبدء بـ Microservices كاملة؛ لأنها ستزيد التعقيد والتكلفة قبل إثبات المنتج.
+
+### Main Modules
+
+1. Authentication Module.
+2. Tenant Module.
+3. Users & Permissions Module.
+4. WhatsApp Module.
+5. Contacts Module.
+6. Conversations Module.
+7. CRM Module.
+8. Pipelines Module.
+9. Workflow Module.
+10. AI Module.
+11. Knowledge Base Module.
+12. Notifications Module.
+13. Billing Module.
+14. Analytics Module.
+15. Platform Administration Module.
+
+## 9.3 High-Level Architecture
+
+User Interface
+↓
+API Gateway / Backend
+↓
+Authentication & Tenant Context
+↓
+Business Modules
+↓
+PostgreSQL Database
+
+Background Processing:
+
+Redis / BullMQ
+↓
+Workflow Workers
+↓
+AI Workers
+↓
+WhatsApp Workers
+↓
+External Integrations
+
+Realtime:
+
+Backend Events
+↓
+Socket.IO
+↓
+Frontend Updates
+
+## 9.4 WhatsApp Worker Isolation
+
+كل Session يجب أن تكون مستقلة عن الأخرى.
+
+المطلوب:
+
+- Worker per Session.
+- Session Lock.
+- Encrypted Credentials.
+- Automatic Reconnect.
+- Health Monitoring.
+- Event Processing.
+- Controlled Shutdown.
+
+هذا يمنع تعطل جميع الشركات نتيجة مشكلة في جلسة واحدة.
+
+---
+
+# 10. DATABASE DESIGN
+
+التصميم التالي يمثل الكيانات الرئيسية المقترحة، وليس SQL Schema نهائيًا.
+
+جميع بيانات الشركات يجب أن تحتوي على tenant_id، باستثناء البيانات العامة الخاصة بالمنصة.
+
+## 10.1 Platform & Tenants
+
+### tenants
+- id
+- name
+- slug
+- status
+- plan_id
+- created_at
+- updated_at
+
+### users
+- id
+- name
+- email
+- password_hash
+- status
+- created_at
+
+### tenant_users
+- id
+- tenant_id
+- user_id
+- role_id
+- status
+
+### roles
+- id
+- tenant_id
+- name
+- permissions
+
+### audit_logs
+- id
+- tenant_id
+- user_id
+- action
+- entity_type
+- entity_id
+- metadata
+- created_at
+
+## 10.2 WhatsApp
+
+### whatsapp_sessions
+- id
+- tenant_id
+- phone_number
+- session_status
+- encrypted_auth_data
+- connected_at
+- last_seen_at
+
+### whatsapp_events
+- id
+- tenant_id
+- session_id
+- event_type
+- payload
+- processed_at
+
+## 10.3 CRM
+
+### contacts
+- id
+- tenant_id
+- name
+- phone
+- whatsapp_id
+- email
+- source
+- assigned_user_id
+- created_at
+- updated_at
+
+### tags
+- id
+- tenant_id
+- name
+- color
+
+### contact_tags
+- id
+- tenant_id
+- contact_id
+- tag_id
+
+### custom_fields
+- id
+- tenant_id
+- entity_type
+- name
+- field_type
+- options
+
+### custom_field_values
+- id
+- tenant_id
+- entity_type
+- entity_id
+- field_id
+- value
+
+## 10.4 Conversations & Messages
+
+### conversations
+- id
+- tenant_id
+- session_id
+- external_chat_id
+- conversation_type
+- contact_id
+- subject
+- status
+- assigned_user_id
+- last_message_at
+
+### conversation_participants
+- id
+- tenant_id
+- conversation_id
+- contact_id
+- external_participant_id
+- role
+
+### messages
+- id
+- tenant_id
+- conversation_id
+- external_message_id
+- sender_id
+- sender_type
+- message_type
+- content
+- media_url
+- quoted_message_id
+- status
+- created_at
+
+### conversation_notes
+- id
+- tenant_id
+- conversation_id
+- user_id
+- content
+- created_at
+
+## 10.5 Sales
+
+### pipelines
+- id
+- tenant_id
+- name
+
+### pipeline_stages
+- id
+- tenant_id
+- pipeline_id
+- name
+- position
+
+### opportunities
+- id
+- tenant_id
+- contact_id
+- pipeline_id
+- stage_id
+- title
+- value
+- assigned_user_id
+- status
+- expected_close_date
+
+### tasks
+- id
+- tenant_id
+- contact_id
+- opportunity_id
+- assigned_user_id
+- title
+- due_at
+- status
+
+## 10.6 Automation
+
+### workflows
+- id
+- tenant_id
+- name
+- status
+- current_version_id
+
+### workflow_versions
+- id
+- tenant_id
+- workflow_id
+- version
+- definition_json
+- created_at
+
+### workflow_executions
+- id
+- tenant_id
+- workflow_id
+- trigger_event_id
+- status
+- current_node_id
+- started_at
+- completed_at
+
+### workflow_execution_steps
+- id
+- tenant_id
+- execution_id
+- node_id
+- input_json
+- output_json
+- status
+- error_message
+
+## 10.7 AI
+
+### ai_providers
+- id
+- tenant_id
+- provider
+- encrypted_api_key
+- settings
+
+### ai_agents
+- id
+- tenant_id
+- name
+- provider_id
+- model
+- system_prompt
+- configuration
+- status
+
+### knowledge_documents
+- id
+- tenant_id
+- name
+- source_type
+- file_url
+- processing_status
+
+### knowledge_chunks
+- id
+- tenant_id
+- document_id
+- content
+- embedding
+
+### agent_runs
+- id
+- tenant_id
+- agent_id
+- conversation_id
+- input
+- output
+- token_usage
+- status
+- created_at
+
+## 10.8 Billing & Usage
+
+### subscription_plans
+- id
+- name
+- price
+- limits_json
+
+### subscriptions
+- id
+- tenant_id
+- plan_id
+- status
+- start_date
+- end_date
+
+### usage_records
+- id
+- tenant_id
+- resource_type
+- quantity
+- period
+- metadata
+
+---
+
+# 11. API DESIGN
+
+يجب أن تكون الـAPI منظمة حسب Modules، مع Versioning.
+
+المسار الأساسي المقترح:
+
+/api/v1/
+
+أمثلة:
+
+### Authentication
+
+POST /auth/login
+
+POST /auth/logout
+
+POST /auth/refresh
+
+GET /auth/me
+
+### Tenants
+
+GET /tenants/current
+
+PATCH /tenants/current
+
+### WhatsApp
+
+POST /whatsapp/connect
+
+GET /whatsapp/status
+
+POST /whatsapp/disconnect
+
+POST /whatsapp/reconnect
+
+GET /whatsapp/qr
+
+### Contacts
+
+GET /contacts
+
+POST /contacts
+
+GET /contacts/:id
+
+PATCH /contacts/:id
+
+DELETE /contacts/:id
+
+### Conversations
+
+GET /conversations
+
+GET /conversations/:id/messages
+
+POST /conversations/:id/messages
+
+PATCH /conversations/:id/assign
+
+PATCH /conversations/:id/status
+
+### Pipelines
+
+GET /pipelines
+
+POST /pipelines
+
+POST /opportunities
+
+PATCH /opportunities/:id
+
+### Workflows
+
+GET /workflows
+
+POST /workflows
+
+PATCH /workflows/:id
+
+POST /workflows/:id/activate
+
+POST /workflows/:id/pause
+
+GET /workflows/:id/executions
+
+### AI Agents
+
+GET /ai/agents
+
+POST /ai/agents
+
+PATCH /ai/agents/:id
+
+POST /ai/agents/:id/test
+
+POST /ai/agents/:id/activate
+
+### Analytics
+
+GET /analytics/dashboard
+
+GET /analytics/conversations
+
+GET /analytics/opportunities
+
+GET /analytics/automation
+
+GET /analytics/ai-usage
+
+يجب التحقق من Tenant Context والصلاحيات في كل Endpoint.
+
+---
+
+# 12. SECURITY & DATA PROTECTION
+
+الأمان جزء أساسي من التصميم، وليس مرحلة إضافية.
+
+## 12.1 Authentication
+
+- Secure Password Hashing.
+- Session Management.
+- Access Tokens.
+- Refresh Tokens.
+- Optional Two-Factor Authentication.
+
+## 12.2 Tenant Isolation
+
+- Tenant Scoping لكل Query.
+- PostgreSQL Row-Level Security.
+- Tenant-Aware Unique Constraints.
+- منع الوصول إلى سجلات الشركات الأخرى.
+- اختبار Cross-Tenant Access.
+
+## 12.3 Sensitive Data
+
+- تشفير WhatsApp Session Credentials.
+- تشفير API Keys.
+- عدم تخزين كلمات المرور كنص واضح.
+- إخفاء البيانات الحساسة في Logs.
+- صلاحيات محدودة للموظفين.
+
+## 12.4 Infrastructure
+
+- HTTPS.
+- Firewall.
+- Database Backups.
+- Secrets Management.
+- Rate Limiting.
+- Monitoring.
+- Error Alerts.
+
+## 12.5 Privacy
+
+يجب توفير سياسة واضحة للاحتفاظ بالرسائل والملفات، وحذف البيانات، وتصدير بيانات الشركة، وإدارة صلاحيات الموظفين.
+
+كما يجب مراعاة القوانين المعمول بها في الأسواق التي ستقدم فيها الخدمة.
+
+---
+
+# 13. REALTIME SYSTEM
+
+يجب أن يشعر المستخدم أن المحادثات تحدث مباشرة دون الحاجة إلى تحديث الصفحة.
+
+التقنية المقترحة:
+
+Socket.IO.
+
+الأحداث المحتملة:
+
+- message.received
+- message.sent
+- message.status_updated
+- conversation.created
+- conversation.updated
+- conversation.assigned
+- contact.updated
+- opportunity.updated
+- workflow.execution_updated
+- whatsapp.session_status_changed
+
+يجب ربط كل اتصال بالمستخدم والشركة والتحقق من الصلاحيات قبل بث أي حدث.
+
+---
+
+# 14. ANALYTICS & REPORTING
+
+## 14.1 Sales Analytics
+
+- Total Leads.
+- Qualified Leads.
+- Conversion Rate.
+- Won Opportunities.
+- Lost Opportunities.
+- Revenue.
+- Pipeline Value.
+- Average Closing Time.
+
+## 14.2 Team Analytics
+
+- Conversations per Agent.
+- Response Time.
+- Unanswered Conversations.
+- Closed Conversations.
+- Tasks Completed.
+- Agent Activity.
+
+## 14.3 Automation Analytics
+
+- Active Workflows.
+- Total Executions.
+- Successful Executions.
+- Failed Executions.
+- Average Execution Time.
+
+## 14.4 AI Analytics
+
+- Total AI Requests.
+- Token Consumption.
+- Cost per Agent.
+- Successful Responses.
+- Human Handoffs.
+- AI Resolution Rate.
+
+---
+
+# 15. DEVELOPMENT ROADMAP
+
+يجب تطوير المشروع على مراحل واضحة، مع اختبار كل مرحلة قبل البناء فوقها.
+
+## PHASE 1 — Foundation
+
+- Project Setup.
+- Database Setup.
+- Authentication.
+- Multi-Tenant Architecture.
+- Tenant Isolation.
+- User Management.
+- Roles & Permissions.
+- Main Dashboard Shell.
+
+**النتيجة:** نظام SaaS أساسي يمكن إنشاء شركات ومستخدمين داخله.
+
+## PHASE 2 — WhatsApp Proof of Concept
+
+هذه المرحلة ذات الأولوية التقنية القصوى.
+
+- اختيار المكتبة.
+- ربط WhatsApp.
+- QR Authentication.
+- Session Management.
+- Receive Private Messages.
+- Receive Group Messages.
+- Send Private Messages.
+- Send Group Messages.
+- Reconnect Handling.
+- Session Isolation.
+
+**النتيجة:** إثبات أن الاتصال المطلوب يعمل بصورة مستقرة قبل استكمال بقية النظام.
+
+## PHASE 3 — CRM Core
+
+- Contacts.
+- Contact Profile.
+- Private Inbox.
+- Group Inbox.
+- Message History.
+- Tags.
+- Custom Fields.
+- Notes.
+- Assignments.
+- Pipelines.
+- Opportunities.
+- Tasks.
+
+**النتيجة:** CRM قابل للاستخدام الفعلي.
+
+## PHASE 4 — Automation Engine
+
+- Workflow Builder.
+- Trigger System.
+- Conditions.
+- Branching.
+- Actions.
+- Delays.
+- Queue Processing.
+- Execution Logs.
+- Retry Handling.
+
+**النتيجة:** إمكانية بناء وتشغيل Automation Scenarios.
+
+## PHASE 5 — AI System
+
+- AI Gateway.
+- Provider Configuration.
+- AI Agents.
+- System Prompts.
+- Knowledge Base.
+- Intent Detection.
+- Lead Qualification.
+- Conversation Summaries.
+- Automated Replies.
+- Human Handoff.
+- AI Usage Tracking.
+
+**النتيجة:** نظام AI متكامل قابل للتخصيص لكل شركة.
+
+## PHASE 6 — SaaS Commercialization
+
+- Subscription Plans.
+- Billing Integration.
+- Usage Limits.
+- Platform Admin.
+- Analytics.
+- Notifications.
+- Security Review.
+- Backup Strategy.
+- Production Deployment.
+
+**النتيجة:** نسخة SaaS جاهزة للإطلاق التجاري بعد استكمال الاختبارات والمراجعات المطلوبة.
+
+---
+
+# 16. MVP SCOPE
+
+لا يجب بناء كل الخصائص دفعة واحدة.
+
+النسخة الأولى القابلة للاستخدام يجب أن تشمل:
+
+1. Multi-Tenant Authentication.
+2. One WhatsApp Session per Tenant.
+3. Private Inbox.
+4. Group Inbox.
+5. Receive and Send Messages.
+6. Contact Management.
+7. Tags.
+8. Contact Assignment.
+9. Basic Pipeline.
+10. Basic Workflow Builder.
+11. Basic AI Agent.
+12. Basic Usage Logs.
+
+يتم تأجيل الخصائص الأكثر تعقيدًا مثل Billing المتقدم، والتقارير المتقدمة، وتعدد جلسات WhatsApp لكل شركة إلى مراحل لاحقة.
+
+---
+
+# 17. TESTING & ACCEPTANCE CRITERIA
+
+## 17.1 Multi-Tenant
+
+- إنشاء شركتين منفصلتين.
+- التأكد من عدم ظهور بيانات الشركة الأولى في الثانية.
+- التأكد من عزل المستخدمين والصلاحيات.
+- التأكد من عزل Workflows وAI Settings.
+
+## 17.2 WhatsApp
+
+- ربط رقم لكل شركة.
+- استقبال رسائل خاصة.
+- استقبال رسائل مجموعات.
+- إرسال رسائل خاصة.
+- إرسال رسائل مجموعات.
+- اختبار إعادة الاتصال.
+- اختبار عدم تكرار الرسائل.
+- اختبار عدم تداخل الجلسات.
+
+## 17.3 CRM
+
+- إنشاء Contact.
+- تعديل بياناته.
+- إضافة Tag.
+- إنشاء Opportunity.
+- تغيير Stage.
+- تعيين موظف.
+- عرض سجل المحادثة.
+
+## 17.4 Automation
+
+- تشغيل Workflow عند استقبال رسالة.
+- تنفيذ Condition.
+- الانتقال إلى Branch صحيح.
+- تنفيذ Action.
+- تنفيذ Delay.
+- استكمال التنفيذ بعد الانتظار.
+- تسجيل الأخطاء.
+- منع تكرار التنفيذ عند إعادة الحدث.
+
+## 17.5 AI
+
+- استقبال سؤال.
+- استرجاع معلومة من Knowledge Base.
+- الرد على العميل.
+- تصنيف Intent.
+- تأهيل Lead.
+- تسجيل بيانات العميل.
+- تنفيذ Human Handoff.
+- إيقاف AI عند تدخل الموظف.
+
+## 17.6 Production Readiness
+
+- Database Backups.
+- Monitoring.
+- Error Tracking.
+- Security Review.
+- Load Testing.
+- Recovery Procedures.
+- Session Recovery.
+
+---
+
+# 18. IMPORTANT TECHNICAL RISKS
+
+## WhatsApp Compatibility
+
+التكامل غير الرسمي معرض للتغيير أو التوقف.
+
+يجب تصميم WhatsApp Adapter Layer حتى يمكن تبديل المكتبة مستقبلًا دون إعادة بناء CRM بالكامل.
+
+## Session Stability
+
+انقطاع الجلسات قد يؤدي إلى توقف استقبال الرسائل.
+
+يجب توفير مراقبة وإعادة اتصال وتنبيهات.
+
+## Group Message Handling
+
+خصائص المجموعات قد تختلف حسب المكتبة والإصدار، ويجب اختبارها عمليًا.
+
+## AI Cost
+
+استهلاك AI قد يرتفع مع زيادة المحادثات.
+
+يجب تسجيل Tokens وRequests وتوفير Usage Limits.
+
+## Workflow Reliability
+
+فشل تنفيذ خطوة لا يجب أن يؤدي إلى فقد التنفيذ بالكامل.
+
+يجب توفير Retry وExecution Recovery.
+
+## Database Growth
+
+الرسائل والملفات قد ترفع حجم قاعدة البيانات بسرعة.
+
+يجب استخدام Object Storage للوسائط، ووضع سياسات للأرشفة والاحتفاظ.
+
+## Multi-Tenant Security
+
+أي خطأ في عزل البيانات يمثل خطرًا تجاريًا كبيرًا.
+
+يجب اعتبار Tenant Isolation شرطًا أساسيًا قبل إطلاق المنتج.
+
+---
+
+# 19. OPEN PRODUCT DECISIONS
+
+النقاط التالية لم يتم اعتماد قرار نهائي بشأنها بعد:
+
+### 1. WhatsApp Usage
+
+هل سيستمر العميل في استخدام نفس الرقم من هاتفه بالتزامن مع النظام، أم سيكون الرقم مخصصًا للنظام؟
+
+### 2. Message History
+
+هل نحتاج إلى استيراد المحادثات والمجموعات القديمة، أم نبدأ من تاريخ ربط الحساب؟
+
+### 3. Group AI Behavior
+
+هل نريد AI يرد داخل المجموعات، أم يراقب ويصنف الرسائل ويرد على العميل في محادثة خاصة فقط؟
+
+### 4. AI API Billing
+
+هل كل شركة ستدخل API Key الخاص بها، أم توفر المنصة API مركزيًا وتحاسب الشركات على Credits؟
+
+### 5. Multiple WhatsApp Sessions
+
+الإصدار الأول يدعم جلسة واحدة لكل شركة. هل سيتم تقديم تعدد الأرقام ضمن خطة أعلى مستقبلًا؟
+
+### 6. Branding
+
+يجب استخراج الهوية البصرية الفعلية من Landing Page قبل اعتماد Design Tokens النهائية.
+
+### 7. Subscription Plans
+
+تحديد الخطط والأسعار وحدود الاستخدام بعد تقدير تكاليف البنية التحتية وAI وWhatsApp Workers.
+
+---
+
+# 20. FINAL PRODUCT DEFINITION
+
+AutoRebh CRM ليس مجرد WhatsApp Inbox، وليس مجرد CRM تقليدي.
+
+إنه نظام متكامل لإدارة المحادثات والعملاء والمبيعات والأتمتة والذكاء الاصطناعي.
+
+الهيكل الأساسي للمنتج:
+
+**WhatsApp Integration**
+مصدر المحادثات والرسائل.
+
+**CRM Core**
+إدارة العملاء والبيانات والفرص.
+
+**Automation Engine**
+تنفيذ العمليات والسيناريوهات تلقائيًا.
+
+**AI Agents**
+فهم المحادثات وتأهيل العملاء وتقديم الردود.
+
+**SaaS Platform**
+إدارة الشركات والمستخدمين والاشتراكات والاستهلاك.
+
+**Analytics**
+قياس أداء المبيعات والفريق والأتمتة والذكاء الاصطناعي.
+
+## Product Development Principle
+
+يجب بناء AutoRebh CRM كمنتج حقيقي قابل للتوسع التجاري، وليس كمجموعة Features منفصلة.
+
+كل Module يجب أن يكون قابلًا للتطوير والاختبار والصيانة، مع الحفاظ على عزل الشركات واستقرار WhatsApp Sessions وسلامة تنفيذ Workflows.
+
+**AUTOREBH CRM — Turn Conversations Into Organized Sales Operations.**

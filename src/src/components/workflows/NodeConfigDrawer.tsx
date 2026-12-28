@@ -1,0 +1,547 @@
+import { useMemo, useState } from 'react';
+import { Braces, Plus, Trash2, X } from 'lucide-react';
+import type {
+  DurableNodeExecutionTrace,
+  EventFieldSchema,
+  Pipeline,
+  RegisteredEventDefinition,
+  Tag,
+  TeamUser,
+  TriggerConditionGroup,
+  Workflow,
+  WorkflowActionDefinitionPublic,
+  WorkflowActionFieldSpec,
+  WorkflowNode,
+  WorkflowVariableField,
+} from '../../types.ts';
+import { ConditionGroupBuilder, createEmptyConditionGroup } from '../ConditionGroupBuilder.tsx';
+
+interface NodeConfigDrawerProps {
+  node: WorkflowNode;
+  actions: WorkflowActionDefinitionPublic[];
+  events: RegisteredEventDefinition[];
+  variables: WorkflowVariableField[];
+  tags: Tag[];
+  users: TeamUser[];
+  pipelines: Pipeline[];
+  workflows: Workflow[];
+  trace?: DurableNodeExecutionTrace;
+  onUpdateNode: (nodeId: string, patch: Partial<WorkflowNode>) => void;
+  onClose: () => void;
+}
+
+export function NodeConfigDrawer({
+  node,
+  actions,
+  events,
+  variables,
+  tags,
+  users,
+  pipelines,
+  workflows,
+  trace,
+  onUpdateNode,
+  onClose,
+}: NodeConfigDrawerProps) {
+  const [varPickerFieldKey, setVarPickerFieldKey] = useState<string | null>(null);
+  const cfg = node.config || {};
+
+  const actionDef = useMemo(
+    () => (node.actionId ? actions.find((a) => a.id === node.actionId) : undefined),
+    [actions, node.actionId]
+  );
+
+  const conditionFields: EventFieldSchema[] = useMemo(() => {
+    const base: EventFieldSchema[] = [
+      { path: 'message.text', label: 'Message Text', type: 'string' },
+      { path: 'message.type', label: 'Message Type', type: 'string' },
+      { path: 'message.language', label: 'Language', type: 'string' },
+      { path: 'message.has_url', label: 'Contains URL', type: 'boolean' },
+      { path: 'contact.name', label: 'Contact Name', type: 'string' },
+      { path: 'contact.phone', label: 'Contact Phone', type: 'string' },
+      { path: 'contact.email', label: 'Contact Email', type: 'string' },
+      { path: 'contact.lead_status', label: 'Lead Status', type: 'string' },
+      { path: 'contact.tags', label: 'Contact Tags', type: 'array' },
+      { path: 'opportunity.value', label: 'Opportunity Value', type: 'number' },
+      { path: 'opportunity.status', label: 'Opportunity Status', type: 'string' },
+      { path: 'conversation.status', label: 'Conversation Status', type: 'string' },
+      { path: 'conversation.type', label: 'Channel Type', type: 'string' },
+    ];
+    for (const v of variables) {
+      if (!base.some((b) => b.path === v.path)) {
+        base.push({
+          path: v.path,
+          label: `${v.group}: ${v.label}`,
+          type: (['string', 'number', 'boolean', 'date', 'array', 'object'].includes(v.type) ? v.type : 'string') as EventFieldSchema['type'],
+        });
+      }
+    }
+    return base;
+  }, [variables]);
+
+  const setCfg = (patch: Record<string, any>) => {
+    onUpdateNode(node.id, { config: { ...cfg, ...patch } });
+  };
+
+  const setActionParam = (key: string, val: unknown) => {
+    const curParams = cfg.params && typeof cfg.params === 'object' ? cfg.params : {};
+    setCfg({ params: { ...curParams, [key]: val }, [key]: val });
+  };
+
+  const insertVariable = (fieldKey: string, token: string) => {
+    const cur = String(cfg.params?.[fieldKey] ?? cfg[fieldKey] ?? '');
+    setActionParam(fieldKey, `${cur}${token}`);
+    setVarPickerFieldKey(null);
+  };
+
+  const renderFieldInput = (field: WorkflowActionFieldSpec) => {
+    const rawVal = cfg.params?.[field.key] ?? cfg[field.key] ?? field.defaultValue ?? '';
+
+    const dynamicOptions = (() => {
+      if (field.options) return field.options;
+      if (field.dynamicSource === 'tags') return tags.map((t) => ({ value: t.name, label: t.name }));
+      if (field.dynamicSource === 'users') return users.map((u) => ({ value: u.id, label: u.name }));
+      if (field.dynamicSource === 'pipelines') return pipelines.map((p) => ({ value: p.id, label: p.name }));
+      if (field.dynamicSource === 'stages') return pipelines.flatMap((p) => p.stages.map((s) => ({ value: s.id, label: `${p.name} → ${s.name}` })));
+      if (field.dynamicSource === 'workflows') return workflows.map((w) => ({ value: w.id, label: w.name }));
+      return null;
+    })();
+
+    return (
+      <div key={field.key} className="space-y-1">
+        <div className="flex items-center justify-between gap-2">
+          <label className="text-[11px] font-medium" style={{ color: 'var(--ar-text-secondary)' }}>
+            {field.label} {field.required ? '*' : ''}
+          </label>
+          {field.supportsVariables && (
+            <button
+              type="button"
+              onClick={() => setVarPickerFieldKey(varPickerFieldKey === field.key ? null : field.key)}
+              className="text-[10px] font-mono inline-flex items-center gap-1 px-1.5 py-0.5 rounded border cursor-pointer"
+              style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-primary-ink)' }}
+            >
+              <Braces className="w-2.5 h-2.5" />
+              Vars
+            </button>
+          )}
+        </div>
+
+        {field.type === 'boolean' ? (
+          <label className="inline-flex items-center gap-2 text-xs cursor-pointer" style={{ color: 'var(--ar-text)' }}>
+            <input type="checkbox" checked={Boolean(rawVal)} onChange={(e) => setActionParam(field.key, e.target.checked)} />
+            <span>{rawVal ? 'True' : 'False'}</span>
+          </label>
+        ) : field.type === 'select' || (dynamicOptions && field.type === 'string' && !field.supportsVariables) ? (
+          <select
+            value={String(rawVal || '')}
+            onChange={(e) => setActionParam(field.key, e.target.value)}
+            className="w-full px-2.5 py-1.5 rounded-lg border text-xs"
+            style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+          >
+            <option value="">Select...</option>
+            {(dynamicOptions || []).map((o) => (
+              <option key={o.value} value={o.value}>{o.label}</option>
+            ))}
+          </select>
+        ) : field.type === 'text' || field.type === 'json' ? (
+          <textarea
+            rows={field.type === 'json' ? 4 : 3}
+            value={typeof rawVal === 'string' ? rawVal : JSON.stringify(rawVal, null, 2)}
+            onChange={(e) => {
+              if (field.type === 'json') {
+                try {
+                  setActionParam(field.key, JSON.parse(e.target.value));
+                } catch {
+                  setActionParam(field.key, e.target.value);
+                }
+              } else {
+                setActionParam(field.key, e.target.value);
+              }
+            }}
+            dir="auto"
+            className={`w-full px-2.5 py-1.5 rounded-lg border text-xs ${field.type === 'json' ? 'font-mono' : ''}`}
+            style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+          />
+        ) : (
+          <input
+            type={field.type === 'number' ? 'number' : field.secret ? 'password' : 'text'}
+            value={String(rawVal ?? '')}
+            onChange={(e) => setActionParam(field.key, field.type === 'number' ? Number(e.target.value) : e.target.value)}
+            dir="auto"
+            className="w-full px-2.5 py-1.5 rounded-lg border text-xs"
+            style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+          />
+        )}
+
+        {varPickerFieldKey === field.key && (
+          <div
+            className="max-h-[160px] overflow-y-auto rounded-lg border p-1.5 space-y-1"
+            style={{ backgroundColor: 'var(--ar-surface-muted)', borderColor: 'var(--ar-border)' }}
+          >
+            {variables.map((v) => (
+              <button
+                key={v.path}
+                type="button"
+                onClick={() => insertVariable(field.key, v.token)}
+                className="w-full text-start px-2 py-1 rounded text-[10px] hover:opacity-80 flex items-center justify-between gap-2 cursor-pointer"
+                style={{ backgroundColor: 'var(--ar-surface)', color: 'var(--ar-text)' }}
+              >
+                <span className="truncate">{v.group}: {v.label}</span>
+                <span className="font-mono shrink-0" style={{ color: 'var(--ar-primary-ink)' }}>{v.token}</span>
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  return (
+    <div
+      className="h-full flex flex-col rounded-xl border overflow-hidden"
+      style={{ backgroundColor: 'var(--ar-surface)', borderColor: 'var(--ar-border)' }}
+    >
+      <div className="px-3.5 py-3 border-b flex items-center justify-between gap-2" style={{ borderColor: 'var(--ar-border-subtle)' }}>
+        <div className="min-w-0">
+          <div className="text-[10px] font-mono uppercase" style={{ color: 'var(--ar-primary-ink)' }}>
+            {node.kind} {node.actionId ? `· ${node.actionId}` : ''}
+          </div>
+          <div className="text-xs font-semibold truncate" style={{ color: 'var(--ar-text)' }}>
+            {node.label}
+          </div>
+        </div>
+        <button type="button" onClick={onClose} className="p-1 rounded cursor-pointer" style={{ color: 'var(--ar-text-muted)' }}>
+          <X className="w-4 h-4" />
+        </button>
+      </div>
+
+      <div className="flex-1 overflow-y-auto p-3.5 space-y-4">
+        <div className="space-y-2">
+          <div>
+            <label className="block text-[11px] font-medium mb-1" style={{ color: 'var(--ar-text-secondary)' }}>Node Label</label>
+            <input
+              value={node.label}
+              onChange={(e) => onUpdateNode(node.id, { label: e.target.value })}
+              className="w-full px-2.5 py-1.5 rounded-lg border text-xs"
+              style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+            />
+          </div>
+          <label className="inline-flex items-center gap-2 text-xs cursor-pointer" style={{ color: 'var(--ar-text)' }}>
+            <input
+              type="checkbox"
+              checked={node.enabled !== false}
+              onChange={(e) => onUpdateNode(node.id, { enabled: e.target.checked })}
+            />
+            Enabled
+          </label>
+        </div>
+
+        {/* TRIGGER */}
+        {node.kind === 'trigger' && (
+          <div className="space-y-3 border-t pt-3" style={{ borderColor: 'var(--ar-border-subtle)' }}>
+            <div>
+              <label className="block text-[11px] font-medium mb-1" style={{ color: 'var(--ar-text-secondary)' }}>Trigger Event</label>
+              <select
+                value={String(cfg.eventType || '')}
+                onChange={(e) => setCfg({ eventType: e.target.value })}
+                className="w-full px-2.5 py-1.5 rounded-lg border text-xs"
+                style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+              >
+                <option value="">Select event...</option>
+                {events.map((ev) => (
+                  <option key={ev.eventId} value={ev.eventId}>{ev.category} — {ev.displayName}</option>
+                ))}
+              </select>
+            </div>
+            <ConditionGroupBuilder
+              label="Trigger Filter Conditions"
+              group={(cfg.conditionGroup as TriggerConditionGroup) || createEmptyConditionGroup()}
+              fields={conditionFields}
+              tags={tags.map((t) => t.name)}
+              onChange={(conditionGroup) => setCfg({ conditionGroup })}
+            />
+          </div>
+        )}
+
+        {/* IF / ELSE IF / ELSE */}
+        {(node.kind === 'if_else' || node.kind === 'condition') && (
+          <div className="space-y-3 border-t pt-3" style={{ borderColor: 'var(--ar-border-subtle)' }}>
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-semibold" style={{ color: 'var(--ar-text)' }}>Branches (IF / ELSE IF / ELSE)</span>
+              {node.kind === 'if_else' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const branches = Array.isArray(cfg.branches) ? [...cfg.branches] : [];
+                    branches.push({
+                      id: `elseif_${Date.now()}`,
+                      label: `ELSE IF ${branches.length}`,
+                      conditionGroup: createEmptyConditionGroup(),
+                    });
+                    setCfg({ branches });
+                  }}
+                  className="text-[10px] px-2 py-1 rounded border inline-flex items-center gap-1 cursor-pointer"
+                  style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-primary-ink)' }}
+                >
+                  <Plus className="w-3 h-3" /> Add ELSE IF
+                </button>
+              )}
+            </div>
+
+            {node.kind === 'if_else' && Array.isArray(cfg.branches) && cfg.branches.length > 0 ? (
+              cfg.branches.map((b: any, idx: number) => (
+                <div key={b.id} className="p-2.5 rounded-lg border space-y-2" style={{ borderColor: 'var(--ar-border)', backgroundColor: 'var(--ar-bg)' }}>
+                  <div className="flex items-center gap-2">
+                    <input
+                      value={b.label || ''}
+                      onChange={(e) => {
+                        const next = [...cfg.branches];
+                        next[idx] = { ...next[idx], label: e.target.value };
+                        setCfg({ branches: next });
+                      }}
+                      className="flex-1 px-2 py-1 rounded border text-xs font-medium"
+                      style={{ backgroundColor: 'var(--ar-surface)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+                    />
+                    {cfg.branches.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => setCfg({ branches: cfg.branches.filter((_: any, i: number) => i !== idx) })}
+                        className="p-1 cursor-pointer"
+                        style={{ color: 'var(--ar-danger)' }}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                  <ConditionGroupBuilder
+                    group={b.conditionGroup || createEmptyConditionGroup()}
+                    fields={conditionFields}
+                    tags={tags.map((t) => t.name)}
+                    onChange={(conditionGroup) => {
+                      const next = [...cfg.branches];
+                      next[idx] = { ...next[idx], conditionGroup };
+                      setCfg({ branches: next });
+                    }}
+                  />
+                </div>
+              ))
+            ) : (
+              <ConditionGroupBuilder
+                group={(cfg.conditionGroup as TriggerConditionGroup) || createEmptyConditionGroup()}
+                fields={conditionFields}
+                tags={tags.map((t) => t.name)}
+                onChange={(conditionGroup) => setCfg({ conditionGroup })}
+              />
+            )}
+          </div>
+        )}
+
+        {/* WAIT / DELAY */}
+        {(node.kind === 'wait' || node.kind === 'delay') && (
+          <div className="space-y-3 border-t pt-3" style={{ borderColor: 'var(--ar-border-subtle)' }}>
+            <div>
+              <label className="block text-[11px] font-medium mb-1" style={{ color: 'var(--ar-text-secondary)' }}>Wait Mode</label>
+              <select
+                value={String(cfg.waitMode || 'duration')}
+                onChange={(e) => setCfg({ waitMode: e.target.value })}
+                className="w-full px-2.5 py-1.5 rounded-lg border text-xs"
+                style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+              >
+                <option value="duration">Wait for Duration</option>
+                <option value="until_condition">Wait Until Condition</option>
+                <option value="until_event">Wait Until Event</option>
+                <option value="until_date">Wait Until Date</option>
+              </select>
+            </div>
+            {(cfg.waitMode || 'duration') === 'duration' && (
+              <div className="grid grid-cols-2 gap-2">
+                {(['delayDays', 'delayHours', 'delayMinutes', 'delaySeconds'] as const).map((k) => (
+                  <div key={k}>
+                    <label className="block text-[10px] mb-1" style={{ color: 'var(--ar-text-muted)' }}>
+                      {k.replace('delay', '')}
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      value={Number(cfg[k] || 0)}
+                      onChange={(e) => setCfg({ [k]: Number(e.target.value) })}
+                      className="w-full px-2 py-1 rounded border text-xs font-mono"
+                      style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+                    />
+                  </div>
+                ))}
+              </div>
+            )}
+            {cfg.waitMode === 'until_date' && (
+              <input
+                type="datetime-local"
+                value={String(cfg.targetDate || '')}
+                onChange={(e) => setCfg({ targetDate: e.target.value })}
+                className="w-full px-2.5 py-1.5 rounded-lg border text-xs"
+                style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+              />
+            )}
+            {cfg.waitMode === 'until_event' && (
+              <select
+                value={String(cfg.expectedEvent || '')}
+                onChange={(e) => setCfg({ expectedEvent: e.target.value })}
+                className="w-full px-2.5 py-1.5 rounded-lg border text-xs"
+                style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+              >
+                <option value="">Select event...</option>
+                {events.map((ev) => (
+                  <option key={ev.eventId} value={ev.eventId}>{ev.displayName}</option>
+                ))}
+              </select>
+            )}
+            {cfg.waitMode === 'until_condition' && (
+              <ConditionGroupBuilder
+                group={(cfg.conditionGroup as TriggerConditionGroup) || createEmptyConditionGroup()}
+                fields={conditionFields}
+                tags={tags.map((t) => t.name)}
+                onChange={(conditionGroup) => setCfg({ conditionGroup })}
+              />
+            )}
+            <label className="inline-flex items-center gap-2 text-xs cursor-pointer" style={{ color: 'var(--ar-text)' }}>
+              <input
+                type="checkbox"
+                checked={Boolean(cfg.cancelIfCustomerReplies || cfg.cancelOnReply)}
+                onChange={(e) => setCfg({ cancelIfCustomerReplies: e.target.checked, cancelOnReply: e.target.checked })}
+              />
+              Stop wait if customer replies
+            </label>
+          </div>
+        )}
+
+        {/* BUSINESS HOURS */}
+        {node.kind === 'business_hours' && (
+          <div className="space-y-2 border-t pt-3" style={{ borderColor: 'var(--ar-border-subtle)' }}>
+            <div>
+              <label className="block text-[11px] mb-1" style={{ color: 'var(--ar-text-secondary)' }}>Timezone (IANA)</label>
+              <input
+                value={String(cfg.timezone || 'Africa/Cairo')}
+                onChange={(e) => setCfg({ timezone: e.target.value })}
+                className="w-full px-2.5 py-1.5 rounded-lg border text-xs font-mono"
+                style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <input
+                type="time"
+                value={String(cfg.startTime || '09:00')}
+                onChange={(e) => setCfg({ startTime: e.target.value })}
+                className="px-2 py-1 rounded border text-xs font-mono"
+                style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+              />
+              <input
+                type="time"
+                value={String(cfg.endTime || '18:00')}
+                onChange={(e) => setCfg({ endTime: e.target.value })}
+                className="px-2 py-1 rounded border text-xs font-mono"
+                style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+              />
+            </div>
+          </div>
+        )}
+
+        {/* LOOP */}
+        {node.kind === 'loop' && (
+          <div className="space-y-2 border-t pt-3" style={{ borderColor: 'var(--ar-border-subtle)' }}>
+            <label className="block text-[11px] font-medium" style={{ color: 'var(--ar-text-secondary)' }}>
+              Max Iterations (1–50 bounded)
+            </label>
+            <input
+              type="number"
+              min="1"
+              max="50"
+              value={Number(cfg.maxIterations || 3)}
+              onChange={(e) => setCfg({ maxIterations: Number(e.target.value) })}
+              className="w-full px-2.5 py-1.5 rounded-lg border text-xs font-mono"
+              style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+            />
+          </div>
+        )}
+
+        {/* GOAL */}
+        {node.kind === 'goal' && (
+          <div className="space-y-3 border-t pt-3" style={{ borderColor: 'var(--ar-border-subtle)' }}>
+            <ConditionGroupBuilder
+              label="Goal Achieved When"
+              group={(cfg.conditionGroup as TriggerConditionGroup) || createEmptyConditionGroup()}
+              fields={conditionFields}
+              tags={tags.map((t) => t.name)}
+              onChange={(conditionGroup) => setCfg({ conditionGroup })}
+            />
+            <label className="inline-flex items-center gap-2 text-xs cursor-pointer" style={{ color: 'var(--ar-text)' }}>
+              <input
+                type="checkbox"
+                checked={cfg.exitOnGoal !== false}
+                onChange={(e) => setCfg({ exitOnGoal: e.target.checked })}
+              />
+              Exit workflow immediately when met
+            </label>
+          </div>
+        )}
+
+        {/* ACTION / HTTP REQUEST */}
+        {(node.kind === 'action' || node.kind === 'http_request') && actionDef && (
+          <div className="space-y-3 border-t pt-3" style={{ borderColor: 'var(--ar-border-subtle)' }}>
+            {actionDef.availability !== 'implemented' && (
+              <div className="p-2.5 rounded-lg border text-[11px]" style={{ borderColor: 'var(--ar-danger)', color: 'var(--ar-danger)' }}>
+                {actionDef.unavailableReason || `Status: ${actionDef.availability}`}
+              </div>
+            )}
+            {actionDef.inputFields.map((field) => renderFieldInput(field))}
+          </div>
+        )}
+
+        {/* RETRY / ERROR POLICY */}
+        <div className="space-y-2 border-t pt-3" style={{ borderColor: 'var(--ar-border-subtle)' }}>
+          <div className="text-[11px] font-semibold" style={{ color: 'var(--ar-text)' }}>Error Handling & Retries</div>
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="block text-[10px] mb-1" style={{ color: 'var(--ar-text-muted)' }}>Retries</label>
+              <input
+                type="number"
+                min="0"
+                max="3"
+                value={Number(node.retries ?? 1)}
+                onChange={(e) => onUpdateNode(node.id, { retries: Number(e.target.value) })}
+                className="w-full px-2 py-1 rounded border text-xs font-mono"
+                style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+              />
+            </div>
+            <div>
+              <label className="block text-[10px] mb-1" style={{ color: 'var(--ar-text-muted)' }}>On Error</label>
+              <select
+                value={node.onError || 'fail'}
+                onChange={(e) => onUpdateNode(node.id, { onError: e.target.value as WorkflowNode['onError'] })}
+                className="w-full px-2 py-1 rounded border text-xs"
+                style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+              >
+                <option value="fail">Fail / Error Edge</option>
+                <option value="skip_continue">Skip & Continue</option>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        {/* Visual trace inspection if active */}
+        {trace && (
+          <div className="space-y-1.5 border-t pt-3" style={{ borderColor: 'var(--ar-border-subtle)' }}>
+            <div className="text-[11px] font-semibold" style={{ color: 'var(--ar-text)' }}>
+              Execution Trace ({trace.status} · {trace.durationMs}ms)
+            </div>
+            {trace.error && <div className="text-[11px]" style={{ color: 'var(--ar-danger)' }}>{trace.error}</div>}
+            <pre
+              className="text-[10px] font-mono p-2 rounded border max-h-[160px] overflow-auto"
+              style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text-secondary)' }}
+            >
+              {JSON.stringify({ branchTaken: trace.branchTaken, output: trace.output }, null, 2)}
+            </pre>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

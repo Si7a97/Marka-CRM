@@ -1,0 +1,571 @@
+import crypto from 'node:crypto';
+import { decryptAuthPayload, encryptAuthPayload } from '../credentialCrypto.ts';
+import { getAppMeta, isPostgresConfigured, saveAppMeta } from '../postgresStore.ts';
+import { resolveSocialTokenKey } from './socialConfig.ts';
+import type {
+  ContactCommunicationIdentity,
+  MessageSourceMetadata,
+  SocialAccountPublic,
+  SocialAccountStatus,
+  SocialPermissionGrant,
+  SocialPlatform,
+  SocialSyncLogRecord,
+  SocialWebhookEventRecord,
+} from '../../src/types.ts';
+
+/**
+ * Durable Social Media integration state.
+ *
+ * Persisted as a single JSON document in `app_meta` (exact same pattern as the
+ * GHL/AI v2 stores) so no destructive SQL schema change is required on the
+ * production database. Every record carries `tenantId` for strict isolation.
+ * Access/refresh/page tokens are stored ONLY as AES-256-GCM envelopes produced
+ * by server/credentialCrypto.ts and are never returned to API callers.
+ */
+
+const META_KEY = 'social_integration_v1';
+const MAX_WEBHOOK_EVENTS = 300;
+const MAX_SYNC_LOGS = 300;
+const WEBHOOK_DEDUPE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+export type SocialAccountType = 'facebook_page' | 'instagram_business' | 'tiktok_user';
+
+export interface SocialAccountRecord {
+  id: string;
+  tenantId: string;
+  platform: SocialPlatform;
+  providerAccountId: string;
+  accountName: string;
+  username?: string;
+  accountType: SocialAccountType;
+  avatarUrl?: string;
+  status: SocialAccountStatus;
+  permissions: SocialPermissionGrant[];
+  /** Long-lived user token (Meta) — encrypted envelope. */
+  userTokenEnc?: string;
+  /** Active API token (Page token for Meta, access token for TikTok) — encrypted envelope. */
+  accessTokenEnc?: string;
+  refreshTokenEnc?: string;
+  tokenExpiresAt?: string;
+  refreshSupported: boolean;
+  scope: string;
+  providerIdentifiers: Record<string, string>;
+  connectedAt: string;
+  connectedBy?: string;
+  lastRefreshAt?: string;
+  lastSyncAt?: string;
+  lastError?: string;
+}
+
+interface SocialState {
+  accounts: Record<string, SocialAccountRecord>;
+  contactIdentities: ContactCommunicationIdentity[];
+  messageSources: Record<string, MessageSourceMetadata>;
+  webhookEvents: SocialWebhookEventRecord[];
+  webhookDedupe: Record<string, number>;
+  syncLogs: SocialSyncLogRecord[];
+}
+
+function emptyState(): SocialState {
+  return {
+    accounts: {},
+    contactIdentities: [],
+    messageSources: {},
+    webhookEvents: [],
+    webhookDedupe: {},
+    syncLogs: [],
+  };
+}
+
+export const SOCIAL_APP_META_KEY = META_KEY;
+
+export interface SocialMetaAdapter {
+  isConfigured: () => boolean;
+  load: (key: string) => Promise<Partial<SocialState> | null>;
+  save: (key: string, value: SocialState) => Promise<void>;
+}
+
+const defaultMetaAdapter: SocialMetaAdapter = {
+  isConfigured: isPostgresConfigured,
+  load: (key) => getAppMeta<Partial<SocialState>>(key),
+  save: (key, value) => saveAppMeta(key, value),
+};
+
+let metaAdapter: SocialMetaAdapter = defaultMetaAdapter;
+let state: SocialState = emptyState();
+let hydrated = false;
+let hydratePromise: Promise<void> | null = null;
+let persistChain: Promise<void> = Promise.resolve();
+let lastPersistError: string | null = null;
+let lastHydrateError: string | null = null;
+let skippedPersistWhileUnhydrated = false;
+
+export function setSocialMetaAdapterForTests(adapter: SocialMetaAdapter | null): void {
+  metaAdapter = adapter || defaultMetaAdapter;
+}
+
+export function isSocialStoreHydrated(): boolean {
+  return hydrated;
+}
+
+export function getSocialPersistenceStatus(): {
+  metaKey: string;
+  persistenceConfigured: boolean;
+  hydrated: boolean;
+  lastHydrateError: string | null;
+  lastPersistError: string | null;
+  skippedPersistWhileUnhydrated: boolean;
+  counts: {
+    accounts: number;
+    contactIdentities: number;
+    messageSources: number;
+    webhookEvents: number;
+    webhookDedupe: number;
+    syncLogs: number;
+  };
+} {
+  return {
+    metaKey: META_KEY,
+    persistenceConfigured: metaAdapter.isConfigured(),
+    hydrated,
+    lastHydrateError,
+    lastPersistError,
+    skippedPersistWhileUnhydrated,
+    counts: {
+      accounts: Object.keys(state.accounts).length,
+      contactIdentities: state.contactIdentities.length,
+      messageSources: Object.keys(state.messageSources).length,
+      webhookEvents: state.webhookEvents.length,
+      webhookDedupe: Object.keys(state.webhookDedupe).length,
+      syncLogs: state.syncLogs.length,
+    },
+  };
+}
+
+function schedulePersist(): void {
+  if (!metaAdapter.isConfigured()) return;
+  if (!hydrated) {
+    // Refuse to overwrite persisted app_meta with an unhydrated in-memory state.
+    skippedPersistWhileUnhydrated = true;
+    console.warn('[SocialStore] Deferred persist because store is not yet hydrated from PostgreSQL.');
+    return;
+  }
+  const snapshot = JSON.parse(JSON.stringify(state)) as SocialState;
+  persistChain = persistChain
+    .then(async () => {
+      await metaAdapter.save(META_KEY, snapshot);
+      lastPersistError = null;
+    })
+    .catch((err) => {
+      lastPersistError = err instanceof Error ? err.message : String(err);
+      console.error('[SocialStore] Failed to persist integration state:', lastPersistError);
+    });
+}
+
+export async function flushSocialStore(): Promise<void> {
+  await persistChain;
+}
+
+export async function hydrateSocialStore(): Promise<void> {
+  if (hydrated) return;
+  if (!metaAdapter.isConfigured()) {
+    hydrated = true;
+    lastHydrateError = null;
+    return;
+  }
+  if (hydratePromise) return hydratePromise;
+
+  hydratePromise = (async () => {
+    try {
+      const stored = await metaAdapter.load(META_KEY);
+      if (stored && typeof stored === 'object') {
+        state = {
+          accounts: stored.accounts && typeof stored.accounts === 'object' ? stored.accounts : {},
+          contactIdentities: Array.isArray(stored.contactIdentities) ? stored.contactIdentities : [],
+          messageSources: stored.messageSources && typeof stored.messageSources === 'object' ? stored.messageSources : {},
+          webhookEvents: Array.isArray(stored.webhookEvents) ? stored.webhookEvents : [],
+          webhookDedupe: stored.webhookDedupe && typeof stored.webhookDedupe === 'object' ? stored.webhookDedupe : {},
+          syncLogs: Array.isArray(stored.syncLogs) ? stored.syncLogs : [],
+        };
+        pruneWebhookDedupe(Date.now());
+      }
+      hydrated = true;
+      lastHydrateError = null;
+      if (skippedPersistWhileUnhydrated) {
+        skippedPersistWhileUnhydrated = false;
+      }
+    } catch (err) {
+      // Do NOT mark hydrated=true on failure so subsequent writes cannot wipe app_meta
+      // and a later retry can cleanly load persisted state.
+      hydrated = false;
+      lastHydrateError = err instanceof Error ? err.message : String(err);
+      console.error('[SocialStore] Hydration error:', lastHydrateError);
+    } finally {
+      hydratePromise = null;
+    }
+  })();
+
+  return hydratePromise;
+}
+
+export function resetSocialStoreForTests(): void {
+  state = emptyState();
+  hydrated = false;
+  hydratePromise = null;
+  persistChain = Promise.resolve();
+  lastPersistError = null;
+  lastHydrateError = null;
+  skippedPersistWhileUnhydrated = false;
+  metaAdapter = defaultMetaAdapter;
+}
+
+// ==================== ACCOUNTS ====================
+
+export function findSocialAccountById(id: string): SocialAccountRecord | undefined {
+  return state.accounts[id];
+}
+
+export function findSocialAccountByProvider(
+  platform: SocialPlatform,
+  providerAccountId: string
+): SocialAccountRecord | undefined {
+  return Object.values(state.accounts).find(
+    (a) => a.platform === platform && a.providerAccountId === providerAccountId
+  );
+}
+
+export function listSocialAccounts(tenantId: string): SocialAccountRecord[] {
+  return Object.values(state.accounts).filter((a) => a.tenantId === tenantId);
+}
+
+export function listAllSocialAccounts(): SocialAccountRecord[] {
+  return Object.values(state.accounts);
+}
+
+export function saveSocialAccount(record: SocialAccountRecord): SocialAccountRecord {
+  state.accounts[record.id] = record;
+  schedulePersist();
+  return record;
+}
+
+export function deleteSocialAccountRecord(id: string): void {
+  delete state.accounts[id];
+  schedulePersist();
+}
+
+/** Removes tokens and marks the account disconnected (keeps audit trail fields). */
+export function markSocialAccountDisconnected(id: string, reason: string): SocialAccountRecord | undefined {
+  const existing = state.accounts[id];
+  if (!existing) return undefined;
+  const updated: SocialAccountRecord = {
+    ...existing,
+    status: 'disconnected',
+    lastError: reason,
+    userTokenEnc: undefined,
+    accessTokenEnc: undefined,
+    refreshTokenEnc: undefined,
+    tokenExpiresAt: undefined,
+  };
+  state.accounts[id] = updated;
+  pushSyncLog({
+    tenantId: existing.tenantId,
+    accountId: id,
+    platform: existing.platform,
+    action: 'disconnect',
+    status: 'ok',
+    message: reason,
+  });
+  schedulePersist();
+  return updated;
+}
+
+export function setSocialAccountStatus(
+  id: string,
+  status: SocialAccountStatus,
+  lastError?: string
+): SocialAccountRecord | undefined {
+  const existing = state.accounts[id];
+  if (!existing) return undefined;
+  const updated: SocialAccountRecord = { ...existing, status, lastError };
+  state.accounts[id] = updated;
+  schedulePersist();
+  return updated;
+}
+
+export function touchSocialAccountSync(id: string): void {
+  const existing = state.accounts[id];
+  if (!existing) return;
+  existing.lastSyncAt = new Date().toISOString();
+  schedulePersist();
+}
+
+export function updateSocialAccountTokens(
+  id: string,
+  patch: Partial<
+    Pick<
+      SocialAccountRecord,
+      | 'userTokenEnc'
+      | 'accessTokenEnc'
+      | 'refreshTokenEnc'
+      | 'tokenExpiresAt'
+      | 'lastRefreshAt'
+      | 'lastSyncAt'
+      | 'lastError'
+      | 'status'
+      | 'scope'
+      | 'permissions'
+      | 'accountName'
+      | 'username'
+      | 'avatarUrl'
+      | 'providerIdentifiers'
+    >
+  >
+): SocialAccountRecord | undefined {
+  const existing = state.accounts[id];
+  if (!existing) return undefined;
+  const updated: SocialAccountRecord = { ...existing, ...patch };
+  state.accounts[id] = updated;
+  schedulePersist();
+  return updated;
+}
+
+export function findSocialAccountsByProvider(
+  platform: SocialPlatform,
+  providerAccountId: string
+): SocialAccountRecord[] {
+  return Object.values(state.accounts).filter(
+    (a) => a.platform === platform && a.providerAccountId === providerAccountId
+  );
+}
+
+export function toPublicSocialAccount(record: SocialAccountRecord): SocialAccountPublic {
+  return {
+    id: record.id,
+    tenantId: record.tenantId,
+    platform: record.platform,
+    providerAccountId: record.providerAccountId,
+    accountName: record.accountName,
+    username: record.username,
+    accountType: record.accountType,
+    avatarUrl: record.avatarUrl,
+    status: record.status,
+    permissions: record.permissions,
+    tokenExpiresAt: record.tokenExpiresAt,
+    refreshSupported: record.refreshSupported,
+    connectedAt: record.connectedAt,
+    connectedBy: record.connectedBy,
+    lastRefreshAt: record.lastRefreshAt,
+    lastSyncAt: record.lastSyncAt,
+    lastError: record.lastError,
+    providerIdentifiers: record.providerIdentifiers,
+  };
+}
+
+// ==================== CONTACT COMMUNICATION IDENTITIES ====================
+
+export function listContactIdentities(tenantId: string, contactId?: string): ContactCommunicationIdentity[] {
+  return state.contactIdentities.filter(
+    (i) => i.tenantId === tenantId && (!contactId || i.contactId === contactId)
+  );
+}
+
+export function findContactIdentityByExternal(
+  tenantId: string,
+  platform: ContactCommunicationIdentity['platform'],
+  externalId: string
+): ContactCommunicationIdentity | undefined {
+  return state.contactIdentities.find(
+    (i) => i.tenantId === tenantId && i.platform === platform && i.externalId === externalId
+  );
+}
+
+export function upsertContactIdentity(
+  input: Omit<ContactCommunicationIdentity, 'id' | 'createdAt'> & { id?: string; createdAt?: string }
+): ContactCommunicationIdentity {
+  const existing = state.contactIdentities.find(
+    (i) =>
+      i.tenantId === input.tenantId &&
+      i.contactId === input.contactId &&
+      i.platform === input.platform &&
+      i.externalId === input.externalId
+  );
+  if (existing) {
+    // Never duplicate — refresh descriptive fields only.
+    if (input.displayName) existing.displayName = input.displayName;
+    if (input.username) existing.username = input.username;
+    if (input.avatarUrl) existing.avatarUrl = input.avatarUrl;
+    if (input.sourceAccountId) existing.sourceAccountId = input.sourceAccountId;
+    if (input.sourceAccountName) existing.sourceAccountName = input.sourceAccountName;
+    schedulePersist();
+    return existing;
+  }
+  const record: ContactCommunicationIdentity = {
+    id: input.id || `cid_${crypto.randomBytes(8).toString('hex')}`,
+    tenantId: input.tenantId,
+    contactId: input.contactId,
+    platform: input.platform,
+    externalId: input.externalId,
+    displayName: input.displayName,
+    username: input.username,
+    avatarUrl: input.avatarUrl,
+    sourceAccountId: input.sourceAccountId,
+    sourceAccountName: input.sourceAccountName,
+    createdAt: input.createdAt || new Date().toISOString(),
+    linkedBy: input.linkedBy,
+  };
+  state.contactIdentities.push(record);
+  schedulePersist();
+  return record;
+}
+
+export function removeContactIdentity(tenantId: string, id: string): boolean {
+  const before = state.contactIdentities.length;
+  state.contactIdentities = state.contactIdentities.filter((i) => !(i.tenantId === tenantId && i.id === id));
+  const removed = state.contactIdentities.length !== before;
+  if (removed) schedulePersist();
+  return removed;
+}
+
+export function reassignContactIdentities(
+  tenantId: string,
+  fromContactId: string,
+  toContactId: string
+): { moved: number; deduplicated: number } {
+  let moved = 0;
+  let deduplicated = 0;
+  const targetKeys = new Set(
+    state.contactIdentities
+      .filter((i) => i.tenantId === tenantId && i.contactId === toContactId)
+      .map((i) => `${i.platform}::${i.externalId}`)
+  );
+  const next: ContactCommunicationIdentity[] = [];
+  for (const item of state.contactIdentities) {
+    if (item.tenantId === tenantId && item.contactId === fromContactId) {
+      const key = `${item.platform}::${item.externalId}`;
+      if (targetKeys.has(key)) {
+        deduplicated += 1;
+        continue;
+      }
+      targetKeys.add(key);
+      next.push({ ...item, contactId: toContactId });
+      moved += 1;
+    } else {
+      next.push(item);
+    }
+  }
+  if (moved > 0 || deduplicated > 0) {
+    state.contactIdentities = next;
+    schedulePersist();
+  }
+  return { moved, deduplicated };
+}
+
+// ==================== MESSAGE SOURCE METADATA ====================
+
+export function getMessageSource(messageId: string): MessageSourceMetadata | undefined {
+  return state.messageSources[messageId];
+}
+
+export function setMessageSource(meta: MessageSourceMetadata): void {
+  state.messageSources[meta.messageId] = meta;
+  schedulePersist();
+}
+
+export function getMessageSourcesForConversation(
+  tenantId: string,
+  conversationId: string
+): Record<string, MessageSourceMetadata> {
+  const result: Record<string, MessageSourceMetadata> = {};
+  for (const [msgId, meta] of Object.entries(state.messageSources)) {
+    if (meta.tenantId === tenantId && meta.conversationId === conversationId) {
+      result[msgId] = meta;
+    }
+  }
+  return result;
+}
+
+export function reassignMessageSourcesConversation(
+  tenantId: string,
+  fromConversationId: string,
+  toConversationId: string
+): void {
+  let changed = false;
+  for (const meta of Object.values(state.messageSources)) {
+    if (meta.tenantId === tenantId && meta.conversationId === fromConversationId) {
+      meta.conversationId = toConversationId;
+      changed = true;
+    }
+  }
+  if (changed) schedulePersist();
+}
+
+// ==================== SYNC LOGS ====================
+
+export function pushSyncLog(entry: Omit<SocialSyncLogRecord, 'id' | 'createdAt'>): SocialSyncLogRecord {
+  const record: SocialSyncLogRecord = {
+    id: `slog_${crypto.randomBytes(6).toString('hex')}`,
+    createdAt: new Date().toISOString(),
+    ...entry,
+  };
+  state.syncLogs.unshift(record);
+  if (state.syncLogs.length > MAX_SYNC_LOGS) state.syncLogs.length = MAX_SYNC_LOGS;
+  schedulePersist();
+  return record;
+}
+
+export function listSyncLogs(tenantId: string, limit = 50): SocialSyncLogRecord[] {
+  return state.syncLogs.filter((l) => l.tenantId === tenantId).slice(0, limit);
+}
+
+// ==================== WEBHOOK DEDUPE / EVENT LOG ====================
+
+function pruneWebhookDedupe(now: number): void {
+  for (const [key, ts] of Object.entries(state.webhookDedupe)) {
+    if (now - ts > WEBHOOK_DEDUPE_TTL_MS) delete state.webhookDedupe[key];
+  }
+}
+
+/** Idempotent processing helper: returns true when this key was already handled. */
+export function isWebhookEventProcessed(key: string): boolean {
+  const ts = state.webhookDedupe[key];
+  if (!ts) return false;
+  if (Date.now() - ts > WEBHOOK_DEDUPE_TTL_MS) {
+    delete state.webhookDedupe[key];
+    return false;
+  }
+  return true;
+}
+
+export function markWebhookEventProcessed(key: string): void {
+  const now = Date.now();
+  pruneWebhookDedupe(now);
+  state.webhookDedupe[key] = now;
+  schedulePersist();
+}
+
+export function recordWebhookEvent(entry: Omit<SocialWebhookEventRecord, 'id' | 'receivedAt'>): SocialWebhookEventRecord {
+  const record: SocialWebhookEventRecord = {
+    id: `swe_${crypto.randomBytes(6).toString('hex')}`,
+    receivedAt: new Date().toISOString(),
+    ...entry,
+  };
+  state.webhookEvents.unshift(record);
+  if (state.webhookEvents.length > MAX_WEBHOOK_EVENTS) state.webhookEvents.length = MAX_WEBHOOK_EVENTS;
+  schedulePersist();
+  return record;
+}
+
+export function listWebhookEvents(tenantId: string, limit = 50): SocialWebhookEventRecord[] {
+  return state.webhookEvents.filter((e) => e.tenantId === tenantId).slice(0, limit);
+}
+
+
+// ==================== TOKEN ENCRYPTION ====================
+
+export function encryptSocialToken(plaintext: string): string {
+  return encryptAuthPayload(plaintext, resolveSocialTokenKey());
+}
+
+export function decryptSocialToken(envelope: string): string {
+  return decryptAuthPayload(envelope, resolveSocialTokenKey());
+}

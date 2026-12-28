@@ -1,0 +1,1665 @@
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import {
+  api,
+  setAuthToken,
+  setUnauthorizedHandler,
+  type WorkspacePayload,
+} from './lib/api.ts';
+import type {
+  ActiveActor,
+  AuthenticatedContext,
+  Contact,
+  Conversation,
+  DashboardSummary,
+  UserUXPreferences,
+} from './types.ts';
+import { navLabels, type Lang, type PageKey } from './lib/i18n.ts';
+import { connectRealtime, disconnectRealtime } from './lib/realtime.ts';
+import { Sidebar } from './components/Sidebar.tsx';
+import { TopBar } from './components/TopBar.tsx';
+import { DashboardPage } from './pages/DashboardPage.tsx';
+import { ContactsPage } from './pages/ContactsPage.tsx';
+import { InboxPage } from './pages/InboxPage.tsx';
+import { OpportunitiesPage } from './pages/OpportunitiesPage.tsx';
+import { AutomationPage } from './pages/AutomationPage.tsx';
+import { AnalyticsPage } from './pages/AnalyticsPage.tsx';
+import { SettingsPage, type SettingsTab } from './pages/SettingsPage.tsx';
+import { BusinessBuildPage } from './pages/BusinessBuildPage.tsx';
+import { HierarchyPage } from './pages/HierarchyPage.tsx';
+import { SubscriptionPage } from './pages/SubscriptionPage.tsx';
+import { UXSettingsPage } from './pages/UXSettingsPage.tsx';
+
+const BUSINESS_USER_ALLOWED_PAGES: PageKey[] = [
+  'dashboard',
+  'contacts',
+  'inbox',
+  'private_inbox',
+  'group_inbox',
+  'analytics',
+  'settings',
+  'ux_settings',
+];
+
+const DEFAULT_UX_PREFS: UserUXPreferences = {
+  displayName: 'Business User',
+  density: 'comfortable',
+  defaultChatView: 'private',
+  soundNotifications: true,
+  messagePreviews: true,
+  enterToSend: true,
+};
+
+export default function App() {
+  const [activePage, setActivePage] = useState<PageKey>('dashboard');
+  const [prevNonSettingsPage, setPrevNonSettingsPage] = useState<PageKey>('dashboard');
+  const [tenantId, setTenantId] = useState<string>(() => localStorage.getItem('ar_tenant') || 't_autorebh');
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    const saved = localStorage.getItem('ar_theme');
+    return saved === 'dark' ? 'dark' : 'light';
+  });
+  const [lang, setLang] = useState<Lang>(() => (localStorage.getItem('ar_lang') === 'ar' ? 'ar' : 'en'));
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  const [authChecking, setAuthChecking] = useState(true);
+  const [needsSetup, setNeedsSetup] = useState(false);
+  const [bootstrapConfigured, setBootstrapConfigured] = useState(true);
+  const [authUser, setAuthUser] = useState<AuthenticatedContext | null>(null);
+  const [authName, setAuthName] = useState('');
+  const [authEmail, setAuthEmail] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [authSetupSecret, setAuthSetupSecret] = useState('');
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authSubmitting, setAuthSubmitting] = useState(false);
+
+  const [workspace, setWorkspace] = useState<WorkspacePayload | null>(null);
+  const [dashboard, setDashboard] = useState<DashboardSummary | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [jumpConversationId, setJumpConversationId] = useState<string | null>(null);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('whatsapp');
+  const [uxPrefs, setUxPrefs] = useState<UserUXPreferences>(() => {
+    try {
+      const saved = localStorage.getItem('ar_ux_prefs');
+      if (saved) return { ...DEFAULT_UX_PREFS, ...JSON.parse(saved) };
+    } catch {
+      // ignore storage errors
+    }
+    return DEFAULT_UX_PREFS;
+  });
+  const [toast, setToast] = useState<{ msg: string; tone: 'ok' | 'err' } | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('ar_ux_prefs', JSON.stringify(uxPrefs));
+    } catch {
+      // ignore
+    }
+  }, [uxPrefs]);
+
+  const showToast = useCallback((msg: string, tone: 'ok' | 'err' = 'ok') => {
+    setToast({ msg, tone });
+    window.setTimeout(() => {
+      setToast((prev) => (prev?.msg === msg ? null : prev));
+    }, 3400);
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+    localStorage.setItem('ar_theme', theme);
+  }, [theme]);
+
+  useEffect(() => {
+    document.documentElement.dir = lang === 'ar' ? 'rtl' : 'ltr';
+    document.documentElement.lang = lang;
+    localStorage.setItem('ar_lang', lang);
+  }, [lang]);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setAuthToken(null);
+      setAuthUser(null);
+      setWorkspace(null);
+      setDashboard(null);
+    });
+    return () => setUnauthorizedHandler(null);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      try {
+        const status = await api.getAuthStatus();
+        if (!active) return;
+        setNeedsSetup(status.needsSetup);
+        setBootstrapConfigured(status.bootstrapConfigured !== false);
+        if (status.authenticated && status.user) {
+          setAuthUser(status.user);
+          setTenantId(status.user.tenantId);
+        }
+      } catch {
+        // leave unauthenticated
+      } finally {
+        if (active) setAuthChecking(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const loadData = useCallback(
+    async (tid: string) => {
+      setLoading(true);
+      try {
+        const [ws, dash] = await Promise.all([api.getWorkspace(tid), api.getDashboard(tid)]);
+        setWorkspace(ws);
+        setDashboard(dash);
+        localStorage.setItem('ar_tenant', ws.tenant.id);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Failed to load workspace data.', 'err');
+      } finally {
+        setLoading(false);
+      }
+    },
+    [showToast]
+  );
+
+  useEffect(() => {
+    if (!authUser) {
+      disconnectRealtime();
+      return;
+    }
+    connectRealtime(authUser.tenantId);
+  }, [authUser]);
+
+  useEffect(() => {
+    if (!authUser) return;
+    loadData(tenantId);
+  }, [authUser, tenantId, loadData]);
+
+  // Coalesce dashboard refreshes: chat bursts (incoming messages, sends, status
+  // updates) must not trigger a dashboard scan per event.
+  const dashboardRefreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const refreshDashboard = useCallback(async () => {
+    if (!authUser) return;
+    if (dashboardRefreshTimer.current) clearTimeout(dashboardRefreshTimer.current);
+    dashboardRefreshTimer.current = setTimeout(() => {
+      dashboardRefreshTimer.current = null;
+      api
+        .getDashboard(tenantId)
+        .then((dash) => setDashboard(dash))
+        .catch(() => undefined);
+    }, 1200);
+  }, [authUser, tenantId]);
+
+  useEffect(() => {
+    return () => {
+      if (dashboardRefreshTimer.current) clearTimeout(dashboardRefreshTimer.current);
+    };
+  }, []);
+
+  async function handleSelectTenant(nextId: string) {
+    if (nextId === tenantId) return;
+    try {
+      const res = await api.switchTenant(nextId);
+      setAuthUser(res.user);
+      setJumpConversationId(null);
+      setTenantId(res.user.tenantId);
+      showToast('Switched workspace with strict tenant isolation.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to switch workspace.', 'err');
+    }
+  }
+
+  async function handleAuthSubmit(e: FormEvent) {
+    e.preventDefault();
+    setAuthError(null);
+    setAuthSubmitting(true);
+    try {
+      const res = needsSetup
+        ? await api.setupOwner({
+            name: authName.trim(),
+            email: authEmail.trim(),
+            password: authPassword,
+            setupSecret: authSetupSecret,
+          })
+        : await api.login({
+            email: authEmail.trim(),
+            password: authPassword,
+          });
+      setAuthToken(res.token);
+      setNeedsSetup(false);
+      setAuthUser(res.user);
+      setTenantId(res.user.tenantId);
+      setAuthPassword('');
+      setAuthSetupSecret('');
+      setActivePage('dashboard');
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Authentication failed.');
+    } finally {
+      setAuthSubmitting(false);
+    }
+  }
+
+  async function handleSignOut() {
+    try {
+      await api.logout();
+    } catch {
+      // ignore network error during logout
+    } finally {
+      setAuthToken(null);
+      setAuthUser(null);
+      setWorkspace(null);
+      setDashboard(null);
+      setActivePage('dashboard');
+    }
+  }
+
+  async function runInTargetTenant<T>(targetTid: string, fn: () => Promise<T>): Promise<T> {
+    if (targetTid === tenantId) return fn();
+    await api.switchTenant(targetTid);
+    try {
+      return await fn();
+    } finally {
+      await api.switchTenant(tenantId).catch(() => undefined);
+    }
+  }
+
+  function handleConversationUpdated(updated: Conversation) {
+    setWorkspace((prev) => {
+      if (!prev) return prev;
+      const exists = prev.conversations.some((c) => c.id === updated.id);
+      const list = exists
+        ? prev.conversations.map((c) => (c.id === updated.id ? updated : c))
+        : [updated, ...prev.conversations];
+      list.sort((a, b) => new Date(b.lastMessageAt).getTime() - new Date(a.lastMessageAt).getTime());
+      return { ...prev, conversations: list };
+    });
+    refreshDashboard();
+  }
+
+  function handleContactSynced(contact: Contact) {
+    setWorkspace((prev) => {
+      if (!prev) return prev;
+      const exists = prev.contacts.some((c) => c.id === contact.id);
+      return {
+        ...prev,
+        contacts: exists
+          ? prev.contacts.map((c) => (c.id === contact.id ? contact : c))
+          : [contact, ...prev.contacts],
+      };
+    });
+    refreshDashboard();
+  }
+
+  function handleOpenChatForContact(contactId: string) {
+    if (!workspace) return;
+    const conv = workspace.conversations.find((c) => c.contactId === contactId && c.type === 'private');
+    if (conv) {
+      setJumpConversationId(conv.id);
+      setActivePage('inbox');
+    } else {
+      showToast(
+        lang === 'ar'
+          ? 'لا توجد محادثة واتساب خاصة مرتبطة بهذه الجهة بعد.'
+          : 'No private WhatsApp conversation linked to this contact yet.',
+        'err'
+      );
+    }
+  }
+
+  const activeActor: ActiveActor = authUser
+    ? {
+        role: authUser.actorRole,
+        id: authUser.id,
+        name: authUser.name,
+        email: authUser.email,
+        subOwnerId: authUser.subOwnerId,
+        businessTenantId: authUser.platformScope === 'tenant' ? authUser.tenantId : undefined,
+      }
+    : {
+        role: 'business_user',
+        id: '',
+        name: '',
+        email: '',
+      };
+
+  const isBusinessUser = activeActor.role === 'business_user';
+
+  const handleSwitchActor = useCallback(
+    (_next: ActiveActor) => {
+      showToast(
+        lang === 'ar'
+          ? 'التبديل التلقائي معطل. يجب تسجيل الخروج والدخول ببيانات الحساب المطلوب.'
+          : 'Account impersonation is disabled. Sign out and sign in with that account’s credentials.',
+        'err'
+      );
+    },
+    [lang, showToast]
+  );
+
+  const handleSafeNavigate = useCallback(
+    (page: PageKey) => {
+      if (isBusinessUser && !BUSINESS_USER_ALLOWED_PAGES.includes(page)) {
+        setActivePage('dashboard');
+        return;
+      }
+      if (page === 'settings' || page === 'ai_agents') {
+        if (activePage !== 'settings' && activePage !== 'ai_agents') {
+          setPrevNonSettingsPage(activePage);
+        }
+      }
+      if (page === 'ai_agents') {
+        setSettingsInitialTab('ai');
+        setActivePage('settings');
+      } else {
+        setActivePage(page);
+      }
+    },
+    [activePage, isBusinessUser]
+  );
+
+  if (authChecking) {
+    return (
+      <div className="h-full flex items-center justify-center" style={{ backgroundColor: 'var(--ar-bg)', color: 'var(--ar-text-muted)' }}>
+        <div className="text-sm font-medium">Verifying session...</div>
+      </div>
+    );
+  }
+
+  if (!authUser) {
+    const isAr = lang === 'ar';
+    return (
+      <div className="h-full flex items-center justify-center p-4" style={{ backgroundColor: 'var(--ar-bg)', color: 'var(--ar-text)' }}>
+        <div className="ar-surface w-full max-w-md rounded-2xl p-6 space-y-5 border" style={{ borderColor: 'var(--ar-border)' }}>
+          <div className="flex items-center justify-between gap-3">
+            <img src="/assets/aistudio/___c58d39d6.png" alt="AutoRebh CRM" className="h-7 w-auto object-contain" />
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
+                className="ar-btn-secondary px-2.5 py-1 rounded-md text-xs cursor-pointer"
+              >
+                {theme === 'light' ? 'Dark' : 'Light'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setLang((l) => (l === 'en' ? 'ar' : 'en'))}
+                className="ar-btn-secondary px-2.5 py-1 rounded-md text-xs cursor-pointer"
+              >
+                {isAr ? 'EN' : 'العربية'}
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <h1 className="font-display text-lg font-semibold">
+              {needsSetup
+                ? isAr
+                  ? 'تهيئة حساب الأونر الرئيسي'
+                  : 'Initialize Root Owner Account'
+                : isAr
+                  ? 'تسجيل الدخول إلى AutoRebh CRM'
+                  : 'Sign In to AutoRebh CRM'}
+            </h1>
+            <p className="text-xs mt-1 leading-relaxed" style={{ color: 'var(--ar-text-muted)' }}>
+              {needsSetup
+                ? isAr
+                  ? 'أنشئ بيانات دخول الأونر لأول مرة لتفعيل المصادقة وعزل الشركات.'
+                  : 'Create the initial Root Owner credentials to enable authenticated tenant isolation.'
+                : isAr
+                  ? 'أدخل بريدك الإلكتروني وكلمة المرور للوصول إلى مساحة العمل الخاصة بك.'
+                  : 'Enter your verified email and password to access your authorized CRM workspace.'}
+            </p>
+          </div>
+
+          {needsSetup && !bootstrapConfigured && (
+            <div
+              className="rounded-lg px-3 py-2 text-xs border"
+              style={{
+                backgroundColor: 'var(--ar-danger-soft)',
+                borderColor: 'var(--ar-danger)',
+                color: 'var(--ar-danger)',
+              }}
+            >
+              {isAr
+                ? 'التهيئة مقفلة: يجب ضبط ROOT_OWNER_SETUP_SECRET على الخادم قبل إنشاء حساب الأونر.'
+                : 'Setup locked: configure ROOT_OWNER_SETUP_SECRET in the server runtime environment before claiming Root Owner.'}
+            </div>
+          )}
+
+          {authError && (
+            <div
+              className="rounded-lg px-3 py-2 text-xs border"
+              style={{
+                backgroundColor: 'var(--ar-danger-soft)',
+                borderColor: 'var(--ar-danger)',
+                color: 'var(--ar-danger)',
+              }}
+            >
+              {authError}
+            </div>
+          )}
+
+          <form onSubmit={handleAuthSubmit} className="space-y-3">
+            {needsSetup && (
+              <>
+                <div>
+                  <label className="block text-xs font-medium mb-1">
+                    {isAr ? 'رمز التهيئة لمرة واحدة' : 'One-Time Setup Secret'}
+                  </label>
+                  <input
+                    required
+                    type="password"
+                    autoComplete="off"
+                    value={authSetupSecret}
+                    onChange={(e) => setAuthSetupSecret(e.target.value)}
+                    placeholder={isAr ? 'أدخل رمز ROOT_OWNER_SETUP_SECRET' : 'Enter server ROOT_OWNER_SETUP_SECRET'}
+                    className="ar-input w-full rounded-lg px-3 py-2 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium mb-1">{isAr ? 'الاسم الكامل' : 'Full Name'}</label>
+                  <input
+                    required
+                    type="text"
+                    value={authName}
+                    onChange={(e) => setAuthName(e.target.value)}
+                    placeholder="Mohamed Mahmoud"
+                    className="ar-input w-full rounded-lg px-3 py-2 text-sm"
+                  />
+                </div>
+              </>
+            )}
+            <div>
+              <label className="block text-xs font-medium mb-1">{isAr ? 'البريد الإلكتروني' : 'Email Address'}</label>
+              <input
+                required
+                type="email"
+                value={authEmail}
+                onChange={(e) => setAuthEmail(e.target.value)}
+                placeholder="name@company.com"
+                className="ar-input w-full rounded-lg px-3 py-2 text-sm"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium mb-1">{isAr ? 'كلمة المرور' : 'Password'}</label>
+              <input
+                required
+                type="password"
+                minLength={8}
+                value={authPassword}
+                onChange={(e) => setAuthPassword(e.target.value)}
+                placeholder="••••••••••••"
+                className="ar-input w-full rounded-lg px-3 py-2 text-sm"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={authSubmitting || (needsSetup && !bootstrapConfigured)}
+              className="ar-btn-primary w-full rounded-lg py-2.5 text-sm font-medium cursor-pointer disabled:opacity-50"
+            >
+              {authSubmitting
+                ? isAr
+                  ? 'جاري التحقق...'
+                  : 'Authenticating...'
+                : needsSetup
+                  ? isAr
+                    ? 'إنشاء حساب الأونر والدخول'
+                    : 'Create Owner Account & Sign In'
+                  : isAr
+                    ? 'تسجيل الدخول'
+                    : 'Sign In'}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  if (!workspace) {
+    return (
+      <div className="h-full flex items-center justify-center" style={{ backgroundColor: 'var(--ar-bg)', color: 'var(--ar-text-muted)' }}>
+        <div className="text-sm font-medium">Loading AutoRebh CRM...</div>
+      </div>
+    );
+  }
+
+  const privateUnread = workspace.conversations
+    .filter((c) => c.type === 'private')
+    .reduce((sum, c) => sum + c.unreadCount, 0);
+  const groupUnread = workspace.conversations
+    .filter((c) => c.type === 'group')
+    .reduce((sum, c) => sum + c.unreadCount, 0);
+
+  const effectivePage: PageKey =
+    isBusinessUser && !BUSINESS_USER_ALLOWED_PAGES.includes(activePage)
+      ? 'dashboard'
+      : activePage;
+
+  return (
+    <div className="h-full flex overflow-hidden" style={{ backgroundColor: 'var(--ar-bg)', color: 'var(--ar-text)' }}>
+      <Sidebar
+        currentUser={authUser}
+        activePage={effectivePage}
+        onNavigate={handleSafeNavigate}
+        tenants={workspace.tenants}
+        currentTenant={workspace.tenant}
+        onSelectTenant={handleSelectTenant}
+        session={workspace.session}
+        privateUnread={privateUnread}
+        groupUnread={groupUnread}
+        activeActor={activeActor}
+        subOwners={workspace.subOwners || []}
+        onSignOut={handleSignOut}
+        theme={theme}
+        onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
+        lang={lang}
+        onToggleLang={() => setLang((l) => (l === 'en' ? 'ar' : 'en'))}
+        mobileOpen={mobileMenuOpen}
+        onCloseMobile={() => setMobileMenuOpen(false)}
+      />
+
+      <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
+        <TopBar
+          tenantName={workspace.tenant.name}
+          tenantLogoUrl={workspace.tenant.logoUrl}
+          activeRoleLabel={
+            activeActor.role === 'owner'
+              ? undefined
+              : activeActor.name
+          }
+          activePage={effectivePage}
+          lang={lang}
+          onOpenMobileMenu={() => setMobileMenuOpen(true)}
+        />
+
+        <main className="flex-1 min-h-0 overflow-y-auto">
+          {effectivePage === 'dashboard' && (
+            <DashboardPage
+              summary={dashboard}
+              loading={loading}
+              currency={workspace.tenant.currency}
+              tenant={workspace.tenant}
+              subOwner={
+                workspace.tenant.subOwnerId
+                  ? (workspace.subOwners || []).find((s) => s.id === workspace.tenant.subOwnerId) || null
+                  : null
+              }
+              lang={lang}
+              onNavigate={handleSafeNavigate}
+            />
+          )}
+
+          {effectivePage === 'contacts' && (
+            <ContactsPage
+              contacts={workspace.contacts}
+              tags={workspace.tags}
+              customFields={workspace.customFields}
+              pipelines={workspace.pipelines}
+              users={workspace.users}
+              opportunities={workspace.opportunities}
+              currency={workspace.tenant.currency}
+              lang={lang}
+              onCreateContact={async (body: Partial<Contact>) => {
+                const res = await api.createContact(tenantId, body);
+                setWorkspace((prev) =>
+                  prev ? { ...prev, contacts: [res.contact, ...prev.contacts] } : prev
+                );
+                showToast(`Added contact ${res.contact.name}`);
+                refreshDashboard();
+              }}
+              onUpdateContact={async (id, body) => {
+                const res = await api.updateContact(tenantId, id, body);
+                setWorkspace((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        contacts: prev.contacts.map((c) => (c.id === id ? res.contact : c)),
+                        conversations: prev.conversations.map((cv) =>
+                          cv.contactId === id ? { ...cv, tags: res.contact.tags } : cv
+                        ),
+                      }
+                    : prev
+                );
+                refreshDashboard();
+              }}
+              onDeleteContact={async (id) => {
+                await api.deleteContact(tenantId, id);
+                setWorkspace((prev) =>
+                  prev ? { ...prev, contacts: prev.contacts.filter((c) => c.id !== id) } : prev
+                );
+                showToast('Contact deleted.');
+                refreshDashboard();
+              }}
+              onExtractContactAI={async (id) => {
+                const res = await api.extractContactAI(tenantId, id);
+                handleContactSynced(res.contact);
+                return res.updatedFields;
+              }}
+              onCreateCustomField={async (body) => {
+                const res = await api.createCustomField(tenantId, body);
+                setWorkspace((prev) =>
+                  prev ? { ...prev, customFields: [...prev.customFields, res.field] } : prev
+                );
+                showToast(`Custom field "${res.field.name}" added.`);
+              }}
+              onCreateTag={async (name, color) => {
+                const res = await api.createTag(tenantId, name, color);
+                setWorkspace((prev) => (prev ? { ...prev, tags: [...prev.tags, res.tag] } : prev));
+                showToast(`Tag "${res.tag.name}" created.`);
+              }}
+              onCreateOpportunity={async (body) => {
+                const res = await api.createOpportunity(tenantId, body);
+                setWorkspace((prev) =>
+                  prev ? { ...prev, opportunities: [res.opportunity, ...prev.opportunities] } : prev
+                );
+                showToast(`Created opportunity "${res.opportunity.title}"`);
+                refreshDashboard();
+              }}
+              onUpdateOpportunity={async (id, body) => {
+                const res = await api.updateOpportunity(tenantId, id, body);
+                setWorkspace((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        opportunities: prev.opportunities.map((o) =>
+                          o.id === id ? res.opportunity : o
+                        ),
+                      }
+                    : prev
+                );
+                refreshDashboard();
+              }}
+              onDeleteOpportunity={async (id) => {
+                await api.deleteOpportunity(tenantId, id);
+                setWorkspace((prev) =>
+                  prev
+                    ? { ...prev, opportunities: prev.opportunities.filter((o) => o.id !== id) }
+                    : prev
+                );
+                showToast('Opportunity removed.');
+                refreshDashboard();
+              }}
+              onOpenChatForContact={handleOpenChatForContact}
+              onToast={showToast}
+            />
+          )}
+
+          {(effectivePage === 'inbox' || effectivePage === 'private_inbox' || effectivePage === 'group_inbox') && (
+            <InboxPage
+              tenantId={tenantId}
+              initialMode={effectivePage === 'group_inbox' ? 'group' : 'private'}
+              conversations={workspace.conversations}
+              contacts={workspace.contacts}
+              users={workspace.users}
+              tags={workspace.tags}
+              customFields={workspace.customFields}
+              pipelines={workspace.pipelines}
+              opportunities={workspace.opportunities}
+              currency={workspace.tenant.currency}
+              lang={lang}
+              session={workspace.session}
+              activeActorName={activeActor.name}
+              isBusinessUser={isBusinessUser}
+              initialConversationId={jumpConversationId}
+              onConversationsChange={handleConversationUpdated}
+              onContactSynced={handleContactSynced}
+              onSyncHistory={async () => {
+                const res = await api.syncWhatsAppHistory(tenantId);
+                await loadData(tenantId);
+                const s = res.historySync;
+                showToast(
+                  lang === 'ar'
+                    ? `تم سحب ${s.privateChatsSynced} شات خاص و${s.groupChatsSynced} جروب (${s.messagesSynced} رسالة).`
+                    : `Synced ${s.privateChatsSynced} private chats & ${s.groupChatsSynced} groups (${s.messagesSynced} messages).`
+                );
+              }}
+              onUpdateContact={async (id, body) => {
+                const res = await api.updateContact(tenantId, id, body);
+                setWorkspace((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        contacts: prev.contacts.map((c) => (c.id === id ? res.contact : c)),
+                        conversations: prev.conversations.map((cv) =>
+                          cv.contactId === id ? { ...cv, tags: res.contact.tags } : cv
+                        ),
+                      }
+                    : prev
+                );
+                refreshDashboard();
+              }}
+              onExtractContactAI={async (id) => {
+                const res = await api.extractContactAI(tenantId, id);
+                handleContactSynced(res.contact);
+                return res.updatedFields;
+              }}
+              onCreateCustomField={async (body) => {
+                const res = await api.createCustomField(tenantId, body);
+                setWorkspace((prev) =>
+                  prev ? { ...prev, customFields: [...prev.customFields, res.field] } : prev
+                );
+                showToast(`Custom field "${res.field.name}" added.`);
+              }}
+              onCreateTag={async (name, color) => {
+                const res = await api.createTag(tenantId, name, color);
+                setWorkspace((prev) => (prev ? { ...prev, tags: [...prev.tags, res.tag] } : prev));
+                showToast(`Tag "${res.tag.name}" created.`);
+              }}
+              onCreateOpportunity={async (body) => {
+                const res = await api.createOpportunity(tenantId, body);
+                setWorkspace((prev) =>
+                  prev ? { ...prev, opportunities: [res.opportunity, ...prev.opportunities] } : prev
+                );
+                showToast(`Created opportunity "${res.opportunity.title}"`);
+                refreshDashboard();
+              }}
+              onUpdateOpportunity={async (id, body) => {
+                const res = await api.updateOpportunity(tenantId, id, body);
+                setWorkspace((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        opportunities: prev.opportunities.map((o) =>
+                          o.id === id ? res.opportunity : o
+                        ),
+                      }
+                    : prev
+                );
+                refreshDashboard();
+              }}
+              onDeleteOpportunity={async (id) => {
+                await api.deleteOpportunity(tenantId, id);
+                setWorkspace((prev) =>
+                  prev
+                    ? { ...prev, opportunities: prev.opportunities.filter((o) => o.id !== id) }
+                    : prev
+                );
+                showToast('Opportunity removed.');
+                refreshDashboard();
+              }}
+              onToast={showToast}
+            />
+          )}
+
+          {effectivePage === 'opportunities' && !isBusinessUser && (
+            <OpportunitiesPage
+              pipelines={workspace.pipelines}
+              opportunities={workspace.opportunities}
+              contacts={workspace.contacts}
+              users={workspace.users}
+              currency={workspace.tenant.currency}
+              lang={lang}
+              onCreateOpportunity={async (body) => {
+                const res = await api.createOpportunity(tenantId, body);
+                setWorkspace((prev) =>
+                  prev ? { ...prev, opportunities: [res.opportunity, ...prev.opportunities] } : prev
+                );
+                showToast(`Created opportunity "${res.opportunity.title}"`);
+                refreshDashboard();
+              }}
+              onUpdateOpportunity={async (id, body) => {
+                const res = await api.updateOpportunity(tenantId, id, body);
+                setWorkspace((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        opportunities: prev.opportunities.map((o) =>
+                          o.id === id ? res.opportunity : o
+                        ),
+                      }
+                    : prev
+                );
+                loadData(tenantId);
+              }}
+              onDeleteOpportunity={async (id) => {
+                await api.deleteOpportunity(tenantId, id);
+                setWorkspace((prev) =>
+                  prev
+                    ? { ...prev, opportunities: prev.opportunities.filter((o) => o.id !== id) }
+                    : prev
+                );
+                showToast('Opportunity removed.');
+                refreshDashboard();
+              }}
+            />
+          )}
+
+          {effectivePage === 'automation' && !isBusinessUser && (
+            <AutomationPage
+              tenantId={tenantId}
+              workflows={workspace.workflows}
+              executions={workspace.executions}
+              tags={workspace.tags}
+              users={workspace.users}
+              pipelines={workspace.pipelines}
+              agents={workspace.aiAgents}
+              lang={lang}
+              onCreateWorkflow={async (body) => {
+                const res = await api.createWorkflow(tenantId, body);
+                setWorkspace((prev) =>
+                  prev ? { ...prev, workflows: [res.workflow, ...prev.workflows] } : prev
+                );
+                showToast(`Created workflow "${res.workflow.name}"`);
+                refreshDashboard();
+              }}
+              onUpdateWorkflow={async (id, body) => {
+                const res = await api.updateWorkflow(tenantId, id, body);
+                setWorkspace((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        workflows: prev.workflows.map((w) => (w.id === id ? res.workflow : w)),
+                      }
+                    : prev
+                );
+                showToast(`Workflow saved (v${res.workflow.version}).`);
+                refreshDashboard();
+              }}
+              onDuplicateWorkflow={async (id) => {
+                const res = await api.duplicateWorkflow(tenantId, id);
+                setWorkspace((prev) =>
+                  prev ? { ...prev, workflows: [res.workflow, ...prev.workflows] } : prev
+                );
+                showToast(`Duplicated workflow "${res.workflow.name}"`);
+              }}
+              onDeleteWorkflow={async (id) => {
+                await api.deleteWorkflow(tenantId, id);
+                setWorkspace((prev) =>
+                  prev ? { ...prev, workflows: prev.workflows.filter((w) => w.id !== id) } : prev
+                );
+                showToast('Workflow deleted.');
+                refreshDashboard();
+              }}
+              onTestRunWorkflow={async (id, payload) => {
+                const res = await api.testRunWorkflow(tenantId, id, payload);
+                setWorkspace((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        workflows: prev.workflows.map((w) => (w.id === id ? res.workflow : w)),
+                        executions: [res.execution, ...prev.executions],
+                      }
+                    : prev
+                );
+                showToast(`Simulation ${res.execution.status}: ${res.execution.summary}`);
+                refreshDashboard();
+                return res.execution;
+              }}
+            />
+          )}
+
+          {effectivePage === 'analytics' && (
+            <AnalyticsPage
+              summary={dashboard}
+              workflows={workspace.workflows}
+              agents={workspace.aiAgents}
+              currency={workspace.tenant.currency}
+            />
+          )}
+
+          {(effectivePage === 'settings' || effectivePage === 'ai_agents') && (
+            <SettingsPage
+              currentUser={authUser}
+              isBusinessUser={isBusinessUser}
+              onUserUpdated={(updated) => {
+                setAuthUser((prev) => (prev ? { ...prev, ...updated } : prev));
+              }}
+              onRequireRelogin={() => {
+                handleSignOut();
+              }}
+              initialTab={effectivePage === 'ai_agents' ? 'ai' : settingsInitialTab}
+              onBack={() => {
+                const target =
+                  isBusinessUser && !BUSINESS_USER_ALLOWED_PAGES.includes(prevNonSettingsPage)
+                    ? 'dashboard'
+                    : prevNonSettingsPage;
+                setActivePage(target);
+              }}
+              backLabel={
+                navLabels[
+                  isBusinessUser && !BUSINESS_USER_ALLOWED_PAGES.includes(prevNonSettingsPage)
+                    ? 'dashboard'
+                    : prevNonSettingsPage
+                ][lang]
+              }
+              tenant={workspace.tenant}
+              tenants={workspace.tenants}
+              session={workspace.session}
+              users={workspace.users}
+              tags={workspace.tags}
+              customFields={workspace.customFields}
+              pipelines={workspace.pipelines}
+              opportunities={workspace.opportunities}
+              contacts={workspace.contacts}
+              auditLogs={workspace.auditLogs}
+              usage={dashboard?.usage || null}
+              aiProviders={workspace.aiProviders || []}
+              aiAgents={workspace.aiAgents}
+              knowledgeDocs={workspace.knowledgeDocs}
+              lang={lang}
+              onToast={showToast}
+              onUpdateTenant={async (body) => {
+                const res = await api.updateTenant(tenantId, body);
+                setWorkspace((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        tenant: res.tenant,
+                        tenants: prev.tenants.map((t) => (t.id === res.tenant.id ? res.tenant : t)),
+                      }
+                    : prev
+                );
+                showToast('Company profile updated.');
+              }}
+              onCreateTenant={async (body) => {
+                const res = await api.createTenant(tenantId, body);
+                setWorkspace((prev) =>
+                  prev ? { ...prev, tenants: [...prev.tenants, res.tenant] } : prev
+                );
+                showToast(`Created isolated workspace "${res.tenant.name}"`);
+              }}
+              onSelectTenant={handleSelectTenant}
+              onConnectWA={async (forceReplace = false) => {
+                const res = await api.connectWhatsApp(tenantId, forceReplace);
+                setWorkspace((prev) => (prev ? { ...prev, session: res.session } : prev));
+                showToast(
+                  lang === 'ar'
+                    ? 'جاري فتح اتصال مباشر مع واتساب وتوليد رمز QR حقيقي...'
+                    : 'Opening live WhatsApp socket & generating real QR...'
+                );
+                refreshDashboard();
+              }}
+              onRequestPairingCodeWA={async (phoneNumber) => {
+                const res = await api.requestWhatsAppPairingCode(tenantId, phoneNumber);
+                setWorkspace((prev) => (prev ? { ...prev, session: res.session } : prev));
+                showToast(
+                  lang === 'ar'
+                    ? `تم توليد كود الربط: ${res.code}`
+                    : `Pairing code generated: ${res.code}`
+                );
+              }}
+              onSessionUpdated={(nextSession) => {
+                setWorkspace((prev) => (prev ? { ...prev, session: nextSession } : prev));
+              }}
+              onReloadWorkspace={async () => {
+                await loadData(tenantId);
+              }}
+              onConfirmQR={async (phone, syncHistory = true) => {
+                const res = await api.confirmWhatsAppQR(tenantId, phone, syncHistory);
+                await loadData(tenantId);
+                const s = res.historySync;
+                if (s) {
+                  showToast(
+                    lang === 'ar'
+                      ? `تم ربط واتساب وسحب ${s.privateChatsSynced} شات خاص و${s.groupChatsSynced} جروب (${s.messagesSynced} رسالة).`
+                      : `WhatsApp connected & synced ${s.privateChatsSynced} private chats, ${s.groupChatsSynced} groups (${s.messagesSynced} messages).`
+                  );
+                } else {
+                  showToast(lang === 'ar' ? 'تم ربط جلسة واتساب.' : 'WhatsApp session connected.');
+                }
+              }}
+              onSyncHistoryWA={async () => {
+                const res = await api.syncWhatsAppHistory(tenantId);
+                await loadData(tenantId);
+                const s = res.historySync;
+                showToast(
+                  lang === 'ar'
+                    ? `تمت المزامنة: ${s.privateChatsSynced} شات خاص، ${s.groupChatsSynced} جروب، ${s.messagesSynced} رسالة جديدة.`
+                    : `Synced ${s.privateChatsSynced} private chats, ${s.groupChatsSynced} groups, ${s.messagesSynced} new messages.`
+                );
+              }}
+              onImportHistoryWA={async (body) => {
+                const res = await api.importWhatsAppHistory(tenantId, body);
+                await loadData(tenantId);
+                const s = res.historySync;
+                showToast(
+                  lang === 'ar'
+                    ? `تم الاستيراد: ${s.privateChatsSynced} خاص، ${s.groupChatsSynced} جروب (${s.messagesSynced} رسالة).`
+                    : `Imported ${s.privateChatsSynced} private, ${s.groupChatsSynced} group (${s.messagesSynced} messages).`
+                );
+              }}
+              onReconnectWA={async () => {
+                const res = await api.reconnectWhatsApp(tenantId);
+                setWorkspace((prev) => (prev ? { ...prev, session: res.session } : prev));
+                showToast('WhatsApp worker reconnected.');
+                refreshDashboard();
+              }}
+              onDisconnectWA={async () => {
+                const res = await api.disconnectWhatsApp(tenantId);
+                setWorkspace((prev) => (prev ? { ...prev, session: res.session } : prev));
+                showToast('WhatsApp session disconnected.');
+                refreshDashboard();
+              }}
+              onCreateTag={async (name, color, targetTenantId) => {
+                const tid = targetTenantId || tenantId;
+                const res = await runInTargetTenant(tid, () => api.createTag(tid, name, color));
+                if (tid === tenantId) {
+                  setWorkspace((prev) => (prev ? { ...prev, tags: [...prev.tags, res.tag] } : prev));
+                }
+                const targetName = workspace.tenants.find((t) => t.id === tid)?.name || 'workspace';
+                showToast(
+                  lang === 'ar'
+                    ? `تم إضافة التاج "${res.tag.name}" في ${targetName}`
+                    : `Tag "${res.tag.name}" added to ${targetName}.`
+                );
+              }}
+              onDeleteTag={async (id) => {
+                await api.deleteTag(tenantId, id);
+                setWorkspace((prev) =>
+                  prev ? { ...prev, tags: prev.tags.filter((t) => t.id !== id) } : prev
+                );
+                showToast('Tag deleted.');
+              }}
+              onCreateCustomField={async (body) => {
+                const res = await api.createCustomField(tenantId, body);
+                setWorkspace((prev) =>
+                  prev ? { ...prev, customFields: [...prev.customFields, res.field] } : prev
+                );
+                showToast(`Custom field "${res.field.name}" added.`);
+              }}
+              onCreatePipeline={async (name, targetTenantId) => {
+                const tid = targetTenantId || tenantId;
+                const res = await runInTargetTenant(tid, () => api.createPipeline(tid, { name }));
+                if (tid === tenantId) {
+                  setWorkspace((prev) =>
+                    prev ? { ...prev, pipelines: [...prev.pipelines, res.pipeline] } : prev
+                  );
+                }
+                showToast(
+                  lang === 'ar'
+                    ? `تم إنشاء البايب لاين "${res.pipeline.name}"`
+                    : `Pipeline "${res.pipeline.name}" created.`
+                );
+                return res.pipeline;
+              }}
+              onAddPipelineStage={async (pipelineId, body, targetTenantId) => {
+                const tid = targetTenantId || tenantId;
+                const res = await runInTargetTenant(tid, () => api.addPipelineStage(tid, pipelineId, body));
+                if (tid === tenantId) {
+                  setWorkspace((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          pipelines: prev.pipelines.map((p) => (p.id === pipelineId ? res.pipeline : p)),
+                        }
+                      : prev
+                  );
+                  refreshDashboard();
+                }
+                const targetName = workspace.tenants.find((t) => t.id === tid)?.name || 'workspace';
+                showToast(
+                  lang === 'ar'
+                    ? `تم إضافة المرحلة "${res.stage.name}" في ${targetName}`
+                    : `Stage "${res.stage.name}" added to ${targetName}.`
+                );
+              }}
+              onUpdatePipelineStage={async (pipelineId, stageId, body) => {
+                const res = await api.updatePipelineStage(tenantId, pipelineId, stageId, body);
+                setWorkspace((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        pipelines: prev.pipelines.map((p) => (p.id === pipelineId ? res.pipeline : p)),
+                      }
+                    : prev
+                );
+                refreshDashboard();
+              }}
+              onDeletePipelineStage={async (pipelineId, stageId) => {
+                const res = await api.deletePipelineStage(tenantId, pipelineId, stageId);
+                setWorkspace((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        pipelines: prev.pipelines.map((p) => (p.id === pipelineId ? res.pipeline : p)),
+                        opportunities: prev.opportunities.map((o) =>
+                          o.pipelineId === pipelineId && o.stageId === stageId
+                            ? { ...o, stageId: res.fallbackStageId }
+                            : o
+                        ),
+                      }
+                    : prev
+                );
+                showToast(lang === 'ar' ? 'تم حذف المرحلة.' : 'Stage removed.');
+                refreshDashboard();
+              }}
+              onCreateOpportunity={async (body, targetTenantId, newContact) => {
+                const tid = targetTenantId || tenantId;
+                const res = await runInTargetTenant(tid, async () => {
+                  let resolvedContactId = body.contactId;
+                  if (!resolvedContactId && newContact?.name.trim()) {
+                    const createdContact = await api.createContact(tid, {
+                      name: newContact.name.trim(),
+                      phone: newContact.phone.trim() || `+2010${String(Date.now()).slice(-8)}`,
+                      source: 'Settings Quick Add',
+                    });
+                    resolvedContactId = createdContact.contact.id;
+                    if (tid === tenantId) {
+                      setWorkspace((prev) =>
+                        prev ? { ...prev, contacts: [createdContact.contact, ...prev.contacts] } : prev
+                      );
+                    }
+                  }
+                  if (!resolvedContactId) {
+                    throw new Error(lang === 'ar' ? 'اختر جهة اتصال أو أضف جهة اتصال جديدة.' : 'Select or create a contact first.');
+                  }
+                  return api.createOpportunity(tid, { ...body, contactId: resolvedContactId });
+                });
+                if (tid === tenantId) {
+                  setWorkspace((prev) =>
+                    prev ? { ...prev, opportunities: [res.opportunity, ...prev.opportunities] } : prev
+                  );
+                  refreshDashboard();
+                }
+                const targetName = workspace.tenants.find((t) => t.id === tid)?.name || 'workspace';
+                showToast(
+                  lang === 'ar'
+                    ? `تم إضافة الفرصة "${res.opportunity.title}" في ${targetName}`
+                    : `Opportunity "${res.opportunity.title}" added to ${targetName}.`
+                );
+              }}
+              onUpdateOpportunity={async (id, body) => {
+                const res = await api.updateOpportunity(tenantId, id, body);
+                setWorkspace((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        opportunities: prev.opportunities.map((o) =>
+                          o.id === id ? res.opportunity : o
+                        ),
+                      }
+                    : prev
+                );
+                refreshDashboard();
+              }}
+              onDeleteOpportunity={async (id) => {
+                await api.deleteOpportunity(tenantId, id);
+                setWorkspace((prev) =>
+                  prev
+                    ? { ...prev, opportunities: prev.opportunities.filter((o) => o.id !== id) }
+                    : prev
+                );
+                showToast(lang === 'ar' ? 'تم حذف الفرصة.' : 'Opportunity deleted.');
+                refreshDashboard();
+              }}
+              onUpdateTenantPlan={async (targetTenantId, body) => {
+                const res = await api.updateTenantPlan(targetTenantId, body);
+                setWorkspace((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        tenant: prev.tenant.id === res.tenant.id ? res.tenant : prev.tenant,
+                        tenants: prev.tenants.map((t) => (t.id === res.tenant.id ? res.tenant : t)),
+                      }
+                    : prev
+                );
+                showToast(
+                  lang === 'ar'
+                    ? `تم تحديث باقة "${res.tenant.name}" إلى ${res.tenant.plan} (${res.tenant.aiActionLimit ?? 10} إجراء ذكاء).`
+                    : `Updated "${res.tenant.name}" to ${res.tenant.plan} (${res.tenant.aiActionLimit ?? 10} AI actions).`
+                );
+                if (targetTenantId === tenantId) refreshDashboard();
+              }}
+              onCreateAIProvider={async (body) => {
+                const res = await api.createAIProvider(tenantId, body);
+                setWorkspace((prev) =>
+                  prev
+                    ? { ...prev, aiProviders: [...(prev.aiProviders || []), res.provider] }
+                    : prev
+                );
+                showToast(
+                  lang === 'ar'
+                    ? `تم إضافة المزوّد "${res.provider.name}".`
+                    : `Added AI provider "${res.provider.name}".`
+                );
+              }}
+              onDeleteAIProvider={async (id) => {
+                await api.deleteAIProvider(tenantId, id);
+                setWorkspace((prev) =>
+                  prev
+                    ? { ...prev, aiProviders: (prev.aiProviders || []).filter((p) => p.id !== id) }
+                    : prev
+                );
+                showToast(lang === 'ar' ? 'تم حذف المزوّد.' : 'AI provider removed.');
+              }}
+              onCreateAgent={async (body) => {
+                const res = await api.createAgent(tenantId, body);
+                setWorkspace((prev) =>
+                  prev ? { ...prev, aiAgents: [...prev.aiAgents, res.agent] } : prev
+                );
+                showToast(
+                  lang === 'ar'
+                    ? `تم إنشاء الوكيل "${res.agent.name}".`
+                    : `Created AI agent "${res.agent.name}".`
+                );
+                return res.agent;
+              }}
+              onUpdateAgent={async (id, body) => {
+                const res = await api.updateAgent(tenantId, id, body);
+                setWorkspace((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        aiAgents: prev.aiAgents.map((a) => (a.id === id ? res.agent : a)),
+                      }
+                    : prev
+                );
+                showToast(lang === 'ar' ? 'تم حفظ إعدادات الوكيل.' : 'AI agent saved.');
+              }}
+              onDeleteAgent={async (id) => {
+                await api.deleteAgent(tenantId, id);
+                setWorkspace((prev) =>
+                  prev
+                    ? { ...prev, aiAgents: prev.aiAgents.filter((a) => a.id !== id) }
+                    : prev
+                );
+                showToast(lang === 'ar' ? 'تم حذف الوكيل.' : 'AI agent deleted.');
+              }}
+              onCreateDoc={async (body) => {
+                const res = await api.createKnowledgeDoc(tenantId, body);
+                setWorkspace((prev) =>
+                  prev ? { ...prev, knowledgeDocs: [res.doc, ...prev.knowledgeDocs] } : prev
+                );
+                showToast(
+                  lang === 'ar'
+                    ? `تم إضافة المستند "${res.doc.name}".`
+                    : `Indexed "${res.doc.name}".`
+                );
+              }}
+              onDeleteDoc={async (id) => {
+                await api.deleteKnowledgeDoc(tenantId, id);
+                setWorkspace((prev) =>
+                  prev
+                    ? { ...prev, knowledgeDocs: prev.knowledgeDocs.filter((d) => d.id !== id) }
+                    : prev
+                );
+                showToast(lang === 'ar' ? 'تم حذف المستند.' : 'Knowledge document removed.');
+              }}
+              onDeleteUser={async (id) => {
+                try {
+                  const removed = workspace.users.find((u) => u.id === id);
+                  await api.deleteUser(tenantId, id);
+                  setWorkspace((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          users: prev.users.filter((u) => u.id !== id),
+                          accountAdmins: removed
+                            ? (prev.accountAdmins || []).filter(
+                                (a) =>
+                                  !(
+                                    a.scopeType === 'business' &&
+                                    a.scopeId === tenantId &&
+                                    a.email.toLowerCase() === removed.email.toLowerCase()
+                                  )
+                              )
+                            : prev.accountAdmins,
+                        }
+                      : prev
+                  );
+                  showToast(lang === 'ar' ? 'تم حذف المستخدم بنجاح.' : 'User removed successfully.');
+                } catch (err) {
+                  showToast(
+                    err instanceof Error
+                      ? err.message
+                      : lang === 'ar'
+                        ? 'تعذر حذف المستخدم.'
+                        : 'Failed to remove user.',
+                    'err'
+                  );
+                  throw err;
+                }
+              }}
+            />
+          )}
+
+          {effectivePage === 'business_build' && !isBusinessUser && (
+            <BusinessBuildPage
+              tenant={workspace.tenant}
+              subOwners={workspace.subOwners || []}
+              accountAdmins={workspace.accountAdmins || []}
+              session={workspace.session}
+              activeActor={activeActor}
+              lang={lang}
+              onSaveBuild={async (body) => {
+                const res = await api.updateBusinessBuild(tenantId, body);
+                setWorkspace((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        tenant: res.tenant,
+                        tenants: prev.tenants.map((t) => (t.id === res.tenant.id ? res.tenant : t)),
+                      }
+                    : prev
+                );
+                showToast(
+                  lang === 'ar'
+                    ? `تم حفظ بناء وتصميم شركة "${res.tenant.name}".`
+                    : `Saved build & branding for "${res.tenant.name}".`
+                );
+              }}
+              onOpenWhatsAppSettings={() => {
+                setPrevNonSettingsPage('business_build');
+                setSettingsInitialTab('whatsapp');
+                setActivePage('settings');
+              }}
+              onCreateBusinessUser={async (body) => {
+                const res = await api.createAdmin(tenantId, {
+                  scopeType: 'business',
+                  scopeId: tenantId,
+                  ...body,
+                  createdByName: activeActor.name,
+                });
+                setWorkspace((prev) =>
+                  prev
+                    ? { ...prev, accountAdmins: [res.admin, ...(prev.accountAdmins || [])] }
+                    : prev
+                );
+                showToast(
+                  lang === 'ar'
+                    ? `تم إضافة مستخدم البيزنس "${res.admin.name}".`
+                    : `Added business user "${res.admin.name}".`
+                );
+              }}
+              onDeleteAdmin={async (id) => {
+                try {
+                  const removed = (workspace.accountAdmins || []).find((a) => a.id === id);
+                  await api.deleteAdmin(tenantId, id);
+                  setWorkspace((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          accountAdmins: (prev.accountAdmins || []).filter((a) => a.id !== id),
+                          users: removed
+                            ? prev.users.filter(
+                                (u) => u.email.toLowerCase() !== removed.email.toLowerCase()
+                              )
+                            : prev.users,
+                        }
+                      : prev
+                  );
+                  showToast(lang === 'ar' ? 'تم حذف المستخدم.' : 'User removed.');
+                } catch (err) {
+                  showToast(
+                    err instanceof Error
+                      ? err.message
+                      : lang === 'ar'
+                        ? 'تعذر حذف المستخدم.'
+                        : 'Failed to remove user.',
+                    'err'
+                  );
+                }
+              }}
+              onSwitchActor={handleSwitchActor}
+              onToast={showToast}
+            />
+          )}
+
+          {effectivePage === 'hierarchy' && !isBusinessUser && (
+            <HierarchyPage
+              activeActor={activeActor}
+              ownerProfile={workspace.ownerProfile}
+              subOwners={workspace.subOwners || []}
+              accountAdmins={workspace.accountAdmins || []}
+              tenants={workspace.tenants}
+              lang={lang}
+              onClaimOwnerPhone={async (phone) => {
+                const res = await api.claimOwnerPhone(tenantId, phone);
+                setWorkspace((prev) => (prev ? { ...prev, ownerProfile: res.ownerProfile } : prev));
+                showToast(
+                  lang === 'ar'
+                    ? 'تم تسجيل وقفل رقم هاتف الأونر بنجاح.'
+                    : 'Owner recovery phone registered and locked.'
+                );
+              }}
+              onRequestOwnerChange={async (targetField, newValue) => {
+                const res = await api.requestOwnerChange(tenantId, targetField, newValue);
+                setWorkspace((prev) => (prev ? { ...prev, ownerProfile: res.ownerProfile } : prev));
+                return {
+                  verifyVia: res.verifyVia,
+                  deliveryTarget: res.deliveryTarget,
+                  previewCode: res.previewCode || '',
+                };
+              }}
+              onConfirmOwnerChange={async (code) => {
+                const res = await api.confirmOwnerChange(tenantId, code);
+                setWorkspace((prev) => (prev ? { ...prev, ownerProfile: res.ownerProfile } : prev));
+                showToast(
+                  lang === 'ar'
+                    ? 'تم التحقق من الـ Authority Code وتحديث بيانات الأونر.'
+                    : 'Authority Code verified. Owner credential updated.'
+                );
+              }}
+              onCreateSubOwner={async (body) => {
+                const res = await api.createSubOwner(tenantId, body);
+                setWorkspace((prev) =>
+                  prev ? { ...prev, subOwners: [...(prev.subOwners || []), res.subOwner] } : prev
+                );
+                showToast(
+                  lang === 'ar'
+                    ? `تم إضافة السب أونر "${res.subOwner.name}".`
+                    : `Created sub-owner "${res.subOwner.name}".`
+                );
+              }}
+              onUpdateSubOwner={async (id, body) => {
+                const res = await api.updateSubOwner(tenantId, id, body);
+                setWorkspace((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        subOwners: (prev.subOwners || []).map((s) => (s.id === id ? res.subOwner : s)),
+                      }
+                    : prev
+                );
+                showToast(
+                  lang === 'ar' ? 'تم تحديث بيانات وصلاحيات السب أونر.' : 'Sub-owner updated.'
+                );
+              }}
+              onDeleteSubOwner={async (id) => {
+                try {
+                  await api.deleteSubOwner(tenantId, id);
+                  await loadData(tenantId);
+                  showToast(
+                    lang === 'ar'
+                      ? 'تم حذف السب أونر ونقل شركاته مباشرة تحت الأونر.'
+                      : 'Sub-owner removed; child businesses moved under Owner.'
+                  );
+                } catch (err) {
+                  showToast(
+                    err instanceof Error
+                      ? err.message
+                      : lang === 'ar'
+                        ? 'تعذر حذف السب أونر.'
+                        : 'Failed to remove sub-owner.',
+                    'err'
+                  );
+                }
+              }}
+              onCreateAdmin={async (body) => {
+                const res = await api.createAdmin(tenantId, {
+                  ...body,
+                  createdByName: activeActor.name,
+                });
+                setWorkspace((prev) =>
+                  prev
+                    ? { ...prev, accountAdmins: [res.admin, ...(prev.accountAdmins || [])] }
+                    : prev
+                );
+                showToast(
+                  lang === 'ar'
+                    ? `تم إضافة الأدمن المساعد "${res.admin.name}".`
+                    : `Added assistant admin "${res.admin.name}".`
+                );
+              }}
+              onToggleAdminStatus={async (admin) => {
+                const res = await api.updateAdmin(tenantId, admin.id, {
+                  status: admin.status === 'active' ? 'suspended' : 'active',
+                });
+                setWorkspace((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        accountAdmins: (prev.accountAdmins || []).map((a) =>
+                          a.id === admin.id ? res.admin : a
+                        ),
+                      }
+                    : prev
+                );
+              }}
+              onDeleteAdmin={async (id) => {
+                try {
+                  const removed = (workspace.accountAdmins || []).find((a) => a.id === id);
+                  await api.deleteAdmin(tenantId, id);
+                  setWorkspace((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          accountAdmins: (prev.accountAdmins || []).filter((a) => a.id !== id),
+                          users:
+                            removed && removed.scopeType === 'business'
+                              ? prev.users.filter(
+                                  (u) => u.email.toLowerCase() !== removed.email.toLowerCase()
+                                )
+                              : prev.users,
+                        }
+                      : prev
+                  );
+                  showToast(lang === 'ar' ? 'تم حذف الأدمن.' : 'Admin removed.');
+                } catch (err) {
+                  showToast(
+                    err instanceof Error
+                      ? err.message
+                      : lang === 'ar'
+                        ? 'تعذر حذف الأدمن.'
+                        : 'Failed to remove admin.',
+                    'err'
+                  );
+                }
+              }}
+              onOpenBusinessBuild={async (bizId) => {
+                await handleSelectTenant(bizId);
+                setActivePage('business_build');
+              }}
+              onOpenBusinessTeam={async (bizId) => {
+                await handleSelectTenant(bizId);
+                setPrevNonSettingsPage('hierarchy');
+                setSettingsInitialTab('team');
+                setActivePage('settings');
+              }}
+              onCreateBusiness={async (body) => {
+                const res = await api.createTenant(tenantId, body);
+                setWorkspace((prev) =>
+                  prev ? { ...prev, tenants: [...prev.tenants, res.tenant] } : prev
+                );
+                showToast(
+                  lang === 'ar'
+                    ? `تم إنشاء شركة "${res.tenant.name}".`
+                    : `Created business "${res.tenant.name}".`
+                );
+              }}
+              onSwitchActor={handleSwitchActor}
+              onToast={showToast}
+            />
+          )}
+
+          {effectivePage === 'subscription' && !isBusinessUser && (
+            <SubscriptionPage
+              subOwner={
+                activeActor.subOwnerId
+                  ? (workspace.subOwners || []).find((s) => s.id === activeActor.subOwnerId) || null
+                  : null
+              }
+              childBusinesses={workspace.tenants.filter(
+                (t) => activeActor.subOwnerId && t.subOwnerId === activeActor.subOwnerId
+              )}
+              subAdmins={(workspace.accountAdmins || []).filter(
+                (a) => a.scopeType === 'sub_owner' && a.scopeId === activeActor.subOwnerId
+              )}
+              currentUserEmail={activeActor.email}
+              canDeleteSubAdmins={
+                activeActor.role === 'owner' ||
+                activeActor.role === 'owner_admin' ||
+                activeActor.role === 'sub_owner'
+              }
+              lang={lang}
+              onCreateSubAdmin={async (body) => {
+                if (!activeActor.subOwnerId) return;
+                const res = await api.createAdmin(tenantId, {
+                  scopeType: 'sub_owner',
+                  scopeId: activeActor.subOwnerId,
+                  ...body,
+                  title: 'Sub-Owner Assistant Admin',
+                  createdByName: activeActor.name,
+                });
+                setWorkspace((prev) =>
+                  prev
+                    ? { ...prev, accountAdmins: [res.admin, ...(prev.accountAdmins || [])] }
+                    : prev
+                );
+                showToast(
+                  lang === 'ar'
+                    ? `تم إضافة الأدمن المساعد "${res.admin.name}".`
+                    : `Added assistant admin "${res.admin.name}".`
+                );
+              }}
+              onDeleteAdmin={async (id) => {
+                try {
+                  await api.deleteAdmin(tenantId, id);
+                  setWorkspace((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          accountAdmins: (prev.accountAdmins || []).filter((a) => a.id !== id),
+                        }
+                      : prev
+                  );
+                  showToast(lang === 'ar' ? 'تم حذف الأدمن.' : 'Admin removed.');
+                } catch (err) {
+                  showToast(
+                    err instanceof Error
+                      ? err.message
+                      : lang === 'ar'
+                        ? 'تعذر حذف الأدمن.'
+                        : 'Failed to remove admin.',
+                    'err'
+                  );
+                }
+              }}
+            />
+          )}
+
+          {effectivePage === 'ux_settings' && (
+            <UXSettingsPage
+              prefs={uxPrefs}
+              theme={theme}
+              lang={lang}
+              userEmail={activeActor.email}
+              tenantName={workspace.tenant.name}
+              session={workspace.session}
+              onUpdatePrefs={setUxPrefs}
+              onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
+              onSetLang={setLang}
+              onToast={showToast}
+            />
+          )}
+        </main>
+      </div>
+
+      {/* Toast Notification */}
+      {toast && (
+        <div
+          role="status"
+          className="fixed bottom-5 end-5 z-50 px-4 py-2.5 rounded-lg text-xs font-medium border shadow-sm max-w-sm"
+          style={{
+            backgroundColor: toast.tone === 'err' ? 'var(--ar-danger-soft)' : 'var(--ar-surface)',
+            borderColor: toast.tone === 'err' ? 'var(--ar-danger)' : 'var(--ar-border)',
+            color: toast.tone === 'err' ? 'var(--ar-danger)' : 'var(--ar-text)',
+          }}
+        >
+          {toast.msg}
+        </div>
+      )}
+    </div>
+  );
+}

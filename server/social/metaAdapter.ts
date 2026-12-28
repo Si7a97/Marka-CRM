@@ -1,0 +1,632 @@
+import crypto from 'node:crypto';
+import { getMetaConfig, META_GRAPH_BASE } from './socialConfig.ts';
+
+/**
+ * Official Meta Graph API adapter for Facebook Pages & Instagram Professional accounts.
+ *
+ * Documentation references:
+ * - Pages API:           https://developers.facebook.com/docs/pages-api
+ * - Messenger Platform:  https://developers.facebook.com/docs/messenger-platform
+ * - Instagram Platform:  https://developers.facebook.com/docs/instagram-platform
+ * - Webhooks security:   https://developers.facebook.com/docs/graph-api/webhooks/getting-started
+ */
+
+export class MetaApiError extends Error {
+  status: number;
+  code?: number;
+  subcode?: number;
+
+  constructor(message: string, status: number, code?: number, subcode?: number) {
+    super(message);
+    this.name = 'MetaApiError';
+    this.status = status;
+    this.code = code;
+    this.subcode = subcode;
+  }
+}
+
+export interface DiscoveredInstagramAccount {
+  id: string;
+  username?: string;
+  name?: string;
+  profilePictureUrl?: string;
+}
+
+export interface DiscoveredFacebookPage {
+  id: string;
+  name: string;
+  username?: string;
+  accessToken: string;
+  avatarUrl?: string;
+  tasks: string[];
+  instagramBusinessAccount?: DiscoveredInstagramAccount;
+}
+
+async function metaFetchJson<T>(
+  url: string,
+  init?: RequestInit,
+  fetchFn: typeof fetch = fetch
+): Promise<T> {
+  const res = await fetchFn(url, init);
+  const data = (await res.json().catch(() => ({}))) as T & {
+    error?: { message?: string; code?: number; error_subcode?: number };
+  };
+  if (!res.ok || data?.error) {
+    throw new MetaApiError(
+      data?.error?.message || `Meta Graph API error (HTTP ${res.status})`,
+      res.status,
+      data?.error?.code,
+      data?.error?.error_subcode
+    );
+  }
+  return data;
+}
+
+function graphUrl(path: string, params: Record<string, string | number | undefined>): string {
+  const version = getMetaConfig().graphVersion;
+  const cleanPath = path.startsWith('/') ? path : `/${path}`;
+  const url = new URL(`${META_GRAPH_BASE}/${version}${cleanPath}`);
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== '') url.searchParams.set(k, String(v));
+  }
+  return url.toString();
+}
+
+export async function fetchGrantedMetaPermissions(
+  userAccessToken: string,
+  fetchFn: typeof fetch = fetch
+): Promise<string[]> {
+  const url = graphUrl('/me/permissions', { access_token: userAccessToken });
+  const data = await metaFetchJson<{ data?: Array<{ permission: string; status: string }> }>(
+    url,
+    { method: 'GET' },
+    fetchFn
+  );
+  return (data.data || []).filter((p) => p.status === 'granted').map((p) => p.permission);
+}
+
+export async function discoverFacebookPages(
+  userAccessToken: string,
+  fetchFn: typeof fetch = fetch
+): Promise<DiscoveredFacebookPage[]> {
+  const url = graphUrl('/me/accounts', {
+    fields:
+      'id,name,username,access_token,picture{url},tasks,instagram_business_account{id,username,name,profile_picture_url}',
+    limit: 100,
+    access_token: userAccessToken,
+  });
+  const data = await metaFetchJson<{
+    data?: Array<{
+      id: string;
+      name: string;
+      username?: string;
+      access_token: string;
+      picture?: { data?: { url?: string } };
+      tasks?: string[];
+      instagram_business_account?: {
+        id: string;
+        username?: string;
+        name?: string;
+        profile_picture_url?: string;
+      };
+    }>;
+  }>(url, { method: 'GET' }, fetchFn);
+
+  return (data.data || [])
+    .filter((p) => p.id && p.access_token)
+    .map((p) => ({
+      id: p.id,
+      name: p.name || `Page ${p.id}`,
+      username: p.username,
+      accessToken: p.access_token,
+      avatarUrl: p.picture?.data?.url,
+      tasks: Array.isArray(p.tasks) ? p.tasks : [],
+      instagramBusinessAccount: p.instagram_business_account?.id
+        ? {
+            id: p.instagram_business_account.id,
+            username: p.instagram_business_account.username,
+            name: p.instagram_business_account.name,
+            profilePictureUrl: p.instagram_business_account.profile_picture_url,
+          }
+        : undefined,
+    }));
+}
+
+export async function verifyMetaTokenInfo(
+  accessToken: string,
+  nodeId: string,
+  fields = 'id,name,username',
+  fetchFn: typeof fetch = fetch
+): Promise<{ id: string; name?: string; username?: string }> {
+  const url = graphUrl(`/${encodeURIComponent(nodeId)}`, { fields, access_token: accessToken });
+  return metaFetchJson<{ id: string; name?: string; username?: string }>(url, { method: 'GET' }, fetchFn);
+}
+
+export async function subscribePageWebhooks(
+  pageId: string,
+  pageAccessToken: string,
+  fields: string[] = ['messages', 'messaging_postbacks', 'feed'],
+  fetchFn: typeof fetch = fetch
+): Promise<{ success: boolean }> {
+  const url = graphUrl(`/${encodeURIComponent(pageId)}/subscribed_apps`, {
+    access_token: pageAccessToken,
+    subscribed_fields: fields.join(','),
+  });
+  return metaFetchJson<{ success: boolean }>(url, { method: 'POST' }, fetchFn);
+}
+
+// ==================== MESSAGING (24-HOUR WINDOW) ====================
+
+export async function sendFacebookMessage(
+  pageAccessToken: string,
+  recipientPsid: string,
+  text: string,
+  fetchFn: typeof fetch = fetch
+): Promise<{ recipientId?: string; messageId?: string }> {
+  const url = graphUrl('/me/messages', { access_token: pageAccessToken });
+  const data = await metaFetchJson<{ recipient_id?: string; message_id?: string }>(
+    url,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        recipient: { id: recipientPsid },
+        messaging_type: 'RESPONSE',
+        message: { text },
+      }),
+    },
+    fetchFn
+  );
+  return { recipientId: data.recipient_id, messageId: data.message_id };
+}
+
+export async function sendInstagramMessage(
+  pageAccessToken: string,
+  igAccountId: string,
+  recipientIgsid: string,
+  text: string,
+  fetchFn: typeof fetch = fetch
+): Promise<{ recipientId?: string; messageId?: string }> {
+  const url = graphUrl(`/${encodeURIComponent(igAccountId)}/messages`, { access_token: pageAccessToken });
+  const data = await metaFetchJson<{ recipient_id?: string; message_id?: string }>(
+    url,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        recipient: { id: recipientIgsid },
+        message: { text },
+      }),
+    },
+    fetchFn
+  );
+  return { recipientId: data.recipient_id, messageId: data.message_id };
+}
+
+// ==================== PUBLISHING & CONTENT ====================
+
+export interface SocialPostSummary {
+  id: string;
+  caption?: string;
+  mediaUrl?: string;
+  permalink?: string;
+  mediaType?: string;
+  createdAt?: string;
+  likeCount?: number;
+  commentCount?: number;
+}
+
+export async function listFacebookPagePosts(
+  pageId: string,
+  pageAccessToken: string,
+  limit = 15,
+  fetchFn: typeof fetch = fetch
+): Promise<SocialPostSummary[]> {
+  const url = graphUrl(`/${encodeURIComponent(pageId)}/posts`, {
+    fields: 'id,message,created_time,permalink_url,full_picture',
+    limit,
+    access_token: pageAccessToken,
+  });
+  const data = await metaFetchJson<{
+    data?: Array<{
+      id: string;
+      message?: string;
+      created_time?: string;
+      permalink_url?: string;
+      full_picture?: string;
+    }>;
+  }>(url, { method: 'GET' }, fetchFn);
+
+  return (data.data || []).map((p) => ({
+    id: p.id,
+    caption: p.message,
+    mediaUrl: p.full_picture,
+    permalink: p.permalink_url,
+    mediaType: p.full_picture ? 'IMAGE' : 'TEXT',
+    createdAt: p.created_time,
+  }));
+}
+
+export async function publishFacebookPagePost(
+  pageId: string,
+  pageAccessToken: string,
+  input: { message?: string; imageUrl?: string; link?: string },
+  fetchFn: typeof fetch = fetch
+): Promise<{ id: string }> {
+  if (input.imageUrl) {
+    const url = graphUrl(`/${encodeURIComponent(pageId)}/photos`, { access_token: pageAccessToken });
+    const data = await metaFetchJson<{ id: string; post_id?: string }>(
+      url,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          url: input.imageUrl,
+          caption: input.message || '',
+        }),
+      },
+      fetchFn
+    );
+    return { id: data.post_id || data.id };
+  }
+  const url = graphUrl(`/${encodeURIComponent(pageId)}/feed`, { access_token: pageAccessToken });
+  return metaFetchJson<{ id: string }>(
+    url,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message: input.message || '',
+        ...(input.link ? { link: input.link } : {}),
+      }),
+    },
+    fetchFn
+  );
+}
+
+export async function listInstagramMedia(
+  igAccountId: string,
+  pageAccessToken: string,
+  limit = 15,
+  fetchFn: typeof fetch = fetch
+): Promise<SocialPostSummary[]> {
+  const url = graphUrl(`/${encodeURIComponent(igAccountId)}/media`, {
+    fields: 'id,caption,media_type,media_url,thumbnail_url,permalink,timestamp,like_count,comments_count',
+    limit,
+    access_token: pageAccessToken,
+  });
+  const data = await metaFetchJson<{
+    data?: Array<{
+      id: string;
+      caption?: string;
+      media_type?: string;
+      media_url?: string;
+      thumbnail_url?: string;
+      permalink?: string;
+      timestamp?: string;
+      like_count?: number;
+      comments_count?: number;
+    }>;
+  }>(url, { method: 'GET' }, fetchFn);
+
+  return (data.data || []).map((m) => ({
+    id: m.id,
+    caption: m.caption,
+    mediaUrl: m.thumbnail_url || m.media_url,
+    permalink: m.permalink,
+    mediaType: m.media_type,
+    createdAt: m.timestamp,
+    likeCount: m.like_count,
+    commentCount: m.comments_count,
+  }));
+}
+
+/** Official two-step Instagram Content Publishing API: container → media_publish. */
+export async function publishInstagramMedia(
+  igAccountId: string,
+  pageAccessToken: string,
+  input: { imageUrl: string; caption?: string },
+  fetchFn: typeof fetch = fetch
+): Promise<{ id: string; containerId: string }> {
+  const containerUrl = graphUrl(`/${encodeURIComponent(igAccountId)}/media`, { access_token: pageAccessToken });
+  const container = await metaFetchJson<{ id: string }>(
+    containerUrl,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        image_url: input.imageUrl,
+        caption: input.caption || '',
+      }),
+    },
+    fetchFn
+  );
+
+  const publishUrl = graphUrl(`/${encodeURIComponent(igAccountId)}/media_publish`, {
+    access_token: pageAccessToken,
+  });
+  const published = await metaFetchJson<{ id: string }>(
+    publishUrl,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ creation_id: container.id }),
+    },
+    fetchFn
+  );
+
+  return { id: published.id, containerId: container.id };
+}
+
+// ==================== COMMENTS & REPLIES ====================
+
+export interface SocialCommentSummary {
+  id: string;
+  objectId: string;
+  authorName?: string;
+  authorId?: string;
+  text: string;
+  createdAt?: string;
+}
+
+export async function listMetaComments(
+  objectId: string,
+  pageAccessToken: string,
+  platform: 'facebook' | 'instagram',
+  limit = 25,
+  fetchFn: typeof fetch = fetch
+): Promise<SocialCommentSummary[]> {
+  const fields = platform === 'facebook' ? 'id,message,created_time,from{id,name}' : 'id,text,timestamp,username,from{id,username}';
+  const url = graphUrl(`/${encodeURIComponent(objectId)}/comments`, {
+    fields,
+    limit,
+    access_token: pageAccessToken,
+  });
+  const data = await metaFetchJson<{
+    data?: Array<{
+      id: string;
+      message?: string;
+      text?: string;
+      created_time?: string;
+      timestamp?: string;
+      username?: string;
+      from?: { id?: string; name?: string; username?: string };
+    }>;
+  }>(url, { method: 'GET' }, fetchFn);
+
+  return (data.data || []).map((c) => ({
+    id: c.id,
+    objectId,
+    authorId: c.from?.id,
+    authorName: c.from?.name || c.from?.username || c.username,
+    text: c.message || c.text || '',
+    createdAt: c.created_time || c.timestamp,
+  }));
+}
+
+export async function replyToMetaComment(
+  commentId: string,
+  pageAccessToken: string,
+  platform: 'facebook' | 'instagram',
+  message: string,
+  fetchFn: typeof fetch = fetch
+): Promise<{ id: string }> {
+  if (platform === 'instagram') {
+    const url = graphUrl(`/${encodeURIComponent(commentId)}/replies`, { access_token: pageAccessToken });
+    return metaFetchJson<{ id: string }>(
+      url,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message }),
+      },
+      fetchFn
+    );
+  }
+  const url = graphUrl(`/${encodeURIComponent(commentId)}/comments`, { access_token: pageAccessToken });
+  return metaFetchJson<{ id: string }>(
+    url,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message }),
+    },
+    fetchFn
+  );
+}
+
+// ==================== INSIGHTS ====================
+
+export interface SocialInsightMetric {
+  name: string;
+  title?: string;
+  period?: string;
+  value: number | string | null;
+}
+
+export async function getMetaInsights(
+  nodeId: string,
+  pageAccessToken: string,
+  platform: 'facebook' | 'instagram',
+  fetchFn: typeof fetch = fetch
+): Promise<SocialInsightMetric[]> {
+  const metric =
+    platform === 'facebook'
+      ? 'page_impressions_unique,page_post_engagements,page_fans'
+      : 'impressions,reach,profile_views';
+  const period = platform === 'facebook' ? 'day' : 'day';
+  const url = graphUrl(`/${encodeURIComponent(nodeId)}/insights`, {
+    metric,
+    period,
+    access_token: pageAccessToken,
+  });
+  const data = await metaFetchJson<{
+    data?: Array<{
+      name: string;
+      title?: string;
+      period?: string;
+      values?: Array<{ value?: number | string | Record<string, unknown> }>;
+    }>;
+  }>(url, { method: 'GET' }, fetchFn);
+
+  return (data.data || []).map((m) => {
+    const latest = m.values?.[m.values.length - 1]?.value;
+    const normalized =
+      typeof latest === 'number' || typeof latest === 'string'
+        ? latest
+        : latest && typeof latest === 'object'
+          ? JSON.stringify(latest)
+          : null;
+    return {
+      name: m.name,
+      title: m.title,
+      period: m.period,
+      value: normalized,
+    };
+  });
+}
+
+// ==================== WEBHOOK SIGNATURE & PARSING ====================
+
+/**
+ * Constant-time HMAC-SHA256 verification of Meta's X-Hub-Signature-256 header.
+ * Returns false if rawBody, signature header, or appSecret is missing or invalid.
+ */
+export function verifyMetaWebhookSignature(
+  rawBody: Buffer | string,
+  signatureHeader: string | undefined,
+  appSecret: string | undefined
+): boolean {
+  if (!signatureHeader || !appSecret) return false;
+  if (!signatureHeader.startsWith('sha256=')) return false;
+  const providedHex = signatureHeader.slice('sha256='.length).trim();
+  if (!/^[0-9a-fA-F]{64}$/.test(providedHex)) return false;
+
+  const expectedBuf = crypto.createHmac('sha256', appSecret).update(rawBody).digest();
+  const providedBuf = Buffer.from(providedHex, 'hex');
+  return expectedBuf.length === providedBuf.length && crypto.timingSafeEqual(expectedBuf, providedBuf);
+}
+
+export interface ParsedMetaWebhookEvent {
+  platform: 'facebook' | 'instagram';
+  kind: 'message' | 'comment' | 'change';
+  providerAccountId: string;
+  providerEventId: string;
+  senderExternalId?: string;
+  senderName?: string;
+  recipientExternalId?: string;
+  text?: string;
+  mediaUrl?: string;
+  mediaType?: 'image' | 'video' | 'audio' | 'document';
+  timestamp: string;
+  isEcho?: boolean;
+  rawField?: string;
+}
+
+export function parseMetaWebhookPayload(payload: unknown): ParsedMetaWebhookEvent[] {
+  if (!payload || typeof payload !== 'object') return [];
+  const root = payload as {
+    object?: string;
+    entry?: Array<{
+      id?: string;
+      time?: number;
+      messaging?: Array<{
+        sender?: { id?: string };
+        recipient?: { id?: string };
+        timestamp?: number;
+        message?: {
+          mid?: string;
+          text?: string;
+          is_echo?: boolean;
+          attachments?: Array<{ type?: string; payload?: { url?: string } }>;
+        };
+      }>;
+      changes?: Array<{
+        field?: string;
+        value?: {
+          item?: string;
+          comment_id?: string;
+          post_id?: string;
+          media_id?: string;
+          id?: string;
+          message?: string;
+          text?: string;
+          from?: { id?: string; name?: string; username?: string };
+          created_time?: number;
+        };
+      }>;
+    }>;
+  };
+
+  const platform: 'facebook' | 'instagram' | null =
+    root.object === 'instagram' ? 'instagram' : root.object === 'page' ? 'facebook' : null;
+  if (!platform || !Array.isArray(root.entry)) return [];
+
+  const events: ParsedMetaWebhookEvent[] = [];
+
+  for (const entry of root.entry) {
+    const entryId = String(entry.id || '');
+    if (!entryId) continue;
+
+    if (Array.isArray(entry.messaging)) {
+      for (const m of entry.messaging) {
+        if (!m.message) continue;
+        const senderId = m.sender?.id || '';
+        const recipientId = m.recipient?.id || '';
+        const ts = m.timestamp ? new Date(m.timestamp).toISOString() : new Date().toISOString();
+        const mid = m.message.mid || `${entryId}:${senderId}:${m.timestamp || Date.now()}`;
+        const firstAtt = m.message.attachments?.[0];
+        let mediaType: ParsedMetaWebhookEvent['mediaType'];
+        if (firstAtt?.type === 'image') mediaType = 'image';
+        else if (firstAtt?.type === 'video') mediaType = 'video';
+        else if (firstAtt?.type === 'audio') mediaType = 'audio';
+        else if (firstAtt?.type === 'file') mediaType = 'document';
+
+        events.push({
+          platform,
+          kind: 'message',
+          providerAccountId: entryId,
+          providerEventId: `msg:${mid}`,
+          senderExternalId: senderId || undefined,
+          recipientExternalId: recipientId || undefined,
+          text: m.message.text || (firstAtt ? `[${firstAtt.type || 'attachment'}]` : ''),
+          mediaUrl: firstAtt?.payload?.url,
+          mediaType,
+          timestamp: ts,
+          isEcho: Boolean(m.message.is_echo),
+        });
+      }
+    }
+
+    if (Array.isArray(entry.changes)) {
+      for (const ch of entry.changes) {
+        const val = ch.value || {};
+        const field = ch.field || 'change';
+        const isComment = field === 'comments' || val.item === 'comment';
+        const evId =
+          val.comment_id ||
+          val.id ||
+          val.post_id ||
+          val.media_id ||
+          crypto
+            .createHash('sha256')
+            .update(`${entryId}:${field}:${JSON.stringify(val)}`)
+            .digest('hex')
+            .slice(0, 24);
+        events.push({
+          platform,
+          kind: isComment ? 'comment' : 'change',
+          providerAccountId: entryId,
+          providerEventId: `${field}:${evId}`,
+          senderExternalId: val.from?.id,
+          senderName: val.from?.name || val.from?.username,
+          text: val.message || val.text,
+          timestamp: val.created_time ? new Date(val.created_time * 1000).toISOString() : new Date().toISOString(),
+          rawField: field,
+        });
+      }
+    }
+  }
+
+  return events;
+}

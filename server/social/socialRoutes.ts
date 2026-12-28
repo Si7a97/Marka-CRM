@@ -1,0 +1,1745 @@
+import crypto from 'node:crypto';
+import express, { type Express, type Request, type Response } from 'express';
+import { hasPermission, type AuthService } from '../auth.ts';
+import { publishRealtimeEvent } from '../realtime.ts';
+import type {
+  AppStoreData,
+  CommunicationPlatform,
+  Contact,
+  ContactCommunicationIdentity,
+  Conversation,
+  Message,
+  MessageSourceMetadata,
+  SocialOverviewPayload,
+  SocialPermissionGrant,
+  SocialPlatform,
+  SocialPlatformInfo,
+} from '../../src/types.ts';
+import {
+  PLATFORM_DESCRIPTIONS,
+  PLATFORM_LABELS,
+  SOCIAL_CAPABILITIES,
+  SOCIAL_SCOPES,
+} from './socialCatalog.ts';
+import {
+  buildSocialWebhookBaseUrl,
+  getMetaConfig,
+  getMissingConfig,
+  getTikTokConfig,
+  isMetaConfigured,
+  isSocialEncryptionConfigured,
+  isSocialPlatformConfigured,
+  isTikTokConfigured,
+} from './socialConfig.ts';
+import {
+  buildMetaAuthorizeUrl,
+  buildTikTokAuthorizeUrl,
+  consumeSocialOAuthState,
+  createSocialOAuthState,
+  exchangeMetaCodeForLongLivedToken,
+  exchangeTikTokCodeForTokens,
+  parseCookieHeader,
+  refreshTikTokAccessToken,
+  renderSocialOAuthCallbackHtml,
+  SOCIAL_OAUTH_NONCE_COOKIE,
+} from './socialOAuth.ts';
+import {
+  discoverFacebookPages,
+  fetchGrantedMetaPermissions,
+  getMetaInsights,
+  listFacebookPagePosts,
+  listInstagramMedia,
+  listMetaComments,
+  MetaApiError,
+  parseMetaWebhookPayload,
+  publishFacebookPagePost,
+  publishInstagramMedia,
+  replyToMetaComment,
+  sendFacebookMessage,
+  sendInstagramMessage,
+  subscribePageWebhooks,
+  verifyMetaTokenInfo,
+  verifyMetaWebhookSignature,
+} from './metaAdapter.ts';
+import {
+  getTikTokUserInfo,
+  initTikTokVideoPublish,
+  listTikTokVideos,
+  TikTokApiError,
+  verifyTikTokWebhookSignature,
+} from './tiktokAdapter.ts';
+import {
+  decryptSocialToken,
+  encryptSocialToken,
+  findContactIdentityByExternal,
+  findSocialAccountById,
+  findSocialAccountByProvider,
+  findSocialAccountsByProvider,
+  getMessageSourcesForConversation,
+  listContactIdentities,
+  listSocialAccounts,
+  listSyncLogs,
+  listWebhookEvents,
+  markSocialAccountDisconnected,
+  markWebhookEventProcessed,
+  isWebhookEventProcessed,
+  pushSyncLog,
+  reassignContactIdentities,
+  reassignMessageSourcesConversation,
+  recordWebhookEvent,
+  removeContactIdentity,
+  saveSocialAccount,
+  setMessageSource,
+  setSocialAccountStatus,
+  toPublicSocialAccount,
+  touchSocialAccountSync,
+  updateSocialAccountTokens,
+  upsertContactIdentity,
+  type SocialAccountRecord,
+} from './socialStore.ts';
+
+export interface SocialRouteDeps {
+  authService: AuthService;
+  storeGetter: () => AppStoreData;
+  storeSaver: () => void;
+  auditLogger: (
+    tenantId: string,
+    userName: string,
+    action: string,
+    entityType: string,
+    entityId: string
+  ) => unknown;
+  fetchFn?: typeof fetch;
+}
+
+const VALID_PLATFORMS: ReadonlySet<string> = new Set<SocialPlatform>(['facebook', 'instagram', 'tiktok']);
+const VALID_COMM_PLATFORMS: ReadonlySet<string> = new Set<CommunicationPlatform>([
+  'whatsapp',
+  'facebook',
+  'instagram',
+  'tiktok',
+]);
+
+function isSocialPlatform(val: string): val is SocialPlatform {
+  return VALID_PLATFORMS.has(val);
+}
+
+function isCommunicationPlatform(val: string): val is CommunicationPlatform {
+  return VALID_COMM_PLATFORMS.has(val);
+}
+
+function inferConversationPlatform(
+  conv: Conversation,
+  messageSources: Record<string, MessageSourceMetadata>
+): CommunicationPlatform {
+  if (conv.platform && isCommunicationPlatform(conv.platform)) {
+    return conv.platform;
+  }
+  const ext = String(conv.externalChatId || '');
+  if (ext.startsWith('facebook:')) return 'facebook';
+  if (ext.startsWith('instagram:')) return 'instagram';
+  if (ext.startsWith('tiktok:')) return 'tiktok';
+  const firstSource = Object.values(messageSources)[0];
+  if (firstSource?.platform && isCommunicationPlatform(firstSource.platform)) {
+    return firstSource.platform;
+  }
+  return 'whatsapp';
+}
+
+function isValidPublicHttpsUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '0.0.0.0' ||
+      host === '::1' ||
+      host === '169.254.169.254' ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function buildPermissionGrants(platform: SocialPlatform, grantedScopes: string[]): SocialPermissionGrant[] {
+  const grantedSet = new Set(grantedScopes.map((s) => s.trim()).filter(Boolean));
+  const now = new Date().toISOString();
+  return SOCIAL_SCOPES[platform].map((def) => ({
+    scope: def.scope,
+    label: def.label,
+    granted: grantedSet.has(def.scope),
+    ...(grantedSet.has(def.scope) ? { grantedAt: now } : {}),
+  }));
+}
+
+function hasGrantedScope(account: SocialAccountRecord, scope: string): boolean {
+  return account.permissions.some((p) => p.scope === scope && p.granted);
+}
+
+function getPlatformInfoList(): SocialPlatformInfo[] {
+  const metaCfg = getMetaConfig();
+  return (['facebook', 'instagram', 'tiktok'] as SocialPlatform[]).map((platform) => {
+    const scopes = SOCIAL_SCOPES[platform];
+    return {
+      platform,
+      label: PLATFORM_LABELS[platform],
+      description: PLATFORM_DESCRIPTIONS[platform],
+      configured: isSocialPlatformConfigured(platform),
+      missingConfig: getMissingConfig(platform),
+      scopes: scopes.map((s) => ({
+        scope: s.scope,
+        label: s.label,
+        required: s.required,
+        requirement: s.requirement,
+        requiresAppReview: s.requirement !== 'standard',
+      })),
+      capabilities: SOCIAL_CAPABILITIES[platform],
+      requiresAppReview: scopes.filter((s) => s.requirement !== 'standard').map((s) => s.scope),
+      webhookConfigured:
+        platform === 'tiktok'
+          ? Boolean(getTikTokConfig().clientSecret)
+          : Boolean(metaCfg.appSecret && metaCfg.webhookVerifyToken),
+    };
+  });
+}
+
+function buildEffectiveContactIdentities(
+  tenantId: string,
+  contact: Contact
+): ContactCommunicationIdentity[] {
+  const stored = listContactIdentities(tenantId, contact.id);
+  const result = [...stored];
+  const waExt = (contact.phone || contact.whatsappId || '').trim();
+  if (waExt && !result.some((i) => i.platform === 'whatsapp')) {
+    result.unshift({
+      id: `wa_implicit_${contact.id}`,
+      tenantId,
+      contactId: contact.id,
+      platform: 'whatsapp',
+      externalId: waExt,
+      displayName: contact.whatsappName || contact.name,
+      avatarUrl: contact.avatarUrl,
+      createdAt: contact.createdAt,
+      linkedBy: 'system',
+    });
+  }
+  return result;
+}
+
+function setNonceCookie(res: Response, nonce: string): void {
+  const parts = [
+    `${SOCIAL_OAUTH_NONCE_COOKIE}=${encodeURIComponent(nonce)}`,
+    'Path=/api/v1/social/oauth/callback',
+    'HttpOnly',
+    'Secure',
+    'SameSite=None',
+    'Max-Age=600',
+  ];
+  res.append('Set-Cookie', parts.join('; '));
+}
+
+function clearNonceCookie(res: Response): void {
+  res.append(
+    'Set-Cookie',
+    `${SOCIAL_OAUTH_NONCE_COOKIE}=; Path=/api/v1/social/oauth/callback; HttpOnly; Secure; SameSite=None; Max-Age=0`
+  );
+}
+
+function mapProviderErrorStatus(err: unknown): number {
+  if (err instanceof MetaApiError || err instanceof TikTokApiError) {
+    if (err.status === 401 || err.status === 403) return err.status;
+    if (err.status >= 400 && err.status < 500) return 400;
+  }
+  return 500;
+}
+
+function isTokenExpiredError(err: unknown): boolean {
+  if (err instanceof MetaApiError) {
+    return err.code === 190 || err.status === 401;
+  }
+  if (err instanceof TikTokApiError) {
+    return err.code === 'access_token_invalid' || err.status === 401;
+  }
+  return false;
+}
+
+export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void {
+  const { authService, storeGetter, storeSaver, auditLogger } = deps;
+  const fetchFn = deps.fetchFn ?? fetch;
+  const requireAuth = authService.requireAuth;
+
+  const requireSettingsView = (req: Request, res: Response, next: express.NextFunction) => {
+    if (!hasPermission(req.auth, 'settings:view') && !hasPermission(req.auth, 'settings:manage')) {
+      return res.status(403).json({ error: 'Forbidden: settings access required.' });
+    }
+    next();
+  };
+
+  const requireSettingsManage = (req: Request, res: Response, next: express.NextFunction) => {
+    if (!hasPermission(req.auth, 'settings:manage')) {
+      return res.status(403).json({ error: 'Forbidden: settings:manage permission required.' });
+    }
+    next();
+  };
+
+  // ==================== OVERVIEW & CONFIG ====================
+
+  app.get('/api/v1/social/overview', requireAuth, requireSettingsView, (req, res) => {
+    const auth = req.auth!;
+    const metaCfg = getMetaConfig();
+    const tiktokCfg = getTikTokConfig();
+    const payload: SocialOverviewPayload & {
+      callbackPaths: Record<SocialPlatform, string>;
+      redirectUris: Record<SocialPlatform, string>;
+      webhookUrls: { meta?: string; tiktok?: string };
+    } = {
+      platforms: getPlatformInfoList(),
+      accounts: listSocialAccounts(auth.tenantId).map(toPublicSocialAccount),
+      canManage: hasPermission(auth, 'settings:manage'),
+      encryptionConfigured: isSocialEncryptionConfigured(),
+      webhookBaseUrl: buildSocialWebhookBaseUrl(),
+      callbackPaths: {
+        facebook: '/api/v1/social/oauth/callback/facebook',
+        instagram: '/api/v1/social/oauth/callback/instagram',
+        tiktok: '/api/v1/social/oauth/callback/tiktok',
+      },
+      redirectUris: {
+        facebook: metaCfg.facebookRedirectUri,
+        instagram: metaCfg.instagramRedirectUri,
+        tiktok: tiktokCfg.redirectUri,
+      },
+      webhookUrls: {
+        meta: buildSocialWebhookBaseUrl() ? `${buildSocialWebhookBaseUrl()}/meta` : undefined,
+        tiktok: buildSocialWebhookBaseUrl() ? `${buildSocialWebhookBaseUrl()}/tiktok` : undefined,
+      },
+    };
+    res.json(payload);
+  });
+
+  // ==================== OAUTH START & CALLBACK ====================
+
+  const handleOAuthStart = (req: Request, res: Response) => {
+    const platform = String(req.params.platform || '').toLowerCase();
+    if (!isSocialPlatform(platform)) {
+      return res.status(400).json({ error: 'Unsupported social platform. Use facebook, instagram, or tiktok.' });
+    }
+    if (!isSocialEncryptionConfigured()) {
+      return res.status(400).json({
+        error:
+          'Social token encryption is not configured. Set SOCIAL_TOKEN_ENCRYPTION_KEY or WA_AUTH_ENCRYPTION_KEY on the server.',
+      });
+    }
+    if (!isSocialPlatformConfigured(platform)) {
+      const missing = getMissingConfig(platform);
+      return res.status(400).json({
+        error: `${PLATFORM_LABELS[platform]} OAuth is not configured on this server. Missing: ${missing.join(', ')}.`,
+        missingConfig: missing,
+      });
+    }
+
+    const auth = req.auth!;
+    const includeOptional = req.query.minimal !== 'true';
+    const { state, nonce, codeChallenge } = createSocialOAuthState({
+      tenantId: auth.tenantId,
+      userId: auth.id,
+      userName: auth.name,
+      platform,
+      usePkce: platform === 'tiktok',
+    });
+
+    const built =
+      platform === 'tiktok'
+        ? buildTikTokAuthorizeUrl(state, codeChallenge!, includeOptional)
+        : buildMetaAuthorizeUrl(platform, state, includeOptional);
+
+    if (!built.ok) {
+      return res.status(400).json({ error: built.error });
+    }
+
+    setNonceCookie(res, nonce);
+    res.json({
+      platform,
+      url: built.url,
+      redirectUri: built.redirectUri,
+    });
+  };
+
+  app.get('/api/v1/social/oauth/start/:platform', requireAuth, requireSettingsManage, handleOAuthStart);
+  app.post('/api/v1/social/oauth/start/:platform', requireAuth, requireSettingsManage, handleOAuthStart);
+
+  const handleOAuthCallback = async (req: Request, res: Response) => {
+    const platform = String(req.params.platform || '').toLowerCase();
+    if (!isSocialPlatform(platform)) {
+      return res.status(400).type('html').send(
+        renderSocialOAuthCallbackHtml({
+          ok: false,
+          platform: 'facebook',
+          error: 'Unsupported social platform.',
+        })
+      );
+    }
+
+    const cookieNonce = parseCookieHeader(req.headers.cookie, SOCIAL_OAUTH_NONCE_COOKIE);
+    clearNonceCookie(res);
+
+    const providerError = String(req.query.error_description || req.query.error || '').trim();
+    if (providerError) {
+      return res.status(400).type('html').send(
+        renderSocialOAuthCallbackHtml({
+          ok: false,
+          platform,
+          error: providerError,
+        })
+      );
+    }
+
+    const stateParam = typeof req.query.state === 'string' ? req.query.state : undefined;
+    const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
+
+    const verified = consumeSocialOAuthState(stateParam, platform, cookieNonce);
+    if (!verified.ok) {
+      return res.status(400).type('html').send(
+        renderSocialOAuthCallbackHtml({
+          ok: false,
+          platform,
+          error: verified.error,
+        })
+      );
+    }
+    if (!code) {
+      return res.status(400).type('html').send(
+        renderSocialOAuthCallbackHtml({
+          ok: false,
+          platform,
+          error: 'Missing authorization code from provider.',
+        })
+      );
+    }
+
+    const { tenantId, userName } = verified.payload;
+
+    try {
+      if (!isSocialEncryptionConfigured()) {
+        throw new Error('Social token encryption key is not configured on the server.');
+      }
+
+      if (platform === 'facebook' || platform === 'instagram') {
+        const cfg = getMetaConfig();
+        const redirectUri = platform === 'facebook' ? cfg.facebookRedirectUri : cfg.instagramRedirectUri;
+        const token = await exchangeMetaCodeForLongLivedToken(code, redirectUri, fetchFn);
+        const grantedScopes = await fetchGrantedMetaPermissions(token.accessToken, fetchFn).catch(() => [] as string[]);
+        const pages = await discoverFacebookPages(token.accessToken, fetchFn);
+        const userTokenEnc = encryptSocialToken(token.accessToken);
+        let connectedCount = 0;
+
+        for (const page of pages) {
+          const pageTokenEnc = encryptSocialToken(page.accessToken);
+          const now = new Date().toISOString();
+
+          if (platform === 'facebook') {
+            const existing = findSocialAccountByProvider('facebook', page.id);
+            const id =
+              existing && existing.tenantId === tenantId
+                ? existing.id
+                : `soc_fb_${crypto.createHash('sha256').update(`${tenantId}:${page.id}`).digest('hex').slice(0, 12)}`;
+            const record: SocialAccountRecord = {
+              id,
+              tenantId,
+              platform: 'facebook',
+              providerAccountId: page.id,
+              accountName: page.name,
+              username: page.username,
+              accountType: 'facebook_page',
+              avatarUrl: page.avatarUrl,
+              status: 'connected',
+              permissions: buildPermissionGrants('facebook', grantedScopes),
+              userTokenEnc,
+              accessTokenEnc: pageTokenEnc,
+              tokenExpiresAt: token.expiresAt,
+              refreshSupported: false,
+              scope: grantedScopes.join(','),
+              providerIdentifiers: {
+                pageId: page.id,
+                ...(page.instagramBusinessAccount?.id ? { linkedInstagramId: page.instagramBusinessAccount.id } : {}),
+              },
+              connectedAt: existing?.connectedAt || now,
+              connectedBy: userName,
+              lastSyncAt: now,
+              lastError: undefined,
+            };
+            saveSocialAccount(record);
+            connectedCount += 1;
+
+            if (grantedScopes.includes('pages_manage_metadata')) {
+              await subscribePageWebhooks(page.id, page.accessToken, ['messages', 'messaging_postbacks', 'feed'], fetchFn).catch(
+                (err) => {
+                  pushSyncLog({
+                    tenantId,
+                    accountId: id,
+                    platform: 'facebook',
+                    action: 'webhook_subscribe',
+                    status: 'failed',
+                    message: err instanceof Error ? err.message : 'Failed to subscribe Page webhook.',
+                  });
+                }
+              );
+            }
+          } else if (page.instagramBusinessAccount) {
+            const ig = page.instagramBusinessAccount;
+            const existing = findSocialAccountByProvider('instagram', ig.id);
+            const id =
+              existing && existing.tenantId === tenantId
+                ? existing.id
+                : `soc_ig_${crypto.createHash('sha256').update(`${tenantId}:${ig.id}`).digest('hex').slice(0, 12)}`;
+            const record: SocialAccountRecord = {
+              id,
+              tenantId,
+              platform: 'instagram',
+              providerAccountId: ig.id,
+              accountName: ig.name || ig.username || `Instagram ${ig.id}`,
+              username: ig.username,
+              accountType: 'instagram_business',
+              avatarUrl: ig.profilePictureUrl,
+              status: 'connected',
+              permissions: buildPermissionGrants('instagram', grantedScopes),
+              userTokenEnc,
+              accessTokenEnc: pageTokenEnc,
+              tokenExpiresAt: token.expiresAt,
+              refreshSupported: false,
+              scope: grantedScopes.join(','),
+              providerIdentifiers: {
+                igUserId: ig.id,
+                linkedPageId: page.id,
+                linkedPageName: page.name,
+              },
+              connectedAt: existing?.connectedAt || now,
+              connectedBy: userName,
+              lastSyncAt: now,
+              lastError: undefined,
+            };
+            saveSocialAccount(record);
+            connectedCount += 1;
+          }
+        }
+
+        if (connectedCount === 0) {
+          const msg =
+            platform === 'instagram'
+              ? 'No Instagram Professional account linked to a managed Facebook Page was found.'
+              : 'No managed Facebook Pages were returned by Meta.';
+          pushSyncLog({ tenantId, platform, action: 'oauth_connect', status: 'skipped', message: msg });
+          return res.status(400).type('html').send(
+            renderSocialOAuthCallbackHtml({ ok: false, platform, error: msg })
+          );
+        }
+
+        pushSyncLog({
+          tenantId,
+          platform,
+          action: 'oauth_connect',
+          status: 'ok',
+          message: `Connected ${connectedCount} ${PLATFORM_LABELS[platform]} account(s).`,
+        });
+        auditLogger(tenantId, userName, `Connected ${connectedCount} ${PLATFORM_LABELS[platform]} account(s)`, 'social_account', platform);
+        return res.status(200).type('html').send(
+          renderSocialOAuthCallbackHtml({ ok: true, platform, connectedCount })
+        );
+      }
+
+      // TikTok Login Kit v2
+      const cfg = getTikTokConfig();
+      const tok = await exchangeTikTokCodeForTokens(code, cfg.redirectUri, verified.codeVerifier, fetchFn);
+      const profile = await getTikTokUserInfo(tok.accessToken, fetchFn);
+      const grantedScopes = tok.scope
+        .split(/[,\s]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const existing = findSocialAccountByProvider('tiktok', profile.openId);
+      const id =
+        existing && existing.tenantId === tenantId
+          ? existing.id
+          : `soc_tt_${crypto.createHash('sha256').update(`${tenantId}:${profile.openId}`).digest('hex').slice(0, 12)}`;
+      const now = new Date().toISOString();
+      saveSocialAccount({
+        id,
+        tenantId,
+        platform: 'tiktok',
+        providerAccountId: profile.openId,
+        accountName: profile.displayName,
+        username: profile.username,
+        accountType: 'tiktok_user',
+        avatarUrl: profile.avatarUrl,
+        status: 'connected',
+        permissions: buildPermissionGrants('tiktok', grantedScopes),
+        accessTokenEnc: encryptSocialToken(tok.accessToken),
+        refreshTokenEnc: tok.refreshToken ? encryptSocialToken(tok.refreshToken) : undefined,
+        tokenExpiresAt: tok.expiresAt,
+        refreshSupported: Boolean(tok.refreshToken),
+        scope: grantedScopes.join(','),
+        providerIdentifiers: {
+          openId: profile.openId,
+          ...(profile.unionId ? { unionId: profile.unionId } : {}),
+          ...(typeof profile.followerCount === 'number' ? { followerCount: String(profile.followerCount) } : {}),
+          ...(typeof profile.likesCount === 'number' ? { likesCount: String(profile.likesCount) } : {}),
+          ...(typeof profile.videoCount === 'number' ? { videoCount: String(profile.videoCount) } : {}),
+        },
+        connectedAt: existing?.connectedAt || now,
+        connectedBy: userName,
+        lastSyncAt: now,
+        lastError: undefined,
+      });
+
+      pushSyncLog({
+        tenantId,
+        accountId: id,
+        platform: 'tiktok',
+        action: 'oauth_connect',
+        status: 'ok',
+        message: `Connected TikTok account @${profile.username || profile.displayName}.`,
+      });
+      auditLogger(tenantId, userName, `Connected TikTok account ${profile.displayName}`, 'social_account', id);
+      return res.status(200).type('html').send(
+        renderSocialOAuthCallbackHtml({ ok: true, platform: 'tiktok', connectedCount: 1 })
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'OAuth connection failed.';
+      pushSyncLog({ tenantId, platform, action: 'oauth_connect', status: 'failed', message: msg });
+      return res.status(400).type('html').send(
+        renderSocialOAuthCallbackHtml({ ok: false, platform, error: msg })
+      );
+    }
+  };
+
+  app.get('/api/v1/social/oauth/callback/:platform', handleOAuthCallback);
+  app.get('/api/v1/social/oauth/callback/:platform/', handleOAuthCallback);
+
+  // ==================== ACCOUNT MANAGEMENT ====================
+
+  app.get('/api/v1/social/accounts', requireAuth, requireSettingsView, (req, res) => {
+    res.json({ accounts: listSocialAccounts(req.auth!.tenantId).map(toPublicSocialAccount) });
+  });
+
+  function resolveOwnedAccount(req: Request, res: Response): SocialAccountRecord | null {
+    const account = findSocialAccountById(String(req.params.id || ''));
+    if (!account || account.tenantId !== req.auth!.tenantId) {
+      res.status(404).json({ error: 'Social account not found.' });
+      return null;
+    }
+    return account;
+  }
+
+  app.post('/api/v1/social/accounts/:id/refresh', requireAuth, requireSettingsManage, async (req, res) => {
+    const account = resolveOwnedAccount(req, res);
+    if (!account) return;
+    const now = new Date().toISOString();
+
+    try {
+      if (account.platform === 'tiktok') {
+        if (!account.refreshTokenEnc) {
+          return res.status(400).json({ error: 'No refresh token stored. Please reconnect this TikTok account.' });
+        }
+        const refreshTok = decryptSocialToken(account.refreshTokenEnc);
+        const refreshed = await refreshTikTokAccessToken(refreshTok, fetchFn);
+        const granted = refreshed.scope
+          .split(/[,\s]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const updated = updateSocialAccountTokens(account.id, {
+          accessTokenEnc: encryptSocialToken(refreshed.accessToken),
+          refreshTokenEnc: refreshed.refreshToken ? encryptSocialToken(refreshed.refreshToken) : account.refreshTokenEnc,
+          tokenExpiresAt: refreshed.expiresAt,
+          lastRefreshAt: now,
+          lastError: undefined,
+          status: 'connected',
+          scope: granted.length ? granted.join(',') : account.scope,
+          permissions: granted.length ? buildPermissionGrants('tiktok', granted) : account.permissions,
+        });
+        pushSyncLog({
+          tenantId: account.tenantId,
+          accountId: account.id,
+          platform: 'tiktok',
+          action: 'token_refresh',
+          status: 'ok',
+          message: 'TikTok access token refreshed.',
+        });
+        return res.json({ account: toPublicSocialAccount(updated!) });
+      }
+
+      if (!account.accessTokenEnc) {
+        return res.status(400).json({ error: 'Account is disconnected. Reconnect via OAuth.' });
+      }
+      const accessToken = decryptSocialToken(account.accessTokenEnc);
+      const info = await verifyMetaTokenInfo(
+        accessToken,
+        account.providerAccountId,
+        account.platform === 'instagram' ? 'id,name,username' : 'id,name,username',
+        fetchFn
+      );
+      const updated = updateSocialAccountTokens(account.id, {
+        accountName: info.name || account.accountName,
+        username: info.username || account.username,
+        lastRefreshAt: now,
+        lastError: undefined,
+        status: 'connected',
+      });
+      pushSyncLog({
+        tenantId: account.tenantId,
+        accountId: account.id,
+        platform: account.platform,
+        action: 'token_verify',
+        status: 'ok',
+        message: 'Meta account token verified.',
+      });
+      return res.json({ account: toPublicSocialAccount(updated!) });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Token refresh failed.';
+      setSocialAccountStatus(account.id, isTokenExpiredError(err) ? 'needs_reauth' : 'error', msg);
+      pushSyncLog({
+        tenantId: account.tenantId,
+        accountId: account.id,
+        platform: account.platform,
+        action: 'token_refresh',
+        status: 'failed',
+        message: msg,
+      });
+      return res.status(mapProviderErrorStatus(err)).json({ error: msg });
+    }
+  });
+
+  app.post('/api/v1/social/accounts/:id/sync', requireAuth, requireSettingsManage, async (req, res) => {
+    const account = resolveOwnedAccount(req, res);
+    if (!account) return;
+    if (!account.accessTokenEnc || account.status === 'disconnected') {
+      return res.status(400).json({ error: 'Account is disconnected. Connect via OAuth first.' });
+    }
+
+    try {
+      const token = decryptSocialToken(account.accessTokenEnc);
+      if (account.platform === 'tiktok') {
+        const profile = await getTikTokUserInfo(token, fetchFn);
+        const updated = updateSocialAccountTokens(account.id, {
+          accountName: profile.displayName,
+          username: profile.username,
+          avatarUrl: profile.avatarUrl,
+          status: 'connected',
+          lastSyncAt: new Date().toISOString(),
+          lastError: undefined,
+          providerIdentifiers: {
+            ...account.providerIdentifiers,
+            ...(typeof profile.followerCount === 'number' ? { followerCount: String(profile.followerCount) } : {}),
+            ...(typeof profile.likesCount === 'number' ? { likesCount: String(profile.likesCount) } : {}),
+            ...(typeof profile.videoCount === 'number' ? { videoCount: String(profile.videoCount) } : {}),
+          },
+        });
+        pushSyncLog({
+          tenantId: account.tenantId,
+          accountId: account.id,
+          platform: 'tiktok',
+          action: 'sync',
+          status: 'ok',
+          message: `Synced TikTok profile (${profile.videoCount ?? 0} videos, ${profile.followerCount ?? 0} followers).`,
+        });
+        return res.json({ account: toPublicSocialAccount(updated!) });
+      }
+
+      const info = await verifyMetaTokenInfo(token, account.providerAccountId, 'id,name,username', fetchFn);
+      if (account.platform === 'facebook' && hasGrantedScope(account, 'pages_manage_metadata')) {
+        await subscribePageWebhooks(account.providerAccountId, token, ['messages', 'messaging_postbacks', 'feed'], fetchFn).catch(
+          () => undefined
+        );
+      }
+      touchSocialAccountSync(account.id);
+      const updated = updateSocialAccountTokens(account.id, {
+        accountName: info.name || account.accountName,
+        username: info.username || account.username,
+        status: 'connected',
+        lastError: undefined,
+      });
+      pushSyncLog({
+        tenantId: account.tenantId,
+        accountId: account.id,
+        platform: account.platform,
+        action: 'sync',
+        status: 'ok',
+        message: `Synced ${PLATFORM_LABELS[account.platform]} account ${info.name || account.accountName}.`,
+      });
+      return res.json({ account: toPublicSocialAccount(updated!) });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Account sync failed.';
+      setSocialAccountStatus(account.id, isTokenExpiredError(err) ? 'needs_reauth' : 'error', msg);
+      pushSyncLog({
+        tenantId: account.tenantId,
+        accountId: account.id,
+        platform: account.platform,
+        action: 'sync',
+        status: 'failed',
+        message: msg,
+      });
+      return res.status(mapProviderErrorStatus(err)).json({ error: msg });
+    }
+  });
+
+  const handleDisconnect = (req: Request, res: Response) => {
+    const account = resolveOwnedAccount(req, res);
+    if (!account) return;
+    const updated = markSocialAccountDisconnected(account.id, `Disconnected by ${req.auth!.name}`);
+    auditLogger(account.tenantId, req.auth!.name, `Disconnected ${PLATFORM_LABELS[account.platform]} account ${account.accountName}`, 'social_account', account.id);
+    res.json({ account: updated ? toPublicSocialAccount(updated) : null, disconnected: true });
+  };
+
+  app.post('/api/v1/social/accounts/:id/disconnect', requireAuth, requireSettingsManage, handleDisconnect);
+  app.delete('/api/v1/social/accounts/:id', requireAuth, requireSettingsManage, handleDisconnect);
+
+  // ==================== POSTS / PUBLISHING / COMMENTS / INSIGHTS ====================
+
+  app.get('/api/v1/social/accounts/:id/posts', requireAuth, requireSettingsView, async (req, res) => {
+    const account = resolveOwnedAccount(req, res);
+    if (!account) return;
+    if (!account.accessTokenEnc || account.status === 'disconnected') {
+      return res.status(400).json({ error: 'Account is not connected.' });
+    }
+    try {
+      const token = decryptSocialToken(account.accessTokenEnc);
+      const limit = Math.min(Math.max(Number(req.query.limit) || 12, 1), 25);
+      if (account.platform === 'facebook') {
+        const posts = await listFacebookPagePosts(account.providerAccountId, token, limit, fetchFn);
+        return res.json({ platform: 'facebook', posts });
+      }
+      if (account.platform === 'instagram') {
+        const posts = await listInstagramMedia(account.providerAccountId, token, limit, fetchFn);
+        return res.json({ platform: 'instagram', posts });
+      }
+      const posts = await listTikTokVideos(token, limit, fetchFn);
+      return res.json({ platform: 'tiktok', posts });
+    } catch (err) {
+      return res.status(mapProviderErrorStatus(err)).json({
+        error: err instanceof Error ? err.message : 'Failed to load posts.',
+      });
+    }
+  });
+
+  app.post('/api/v1/social/accounts/:id/publish', requireAuth, requireSettingsManage, async (req, res) => {
+    const account = resolveOwnedAccount(req, res);
+    if (!account) return;
+    if (!account.accessTokenEnc || account.status === 'disconnected') {
+      return res.status(400).json({ error: 'Account is not connected.' });
+    }
+    const { message, caption, imageUrl, videoUrl, link, mode, privacyLevel } = (req.body || {}) as {
+      message?: string;
+      caption?: string;
+      imageUrl?: string;
+      videoUrl?: string;
+      link?: string;
+      mode?: 'direct' | 'draft';
+      privacyLevel?: 'PUBLIC_TO_EVERYONE' | 'MUTUAL_FOLLOW_FRIENDS' | 'SELF_ONLY';
+    };
+
+    if (imageUrl && !isValidPublicHttpsUrl(imageUrl)) {
+      return res.status(400).json({ error: 'imageUrl must be a valid public HTTP/HTTPS URL.' });
+    }
+    if (videoUrl && !isValidPublicHttpsUrl(videoUrl)) {
+      return res.status(400).json({ error: 'videoUrl must be a valid public HTTP/HTTPS URL.' });
+    }
+    if (link && !isValidPublicHttpsUrl(link)) {
+      return res.status(400).json({ error: 'link must be a valid public HTTP/HTTPS URL.' });
+    }
+
+    try {
+      const token = decryptSocialToken(account.accessTokenEnc);
+      if (account.platform === 'facebook') {
+        if (!message?.trim() && !imageUrl) {
+          return res.status(400).json({ error: 'Provide a post message or an image URL.' });
+        }
+        const created = await publishFacebookPagePost(
+          account.providerAccountId,
+          token,
+          { message: message?.trim() || caption?.trim(), imageUrl, link },
+          fetchFn
+        );
+        pushSyncLog({
+          tenantId: account.tenantId,
+          accountId: account.id,
+          platform: 'facebook',
+          action: 'publish',
+          status: 'ok',
+          message: `Published Facebook post ${created.id}.`,
+        });
+        return res.status(201).json({ published: true, platform: 'facebook', id: created.id });
+      }
+      if (account.platform === 'instagram') {
+        if (!imageUrl) {
+          return res.status(400).json({ error: 'Instagram publishing requires a public imageUrl.' });
+        }
+        const created = await publishInstagramMedia(
+          account.providerAccountId,
+          token,
+          { imageUrl, caption: caption?.trim() || message?.trim() },
+          fetchFn
+        );
+        pushSyncLog({
+          tenantId: account.tenantId,
+          accountId: account.id,
+          platform: 'instagram',
+          action: 'publish',
+          status: 'ok',
+          message: `Published Instagram media ${created.id}.`,
+        });
+        return res.status(201).json({ published: true, platform: 'instagram', id: created.id, containerId: created.containerId });
+      }
+      // TikTok
+      if (!videoUrl) {
+        return res.status(400).json({ error: 'TikTok publishing requires a public videoUrl (PULL_FROM_URL).' });
+      }
+      const created = await initTikTokVideoPublish(
+        token,
+        {
+          videoUrl,
+          title: caption?.trim() || message?.trim(),
+          mode: mode === 'draft' ? 'draft' : 'direct',
+          privacyLevel,
+        },
+        fetchFn
+      );
+      pushSyncLog({
+        tenantId: account.tenantId,
+        accountId: account.id,
+        platform: 'tiktok',
+        action: 'publish',
+        status: 'ok',
+        message: `Initialized TikTok video publish (${created.publishId}).`,
+      });
+      return res.status(201).json({ published: true, platform: 'tiktok', id: created.publishId });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Publishing failed.';
+      pushSyncLog({
+        tenantId: account.tenantId,
+        accountId: account.id,
+        platform: account.platform,
+        action: 'publish',
+        status: 'failed',
+        message: msg,
+      });
+      return res.status(mapProviderErrorStatus(err)).json({ error: msg });
+    }
+  });
+
+  app.get('/api/v1/social/accounts/:id/insights', requireAuth, requireSettingsView, async (req, res) => {
+    const account = resolveOwnedAccount(req, res);
+    if (!account) return;
+    if (!account.accessTokenEnc || account.status === 'disconnected') {
+      return res.status(400).json({ error: 'Account is not connected.' });
+    }
+    try {
+      const token = decryptSocialToken(account.accessTokenEnc);
+      if (account.platform === 'tiktok') {
+        const profile = await getTikTokUserInfo(token, fetchFn);
+        return res.json({
+          platform: 'tiktok',
+          note: 'TikTok Display API exposes account-level totals only (no time-series insights API for Login Kit apps).',
+          metrics: [
+            { name: 'follower_count', title: 'Followers', period: 'lifetime', value: profile.followerCount ?? null },
+            { name: 'following_count', title: 'Following', period: 'lifetime', value: profile.followingCount ?? null },
+            { name: 'likes_count', title: 'Total Likes', period: 'lifetime', value: profile.likesCount ?? null },
+            { name: 'video_count', title: 'Videos', period: 'lifetime', value: profile.videoCount ?? null },
+          ],
+        });
+      }
+      const metrics = await getMetaInsights(account.providerAccountId, token, account.platform, fetchFn);
+      return res.json({ platform: account.platform, metrics });
+    } catch (err) {
+      return res.status(mapProviderErrorStatus(err)).json({
+        error: err instanceof Error ? err.message : 'Failed to load insights.',
+      });
+    }
+  });
+
+  app.get('/api/v1/social/accounts/:id/comments', requireAuth, requireSettingsView, async (req, res) => {
+    const account = resolveOwnedAccount(req, res);
+    if (!account) return;
+    if (account.platform === 'tiktok') {
+      return res.status(400).json({
+        error: 'TikTok does not expose comment reading/management via Login Kit / Display API.',
+        supported: false,
+      });
+    }
+    if (!account.accessTokenEnc || account.status === 'disconnected') {
+      return res.status(400).json({ error: 'Account is not connected.' });
+    }
+    const objectId = String(req.query.objectId || '').trim();
+    if (!objectId) {
+      return res.status(400).json({ error: 'objectId query parameter (post or media id) is required.' });
+    }
+    try {
+      const token = decryptSocialToken(account.accessTokenEnc);
+      const comments = await listMetaComments(objectId, token, account.platform, 25, fetchFn);
+      return res.json({ platform: account.platform, comments });
+    } catch (err) {
+      return res.status(mapProviderErrorStatus(err)).json({
+        error: err instanceof Error ? err.message : 'Failed to fetch comments.',
+      });
+    }
+  });
+
+  app.post('/api/v1/social/accounts/:id/comments/:commentId/reply', requireAuth, requireSettingsManage, async (req, res) => {
+    const account = resolveOwnedAccount(req, res);
+    if (!account) return;
+    if (account.platform === 'tiktok') {
+      return res.status(400).json({
+        error: 'TikTok does not expose comment replies via Login Kit / Display API.',
+        supported: false,
+      });
+    }
+    if (!account.accessTokenEnc || account.status === 'disconnected') {
+      return res.status(400).json({ error: 'Account is not connected.' });
+    }
+    const message = String((req.body || {}).message || '').trim();
+    if (!message) return res.status(400).json({ error: 'Reply message is required.' });
+    try {
+      const token = decryptSocialToken(account.accessTokenEnc);
+      const created = await replyToMetaComment(String(req.params.commentId), token, account.platform, message, fetchFn);
+      return res.status(201).json({ replied: true, id: created.id });
+    } catch (err) {
+      return res.status(mapProviderErrorStatus(err)).json({
+        error: err instanceof Error ? err.message : 'Failed to reply to comment.',
+      });
+    }
+  });
+
+  // ==================== LOGS ====================
+
+  app.get('/api/v1/social/logs', requireAuth, requireSettingsView, (req, res) => {
+    const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 200);
+    res.json({ logs: listSyncLogs(req.auth!.tenantId, limit) });
+  });
+
+  app.get('/api/v1/social/webhooks/events', requireAuth, requireSettingsView, (req, res) => {
+    const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 200);
+    res.json({ events: listWebhookEvents(req.auth!.tenantId, limit) });
+  });
+
+  // ==================== PUBLIC SIGNED WEBHOOKS ====================
+
+  app.get('/api/v1/webhooks/social/meta', (req, res) => {
+    const mode = String(req.query['hub.mode'] || '');
+    const token = String(req.query['hub.verify_token'] || '');
+    const challenge = String(req.query['hub.challenge'] || '');
+    const expected = getMetaConfig().webhookVerifyToken;
+
+    if (!expected) {
+      return res.status(503).send('Meta webhook verify token is not configured.');
+    }
+    if (mode !== 'subscribe' || !token) {
+      return res.status(403).send('Invalid verification request.');
+    }
+    const a = Buffer.from(token, 'utf8');
+    const b = Buffer.from(expected, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      return res.status(403).send('Invalid verify token.');
+    }
+    return res.status(200).type('text/plain').send(challenge);
+  });
+
+  app.post(
+    '/api/v1/webhooks/social/meta',
+    express.raw({ type: '*/*', limit: '5mb' }),
+    (req, res) => {
+      const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from(typeof req.body === 'string' ? req.body : JSON.stringify(req.body || {}));
+      const sig = req.header('X-Hub-Signature-256');
+      const appSecret = getMetaConfig().appSecret;
+
+      if (!appSecret || !verifyMetaWebhookSignature(rawBody, sig, appSecret)) {
+        return res.status(401).json({ error: 'Invalid Meta webhook signature.' });
+      }
+
+      let payload: unknown;
+      try {
+        payload = JSON.parse(rawBody.toString('utf8'));
+      } catch {
+        return res.status(400).json({ error: 'Malformed JSON payload.' });
+      }
+
+      const events = parseMetaWebhookPayload(payload);
+      const store = storeGetter();
+      let processed = 0;
+      let duplicates = 0;
+      let ignored = 0;
+      let storeDirty = false;
+
+      for (const ev of events) {
+        const dedupeKey = `${ev.platform}:${ev.providerAccountId}:${ev.providerEventId}`;
+        if (isWebhookEventProcessed(dedupeKey)) {
+          duplicates += 1;
+          recordWebhookEvent({
+            platform: ev.platform,
+            eventType: ev.kind,
+            providerEventId: ev.providerEventId,
+            status: 'duplicate',
+          });
+          continue;
+        }
+        markWebhookEventProcessed(dedupeKey);
+
+        const accounts = findSocialAccountsByProvider(ev.platform, ev.providerAccountId).filter(
+          (a) => a.status !== 'disconnected'
+        );
+        if (accounts.length === 0) {
+          ignored += 1;
+          recordWebhookEvent({
+            platform: ev.platform,
+            eventType: ev.kind,
+            providerEventId: ev.providerEventId,
+            status: 'ignored',
+            detail: `No connected tenant account matches provider id ${ev.providerAccountId}.`,
+          });
+          continue;
+        }
+
+        for (const account of accounts) {
+          if (ev.kind === 'message' && !ev.isEcho && ev.senderExternalId) {
+            const tenantId = account.tenantId;
+            const senderExt = ev.senderExternalId;
+            let identity = findContactIdentityByExternal(tenantId, ev.platform, senderExt);
+            let contact = identity
+              ? store.contacts.find((c) => c.id === identity!.contactId && c.tenantId === tenantId)
+              : undefined;
+
+            if (!contact) {
+              const nowIso = ev.timestamp || new Date().toISOString();
+              const label = `${PLATFORM_LABELS[ev.platform]} ${senderExt.slice(-6)}`;
+              contact = {
+                id: `ct_${crypto.randomBytes(6).toString('hex')}`,
+                tenantId,
+                name: ev.senderName || label,
+                phone: '',
+                whatsappId: '',
+                source: ev.platform,
+                tags: [ev.platform],
+                customFields: {},
+                leadStatus: 'new',
+                primaryPlatform: ev.platform,
+                createdAt: nowIso,
+                lastActivityAt: nowIso,
+              };
+              store.contacts.unshift(contact);
+              storeDirty = true;
+            }
+
+            identity = upsertContactIdentity({
+              tenantId,
+              contactId: contact.id,
+              platform: ev.platform,
+              externalId: senderExt,
+              displayName: ev.senderName || contact.name,
+              sourceAccountId: account.id,
+              sourceAccountName: account.accountName,
+              linkedBy: 'webhook',
+            });
+
+            const providerConvId = `${ev.platform}:${account.providerAccountId}:${senderExt}`;
+            let conv = store.conversations.find(
+              (c) =>
+                c.tenantId === tenantId &&
+                ((c.platform === ev.platform && c.providerConversationId === providerConvId) ||
+                  (c.externalChatId === providerConvId))
+            );
+            if (!conv) {
+              conv = {
+                id: `cv_${crypto.randomBytes(6).toString('hex')}`,
+                tenantId,
+                externalChatId: providerConvId,
+                type: 'private',
+                contactId: contact.id,
+                subject: contact.name,
+                status: 'open',
+                tags: [ev.platform],
+                unreadCount: 0,
+                aiEnabled: false,
+                aiPausedByHuman: false,
+                lastMessagePreview: '',
+                lastMessageAt: ev.timestamp,
+                platform: ev.platform,
+                providerAccountId: account.id,
+                providerConversationId: providerConvId,
+              };
+              store.conversations.unshift(conv);
+            } else {
+              if (!conv.platform) conv.platform = ev.platform;
+              if (!conv.providerAccountId) conv.providerAccountId = account.id;
+              if (!conv.providerConversationId) conv.providerConversationId = providerConvId;
+            }
+
+            const msgId = `m_${crypto.randomBytes(6).toString('hex')}`;
+            const msgType = ev.mediaType || 'text';
+            const content = ev.text || '';
+            const message: Message = {
+              id: msgId,
+              tenantId,
+              conversationId: conv.id,
+              externalMessageId: ev.providerEventId,
+              senderName: contact.name,
+              senderType: 'contact',
+              messageType: msgType,
+              content,
+              status: 'delivered',
+              createdAt: ev.timestamp,
+              platform: ev.platform,
+            };
+            store.messages.push(message);
+            conv.unreadCount = (conv.unreadCount || 0) + 1;
+            conv.lastMessagePreview = content.slice(0, 140);
+            conv.lastMessageAt = ev.timestamp;
+            contact.lastActivityAt = ev.timestamp;
+            storeDirty = true;
+
+            setMessageSource({
+              tenantId,
+              messageId: msgId,
+              conversationId: conv.id,
+              platform: ev.platform,
+              providerAccountId: account.providerAccountId,
+              providerConversationId: providerConvId,
+              providerMessageId: ev.providerEventId,
+              senderExternalId: senderExt,
+              senderName: contact.name,
+              sentAt: ev.timestamp,
+              messageType: msgType,
+              direction: 'inbound',
+              mediaMetadata: ev.mediaUrl ? { mediaUrl: ev.mediaUrl, mediaType: ev.mediaType || null } : undefined,
+            });
+
+            publishRealtimeEvent({
+              tenantId,
+              type: 'message.created',
+              payload: { conversationId: conv.id, messageId: msgId, platform: ev.platform },
+            });
+            publishRealtimeEvent({
+              tenantId,
+              type: 'conversation.updated',
+              payload: { conversationId: conv.id, platform: ev.platform },
+            });
+          }
+
+          processed += 1;
+          recordWebhookEvent({
+            tenantId: account.tenantId,
+            platform: ev.platform,
+            eventType: ev.kind,
+            providerEventId: ev.providerEventId,
+            status: 'processed',
+            detail: ev.rawField || ev.kind,
+          });
+        }
+      }
+
+      if (storeDirty) storeSaver();
+      return res.status(200).json({ received: true, processed, duplicates, ignored });
+    }
+  );
+
+  app.post(
+    '/api/v1/webhooks/social/tiktok',
+    express.raw({ type: '*/*', limit: '5mb' }),
+    (req, res) => {
+      const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from(typeof req.body === 'string' ? req.body : JSON.stringify(req.body || {}));
+      const sig = req.header('TikTok-Signature');
+      const clientSecret = getTikTokConfig().clientSecret;
+
+      if (!clientSecret || !verifyTikTokWebhookSignature(rawBody, sig, clientSecret)) {
+        return res.status(401).json({ error: 'Invalid TikTok webhook signature.' });
+      }
+
+      let payload: Record<string, unknown>;
+      try {
+        payload = JSON.parse(rawBody.toString('utf8')) as Record<string, unknown>;
+      } catch {
+        return res.status(400).json({ error: 'Malformed JSON payload.' });
+      }
+
+      const eventType = String(payload.event || 'tiktok_event');
+      const openId = String(payload.user_openid || '');
+      const eventId = String(
+        payload.event_id ||
+          crypto.createHash('sha256').update(rawBody).digest('hex').slice(0, 24)
+      );
+      const dedupeKey = `tiktok:${openId}:${eventId}`;
+      if (isWebhookEventProcessed(dedupeKey)) {
+        recordWebhookEvent({
+          platform: 'tiktok',
+          eventType,
+          providerEventId: eventId,
+          status: 'duplicate',
+        });
+        return res.status(200).json({ received: true, duplicate: true });
+      }
+      markWebhookEventProcessed(dedupeKey);
+
+      const accounts = openId ? findSocialAccountsByProvider('tiktok', openId) : [];
+      recordWebhookEvent({
+        tenantId: accounts[0]?.tenantId,
+        platform: 'tiktok',
+        eventType,
+        providerEventId: eventId,
+        status: accounts.length > 0 ? 'processed' : 'ignored',
+        detail: accounts.length > 0 ? 'Verified TikTok webhook recorded.' : 'No matching connected TikTok account.',
+      });
+      return res.status(200).json({ received: true });
+    }
+  );
+
+  // ==================== CONTACT IDENTITIES & MANUAL MERGE ====================
+
+  app.get('/api/v1/contacts/:id/identities', requireAuth, (req, res) => {
+    if (!hasPermission(req.auth, 'contacts:read')) {
+      return res.status(403).json({ error: 'Forbidden: contacts:read permission required.' });
+    }
+    const tenantId = req.auth!.tenantId;
+    const store = storeGetter();
+    const contact = store.contacts.find((c) => c.id === req.params.id && c.tenantId === tenantId);
+    if (!contact) return res.status(404).json({ error: 'Contact not found.' });
+    res.json({ identities: buildEffectiveContactIdentities(tenantId, contact) });
+  });
+
+  app.post('/api/v1/contacts/:id/identities', requireAuth, (req, res) => {
+    if (!hasPermission(req.auth, 'contacts:write')) {
+      return res.status(403).json({ error: 'Forbidden: contacts:write permission required.' });
+    }
+    const tenantId = req.auth!.tenantId;
+    const store = storeGetter();
+    const contact = store.contacts.find((c) => c.id === req.params.id && c.tenantId === tenantId);
+    if (!contact) return res.status(404).json({ error: 'Contact not found.' });
+
+    const { platform, externalId, displayName, username, sourceAccountId } = (req.body || {}) as {
+      platform?: string;
+      externalId?: string;
+      displayName?: string;
+      username?: string;
+      sourceAccountId?: string;
+    };
+    const normPlatform = String(platform || '').toLowerCase();
+    if (!isCommunicationPlatform(normPlatform)) {
+      return res.status(400).json({ error: 'Invalid platform. Use whatsapp, facebook, instagram, or tiktok.' });
+    }
+    const cleanExternalId = String(externalId || '').trim();
+    if (!cleanExternalId) {
+      return res.status(400).json({ error: 'externalId is required.' });
+    }
+
+    const conflict = findContactIdentityByExternal(tenantId, normPlatform, cleanExternalId);
+    if (conflict && conflict.contactId !== contact.id) {
+      return res.status(409).json({
+        error: 'This external identity is already linked to another contact in this workspace. Merge the contacts instead.',
+        existingContactId: conflict.contactId,
+      });
+    }
+
+    let sourceAccountName: string | undefined;
+    if (sourceAccountId) {
+      const acc = findSocialAccountById(sourceAccountId);
+      if (acc && acc.tenantId === tenantId) sourceAccountName = acc.accountName;
+    }
+
+    const identity = upsertContactIdentity({
+      tenantId,
+      contactId: contact.id,
+      platform: normPlatform,
+      externalId: cleanExternalId,
+      displayName: displayName?.trim() || undefined,
+      username: username?.trim() || undefined,
+      sourceAccountId: sourceAccountId || undefined,
+      sourceAccountName,
+      linkedBy: req.auth!.name,
+    });
+
+    auditLogger(tenantId, req.auth!.name, `Linked ${normPlatform} identity to ${contact.name}`, 'contact', contact.id);
+    res.status(201).json({ identity, identities: buildEffectiveContactIdentities(tenantId, contact) });
+  });
+
+  app.delete('/api/v1/contacts/:id/identities/:identityId', requireAuth, (req, res) => {
+    if (!hasPermission(req.auth, 'contacts:write')) {
+      return res.status(403).json({ error: 'Forbidden: contacts:write permission required.' });
+    }
+    const tenantId = req.auth!.tenantId;
+    const store = storeGetter();
+    const contact = store.contacts.find((c) => c.id === req.params.id && c.tenantId === tenantId);
+    if (!contact) return res.status(404).json({ error: 'Contact not found.' });
+
+    const identityId = String(req.params.identityId);
+    if (identityId.startsWith('wa_implicit_')) {
+      return res.status(400).json({ error: 'Cannot unlink the primary WhatsApp phone number identity directly.' });
+    }
+    const removed = removeContactIdentity(tenantId, identityId);
+    if (!removed) return res.status(404).json({ error: 'Identity not found.' });
+    auditLogger(tenantId, req.auth!.name, `Unlinked identity ${identityId} from ${contact.name}`, 'contact', contact.id);
+    res.json({ deleted: true, identities: buildEffectiveContactIdentities(tenantId, contact) });
+  });
+
+  app.post('/api/v1/contacts/:id/merge', requireAuth, (req, res) => {
+    if (!hasPermission(req.auth, 'contacts:write')) {
+      return res.status(403).json({ error: 'Forbidden: contacts:write permission required.' });
+    }
+    const tenantId = req.auth!.tenantId;
+    const store = storeGetter();
+    const targetId = String(req.params.id);
+    const sourceContactId = String((req.body || {}).sourceContactId || '').trim();
+
+    if (!sourceContactId) {
+      return res.status(400).json({ error: 'sourceContactId is required.' });
+    }
+    if (sourceContactId === targetId) {
+      return res.status(400).json({ error: 'Cannot merge a contact into itself.' });
+    }
+
+    const target = store.contacts.find((c) => c.id === targetId && c.tenantId === tenantId);
+    const source = store.contacts.find((c) => c.id === sourceContactId && c.tenantId === tenantId);
+    if (!target || !source) {
+      return res.status(404).json({ error: 'Both target and source contacts must exist in this workspace.' });
+    }
+
+    // Preserve source's implicit WhatsApp identity if present
+    if (source.phone || source.whatsappId) {
+      upsertContactIdentity({
+        tenantId,
+        contactId: target.id,
+        platform: 'whatsapp',
+        externalId: (source.phone || source.whatsappId).trim(),
+        displayName: source.whatsappName || source.name,
+        avatarUrl: source.avatarUrl,
+        linkedBy: `merge:${req.auth!.name}`,
+      });
+    }
+
+    // Reassign all stored social identities from source → target (deduplicated)
+    const identityResult = reassignContactIdentities(tenantId, source.id, target.id);
+
+    // Fill missing scalar fields without overwriting target's existing values
+    if (!target.phone && source.phone) target.phone = source.phone;
+    else if (!target.secondaryPhone && source.phone && source.phone !== target.phone) {
+      target.secondaryPhone = source.phone;
+    }
+    if (!target.whatsappId && source.whatsappId) target.whatsappId = source.whatsappId;
+    if (!target.whatsappName && source.whatsappName) target.whatsappName = source.whatsappName;
+    if (!target.email && source.email) target.email = source.email;
+    if (!target.company && source.company) target.company = source.company;
+    if (!target.jobTitle && source.jobTitle) target.jobTitle = source.jobTitle;
+    if (!target.city && source.city) target.city = source.city;
+    if (!target.country && source.country) target.country = source.country;
+    if (!target.address && source.address) target.address = source.address;
+    if (!target.website && source.website) target.website = source.website;
+    if (!target.language && source.language) target.language = source.language;
+    if (!target.budget && source.budget) target.budget = source.budget;
+    if (!target.assignedUserId && source.assignedUserId) target.assignedUserId = source.assignedUserId;
+    if (!target.avatarUrl && source.avatarUrl) target.avatarUrl = source.avatarUrl;
+    if (!target.primaryPlatform && source.primaryPlatform) target.primaryPlatform = source.primaryPlatform;
+
+    // Combine notes cleanly
+    if (source.notes?.trim()) {
+      target.notes = target.notes?.trim()
+        ? `${target.notes.trim()}\n\n--- Merged from ${source.name} ---\n${source.notes.trim()}`
+        : source.notes.trim();
+    }
+
+    // Merge tags without duplicates
+    const tagSet = new Set([...(target.tags || []), ...(source.tags || [])]);
+    target.tags = Array.from(tagSet);
+
+    // Merge custom fields (target values win)
+    target.customFields = { ...(source.customFields || {}), ...(target.customFields || {}) };
+
+    // Keep latest activity timestamp
+    if (source.lastActivityAt && (!target.lastActivityAt || source.lastActivityAt > target.lastActivityAt)) {
+      target.lastActivityAt = source.lastActivityAt;
+    }
+
+    // Reassign ALL conversations (preserving every message, provider metadata, note, and assignment)
+    let movedConversations = 0;
+    const movedConversationIds: string[] = [];
+    for (const conv of store.conversations) {
+      if (conv.tenantId === tenantId && conv.contactId === source.id) {
+        conv.contactId = target.id;
+        movedConversations += 1;
+        movedConversationIds.push(conv.id);
+      }
+    }
+
+    // Reassign opportunities & tasks
+    let movedOpportunities = 0;
+    for (const opp of store.opportunities) {
+      if (opp.tenantId === tenantId && opp.contactId === source.id) {
+        opp.contactId = target.id;
+        movedOpportunities += 1;
+      }
+    }
+    let movedTasks = 0;
+    for (const task of store.tasks) {
+      if (task.tenantId === tenantId && task.contactId === source.id) {
+        task.contactId = target.id;
+        movedTasks += 1;
+      }
+    }
+
+    // Ensure message sources remain intact (noop helper ready if future thread merge requested)
+    for (const convId of movedConversationIds) {
+      reassignMessageSourcesConversation(tenantId, convId, convId);
+    }
+
+    // Remove the duplicate contact record
+    const srcIdx = store.contacts.findIndex((c) => c.id === source.id && c.tenantId === tenantId);
+    if (srcIdx !== -1) store.contacts.splice(srcIdx, 1);
+
+    const movedMessages = store.messages.filter(
+      (m) => m.tenantId === tenantId && movedConversationIds.includes(m.conversationId)
+    ).length;
+
+    auditLogger(
+      tenantId,
+      req.auth!.name,
+      `Merged contact ${source.name} (${source.id}) into ${target.name} (${target.id})`,
+      'contact',
+      target.id
+    );
+    storeSaver();
+
+    publishRealtimeEvent({
+      tenantId,
+      type: 'resync',
+      payload: { reason: 'contact.merged', targetContactId: target.id, mergedContactId: source.id },
+    });
+
+    res.json({
+      merged: true,
+      targetContact: target,
+      identities: buildEffectiveContactIdentities(tenantId, target),
+      summary: {
+        movedConversations,
+        movedMessages,
+        movedOpportunities,
+        movedTasks,
+        movedIdentities: identityResult.moved,
+        deduplicatedIdentities: identityResult.deduplicated,
+      },
+    });
+  });
+
+  // ==================== PROVIDER-AWARE CONVERSATION CHANNELS & OUTBOUND ====================
+
+  app.get('/api/v1/conversations/:id/channels', requireAuth, (req, res) => {
+    const tenantId = req.auth!.tenantId;
+    const store = storeGetter();
+    const conv = store.conversations.find((c) => c.id === req.params.id && c.tenantId === tenantId);
+    if (!conv) return res.status(404).json({ error: 'Conversation not found.' });
+
+    const channelPerm = conv.type === 'group' ? 'conversations:group_read' : 'conversations:private_read';
+    if (!hasPermission(req.auth, channelPerm)) {
+      return res.status(403).json({ error: 'Forbidden.' });
+    }
+
+    const contact = conv.contactId
+      ? store.contacts.find((c) => c.id === conv.contactId && c.tenantId === tenantId)
+      : undefined;
+
+    const channels: Array<{
+      platform: CommunicationPlatform;
+      label: string;
+      accountId?: string;
+      accountName?: string;
+      recipientExternalId?: string;
+      eligible: boolean;
+      reason?: string;
+      isConversationDefault: boolean;
+    }> = [];
+
+    const messageSources: Record<string, MessageSourceMetadata> = getMessageSourcesForConversation(tenantId, conv.id);
+    const convPlatform = inferConversationPlatform(conv, messageSources);
+    const isWaExternalId =
+      convPlatform === 'whatsapp' &&
+      Boolean(conv.externalChatId) &&
+      !String(conv.externalChatId).startsWith('facebook:') &&
+      !String(conv.externalChatId).startsWith('instagram:') &&
+      !String(conv.externalChatId).startsWith('tiktok:');
+    const hasWaTarget = Boolean(isWaExternalId || contact?.phone || contact?.whatsappId);
+    channels.push({
+      platform: 'whatsapp',
+      label: 'WhatsApp',
+      recipientExternalId: isWaExternalId ? conv.externalChatId : contact?.phone || contact?.whatsappId,
+      eligible: hasWaTarget,
+      reason: hasWaTarget ? undefined : 'No WhatsApp number linked to this contact.',
+      isConversationDefault: convPlatform === 'whatsapp',
+    });
+
+    if (contact) {
+      const identities = buildEffectiveContactIdentities(tenantId, contact);
+      const accounts = listSocialAccounts(tenantId);
+
+      for (const ident of identities) {
+        if (ident.platform === 'whatsapp') continue;
+        if (ident.platform === 'tiktok') {
+          channels.push({
+            platform: 'tiktok',
+            label: 'TikTok',
+            recipientExternalId: ident.externalId,
+            eligible: false,
+            reason: 'TikTok does not expose direct messaging (DM) via Login Kit / Display API.',
+            isConversationDefault: false,
+          });
+          continue;
+        }
+        const matchedAccount =
+          accounts.find((a) => a.id === ident.sourceAccountId && a.platform === ident.platform && a.status === 'connected') ||
+          accounts.find((a) => a.platform === ident.platform && a.status === 'connected');
+        channels.push({
+          platform: ident.platform,
+          label: PLATFORM_LABELS[ident.platform],
+          accountId: matchedAccount?.id,
+          accountName: matchedAccount?.accountName,
+          recipientExternalId: ident.externalId,
+          eligible: Boolean(matchedAccount),
+          reason: matchedAccount
+            ? undefined
+            : `No connected ${PLATFORM_LABELS[ident.platform]} account available.`,
+          isConversationDefault: convPlatform === ident.platform && (!conv.providerAccountId || conv.providerAccountId === matchedAccount?.id),
+        });
+      }
+    }
+
+    res.json({
+      conversationPlatform: convPlatform,
+      channels,
+      messageSources,
+    });
+  });
+
+  app.post('/api/v1/conversations/:id/social-messages', requireAuth, async (req, res) => {
+    if (!hasPermission(req.auth, 'messages:send')) {
+      return res.status(403).json({ error: 'Forbidden: messages:send permission required.' });
+    }
+    const auth = req.auth!;
+    const tenantId = auth.tenantId;
+    const store = storeGetter();
+    const conv = store.conversations.find((c) => c.id === req.params.id && c.tenantId === tenantId);
+    if (!conv) return res.status(404).json({ error: 'Conversation not found.' });
+
+    const { platform, accountId, content } = (req.body || {}) as {
+      platform?: string;
+      accountId?: string;
+      content?: string;
+    };
+    const normPlatform = String(platform || '').toLowerCase();
+    const cleanContent = String(content || '').trim();
+    if (!cleanContent) {
+      return res.status(400).json({ error: 'Message content is required.' });
+    }
+    if (normPlatform === 'tiktok') {
+      return res.status(400).json({
+        error: 'TikTok direct messaging is not officially supported by TikTok Login Kit / Display API. No fallback channel was used.',
+      });
+    }
+    if (normPlatform !== 'facebook' && normPlatform !== 'instagram') {
+      return res.status(400).json({
+        error: 'Specify an explicit social platform (facebook or instagram). Use the WhatsApp endpoint for WhatsApp messages.',
+      });
+    }
+
+    const contact = conv.contactId
+      ? store.contacts.find((c) => c.id === conv.contactId && c.tenantId === tenantId)
+      : undefined;
+    if (!contact) {
+      return res.status(400).json({ error: 'This conversation is not linked to a contact with a social identity.' });
+    }
+
+    const ident = buildEffectiveContactIdentities(tenantId, contact).find((i) => i.platform === normPlatform);
+    if (!ident) {
+      return res.status(400).json({
+        error: `This contact has no linked ${PLATFORM_LABELS[normPlatform]} identity. No message was sent on another channel.`,
+      });
+    }
+
+    const account = accountId
+      ? findSocialAccountById(accountId)
+      : findSocialAccountById(ident.sourceAccountId || '') ||
+        listSocialAccounts(tenantId).find((a) => a.platform === normPlatform && a.status === 'connected');
+
+    if (!account || account.tenantId !== tenantId || account.platform !== normPlatform) {
+      return res.status(404).json({ error: `Connected ${PLATFORM_LABELS[normPlatform]} account not found.` });
+    }
+    if (account.status !== 'connected' || !account.accessTokenEnc) {
+      return res.status(400).json({
+        error: `${PLATFORM_LABELS[normPlatform]} account requires reconnection before sending messages.`,
+      });
+    }
+
+    try {
+      const token = decryptSocialToken(account.accessTokenEnc);
+      const sent =
+        normPlatform === 'facebook'
+          ? await sendFacebookMessage(token, ident.externalId, cleanContent, fetchFn)
+          : await sendInstagramMessage(token, account.providerAccountId, ident.externalId, cleanContent, fetchFn);
+
+      const now = new Date().toISOString();
+      const msgId = `m_${crypto.randomBytes(6).toString('hex')}`;
+      const externalMessageId = sent.messageId || `${normPlatform}_out_${msgId}`;
+      const message: Message = {
+        id: msgId,
+        tenantId,
+        conversationId: conv.id,
+        externalMessageId,
+        senderId: auth.id,
+        senderName: auth.name,
+        senderType: 'agent',
+        messageType: 'text',
+        content: cleanContent,
+        status: 'sent',
+        sentAt: now,
+        createdAt: now,
+        platform: normPlatform,
+      };
+      store.messages.push(message);
+      conv.lastMessagePreview = cleanContent.slice(0, 140);
+      conv.lastMessageAt = now;
+      contact.lastActivityAt = now;
+      storeSaver();
+
+      const sourceMeta: MessageSourceMetadata = {
+        tenantId,
+        messageId: msgId,
+        conversationId: conv.id,
+        platform: normPlatform,
+        providerAccountId: account.providerAccountId,
+        providerConversationId: `${normPlatform}:${account.providerAccountId}:${ident.externalId}`,
+        providerMessageId: externalMessageId,
+        senderExternalId: account.providerAccountId,
+        senderName: auth.name,
+        sentAt: now,
+        messageType: 'text',
+        direction: 'outbound',
+      };
+      setMessageSource(sourceMeta);
+
+      publishRealtimeEvent({
+        tenantId,
+        type: 'message.created',
+        payload: { conversationId: conv.id, messageId: msgId, platform: normPlatform },
+      });
+      publishRealtimeEvent({
+        tenantId,
+        type: 'conversation.updated',
+        payload: { conversationId: conv.id, platform: normPlatform },
+      });
+
+      res.status(201).json({ message, conversation: conv, messageSource: sourceMeta });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to send social message.';
+      if (isTokenExpiredError(err)) {
+        setSocialAccountStatus(account.id, 'needs_reauth', msg);
+      }
+      return res.status(mapProviderErrorStatus(err)).json({ error: msg });
+    }
+  });
+}
