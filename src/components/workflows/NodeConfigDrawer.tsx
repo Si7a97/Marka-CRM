@@ -146,7 +146,7 @@ export function NodeConfigDrawer({
         ) : field.type === 'text' || field.type === 'json' ? (
           <textarea
             rows={field.type === 'json' ? 4 : 3}
-            value={typeof rawVal === 'string' ? rawVal : JSON.stringify(rawVal, null, 2)}
+            value={typeof rawVal === 'string' ? rawVal : rawVal === undefined ? '' : JSON.stringify(rawVal, null, 2)}
             onChange={(e) => {
               if (field.type === 'json') {
                 try {

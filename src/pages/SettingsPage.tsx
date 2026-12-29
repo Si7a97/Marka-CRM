@@ -2676,7 +2676,11 @@ export function SettingsPage({
               try {
                 if (impMode === 'json') {
                   const parsed = JSON.parse(impRawText);
-                  const chats = Array.isArray(parsed) ? parsed : parsed.chats;
+                  const chats = Array.isArray(parsed)
+                    ? parsed
+                    : parsed && typeof parsed === 'object'
+                      ? (parsed as { chats?: unknown[] }).chats
+                      : undefined;
                   await onImportHistoryWA({ mode: 'json', chats });
                 } else {
                   await onImportHistoryWA({

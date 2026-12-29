@@ -273,7 +273,7 @@ export default function App() {
     params.delete('token');
     params.delete('inviteToken');
     const nextSearch = params.toString();
-    const nextPath = window.location.pathname === '/activate' ? '/' : window.location.pathname;
+    const nextPath = window.location.pathname === '/activate' ? '/login' : window.location.pathname;
     window.history.replaceState({}, '', `${nextPath}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`);
   }, []);
 
@@ -282,6 +282,21 @@ export default function App() {
     setNeedsSetup(false);
     setAuthUser(payload.user);
     setTenantId(payload.user.tenantId);
+    const currentPath = window.location.pathname.length > 1
+      ? window.location.pathname.replace(/\/+$/, '')
+      : window.location.pathname;
+    const params = new URLSearchParams(window.location.search);
+    const hasOAuthReturn =
+      params.has('settingsTab') ||
+      params.has('ghlStatus') ||
+      params.has('ghlCompany') ||
+      params.has('ghlLocation');
+    if (
+      !hasOAuthReturn &&
+      (currentPath === '/' || currentPath === '/login' || currentPath === '/signin' || currentPath === '/activate')
+    ) {
+      window.history.replaceState({}, '', '/app');
+    }
     if (payload.redirectTo === 'profile') {
       setSettingsInitialTab('profile');
       setActivePage('settings');
@@ -306,6 +321,7 @@ export default function App() {
       setWorkspace(null);
       setDashboard(null);
       setActivePage('dashboard');
+      window.history.replaceState({}, '', '/login');
     }
   }
 
@@ -757,6 +773,7 @@ export default function App() {
               users={workspace.users}
               currency={workspace.tenant.currency}
               lang={lang}
+              onToast={showToast}
               onCreateOpportunity={async (body) => {
                 const res = await api.createOpportunity(tenantId, body);
                 setWorkspace((prev) =>

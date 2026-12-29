@@ -221,30 +221,36 @@ export function AutomationPage({
   );
 
   const handleUndo = useCallback(() => {
-    setUndoStack((u) => {
-      if (u.length === 0) return u;
-      const prev = u[u.length - 1];
-      setRedoStack((r) => [...r, graph]);
-      setGraph(prev);
-      setDirty(true);
-      return u.slice(0, -1);
-    });
-  }, [graph]);
+    if (undoStack.length === 0) return;
+    const prev = undoStack[undoStack.length - 1];
+    setUndoStack((u) => u.slice(0, -1));
+    setRedoStack((r) => [...r, graph]);
+    setGraph(prev);
+    setDirty(true);
+  }, [undoStack, graph]);
 
   const handleRedo = useCallback(() => {
-    setRedoStack((r) => {
-      if (r.length === 0) return r;
-      const next = r[r.length - 1];
-      setUndoStack((u) => [...u, graph]);
-      setGraph(next);
-      setDirty(true);
-      return r.slice(0, -1);
-    });
-  }, [graph]);
+    if (redoStack.length === 0) return;
+    const next = redoStack[redoStack.length - 1];
+    setRedoStack((r) => r.slice(0, -1));
+    setUndoStack((u) => [...u, graph]);
+    setGraph(next);
+    setDirty(true);
+  }, [redoStack, graph]);
 
-  // Keyboard shortcuts for Undo / Redo
+  // Keyboard shortcuts for Undo / Redo (skip when editing text fields)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         if (e.shiftKey) handleRedo();

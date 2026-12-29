@@ -858,7 +858,7 @@ async function continueExecution(
  * `resumeAt` or `timeoutAt` has elapsed, or whose `until_condition` now passes.
  */
 export async function resumeDueWorkflowExecutions(
-  deps: Omit<GraphExecutionDeps, 'tenantId'>
+  deps: Omit<GraphExecutionDeps, 'tenantId'> & { tenantId?: string }
 ): Promise<{ resumed: number; timedOut: number; failed: number }> {
   const now = deps.nowOverride ? deps.nowOverride() : new Date();
   const nowMs = now.getTime();
@@ -866,7 +866,7 @@ export async function resumeDueWorkflowExecutions(
   let timedOut = 0;
   let failed = 0;
 
-  for (const exec of listWaitingExecutions()) {
+  for (const exec of listWaitingExecutions(deps.tenantId ? { tenantId: deps.tenantId } : undefined)) {
     if (!exec.waitState) continue;
     const wf = deps.store.workflows.find((w) => w.id === exec.workflowId && w.tenantId === exec.tenantId);
     if (!wf) continue;

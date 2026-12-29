@@ -435,7 +435,7 @@ export function DashboardPage({
                       {member.activeConversations}
                     </td>
                     <td className="px-4 py-2.5 text-end font-mono text-xs tabular-nums" style={{ color: 'var(--ar-text-secondary)' }}>
-                      {member.avgResponseMinutes.toFixed(1)}m
+                      {(Number(member.avgResponseMinutes) || 0).toFixed(1)}m
                     </td>
                     <td className="px-5 py-2.5 text-end font-mono text-xs tabular-nums" style={{ color: 'var(--ar-text)' }}>
                       {member.resolvedCount}

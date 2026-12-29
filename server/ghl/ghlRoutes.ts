@@ -434,23 +434,27 @@ export function registerGhlRoutes(app: Express, deps: GhlRouteDeps): void {
     requirePermission('settings:manage'),
     async (req: Request, res: Response) => {
       const auth = req.auth!;
-      const result = await exchangeCompanyTokenForLocation({
-        companyId: req.params.companyId,
-        locationId: req.params.locationId,
-        tenantId: auth.tenantId,
-        linkedBy: auth.name,
-      });
-      if (!result.ok) {
-        return res.status(result.status).json({ error: result.error });
+      try {
+        const result = await exchangeCompanyTokenForLocation({
+          companyId: req.params.companyId,
+          locationId: req.params.locationId,
+          tenantId: auth.tenantId,
+          linkedBy: auth.name,
+        });
+        if (!result.ok) {
+          return res.status(result.status).json({ error: result.error });
+        }
+        auditLogger(
+          auth.tenantId,
+          auth.name,
+          `Connected GoHighLevel location ${result.location.locationId} from agency ${req.params.companyId}`,
+          'ghl_location',
+          result.location.locationId
+        );
+        res.json({ location: toPublicLocation(result.location) });
+      } catch (err) {
+        res.status(502).json({ error: err instanceof Error ? err.message : 'Failed to connect GoHighLevel location.' });
       }
-      auditLogger(
-        auth.tenantId,
-        auth.name,
-        `Connected GoHighLevel location ${result.location.locationId} from agency ${req.params.companyId}`,
-        'ghl_location',
-        result.location.locationId
-      );
-      res.json({ location: toPublicLocation(result.location) });
     }
   );
 
@@ -481,10 +485,14 @@ export function registerGhlRoutes(app: Express, deps: GhlRouteDeps): void {
       const auth = req.auth!;
       const scoped = requireLocationForTenant(auth.tenantId, req.params.locationId);
       if (!scoped.ok) return res.status(404).json({ error: scoped.error });
-      const refreshed = await refreshLocationTokens(req.params.locationId);
-      if (!refreshed.ok) return res.status(502).json({ error: refreshed.error });
-      const loc = getLocation(req.params.locationId);
-      res.json({ ok: true, location: loc ? toPublicLocation(loc) : null });
+      try {
+        const refreshed = await refreshLocationTokens(req.params.locationId);
+        if (!refreshed.ok) return res.status(502).json({ error: refreshed.error });
+        const loc = getLocation(req.params.locationId);
+        res.json({ ok: true, location: loc ? toPublicLocation(loc) : null });
+      } catch (err) {
+        res.status(502).json({ error: err instanceof Error ? err.message : 'Failed to refresh GoHighLevel token.' });
+      }
     }
   );
 
@@ -498,9 +506,9 @@ export function registerGhlRoutes(app: Express, deps: GhlRouteDeps): void {
       const query = typeof req.query.q === 'string' ? req.query.q : '';
       const scoped = requireLocationForTenant(auth.tenantId, locationId);
       if (!scoped.ok) return res.status(400).json({ error: scoped.error });
-      const token = await ensureFreshAccessToken(scoped.location.locationId);
-      if (!token.ok) return res.status(502).json({ error: token.error });
       try {
+        const token = await ensureFreshAccessToken(scoped.location.locationId);
+        if (!token.ok) return res.status(502).json({ error: token.error });
         const contacts = await createGhlClient().searchContacts(scoped.location.locationId, query, token.accessToken);
         res.json({ contacts });
       } catch (err) {
@@ -757,27 +765,31 @@ export function registerGhlRoutes(app: Express, deps: GhlRouteDeps): void {
       const scoped = requireLocationForTenant(auth.tenantId, body.locationId);
       if (!scoped.ok) return res.status(400).json({ error: scoped.error });
       if (!body.messageId) return res.status(400).json({ error: 'messageId is required.' });
-      const result = await syncMessageToGhlNative({
-        store: storeGetter(),
-        tenantId: auth.tenantId,
-        locationId: scoped.location.locationId,
-        messageId: body.messageId,
-      });
-      if (result.status === 'synced' || result.status === 'duplicate') {
-        if (result.status === 'synced') {
-          auditLogger(
-            auth.tenantId,
-            auth.name,
-            `Synced message ${body.messageId} to GoHighLevel Conversations`,
-            'ghl_message_sync',
-            body.messageId
-          );
+      try {
+        const result = await syncMessageToGhlNative({
+          store: storeGetter(),
+          tenantId: auth.tenantId,
+          locationId: scoped.location.locationId,
+          messageId: body.messageId,
+        });
+        if (result.status === 'synced' || result.status === 'duplicate') {
+          if (result.status === 'synced') {
+            auditLogger(
+              auth.tenantId,
+              auth.name,
+              `Synced message ${body.messageId} to GoHighLevel Conversations`,
+              'ghl_message_sync',
+              body.messageId
+            );
+          }
+          return res.json(result);
         }
-        return res.json(result);
+        if (result.status === 'unsupported') return res.status(409).json(result);
+        const notFound = result.error === 'Message not found.' || result.error === 'Conversation not found.';
+        return res.status(notFound ? 404 : 502).json(result);
+      } catch (err) {
+        return res.status(502).json({ error: err instanceof Error ? err.message : 'GoHighLevel message sync failed.' });
       }
-      if (result.status === 'unsupported') return res.status(409).json(result);
-      const notFound = result.error === 'Message not found.' || result.error === 'Conversation not found.';
-      return res.status(notFound ? 404 : 502).json(result);
     }
   );
 

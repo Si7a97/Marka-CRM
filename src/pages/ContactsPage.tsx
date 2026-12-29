@@ -122,33 +122,40 @@ export function ContactsPage({
   }
 
   function handleExportCsv() {
+    const neutralize = (raw: string, allowPhone = false): string => {
+      const s = String(raw);
+      if (allowPhone && /^\+[\d\s()-]+$/.test(s.trim())) return s;
+      return /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+    };
     const header = ['Name', 'WhatsApp Name', 'Phone', 'Email', 'Company', 'City', 'Budget', 'Status', 'Source', 'Tags', 'Assigned User'];
     const rows = filtered.map((c) => {
       const assigned = users.find((u) => u.id === c.assignedUserId)?.name || 'Unassigned';
       return [
-        c.name,
-        c.whatsappName || '',
-        c.phone,
-        c.email || '',
-        c.company || '',
-        c.city || '',
-        c.budget || '',
-        c.leadStatus || 'new',
-        c.source,
-        c.tags.join('; '),
-        assigned,
+        neutralize(c.name),
+        neutralize(c.whatsappName || ''),
+        neutralize(c.phone, true),
+        neutralize(c.email || ''),
+        neutralize(c.company || ''),
+        neutralize(c.city || ''),
+        neutralize(c.budget || ''),
+        neutralize(c.leadStatus || 'new'),
+        neutralize(c.source),
+        neutralize(c.tags.join('; ')),
+        neutralize(assigned),
       ]
-        .map((val) => `"${String(val).replace(/"/g, '""')}"`)
+        .map((val) => `"${val.replace(/"/g, '""')}"`)
         .join(',');
     });
-    const csv = [header.join(','), ...rows].join('\n');
+    const csv = '\uFEFF' + [header.join(','), ...rows].join('\r\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = 'marka-contacts.csv';
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   return (
@@ -311,9 +318,14 @@ export function ContactsPage({
             </div>
             <div className="flex items-center gap-1 shrink-0">
               <button
+                type="button"
                 onClick={async () => {
-                  await onDeleteContact(selected.id);
-                  setSelectedId(null);
+                  try {
+                    await onDeleteContact(selected.id);
+                    setSelectedId(null);
+                  } catch (err) {
+                    onToast(err instanceof Error ? err.message : (isAr ? 'فشل حذف جهة الاتصال.' : 'Failed to delete contact.'), 'err');
+                  }
                 }}
                 className="p-1.5 rounded-md cursor-pointer opacity-70 hover:opacity-100"
                 style={{ color: 'var(--ar-danger)' }}

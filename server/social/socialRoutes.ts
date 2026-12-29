@@ -3016,8 +3016,12 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     if (item.status === 'published') {
       return res.status(400).json({ error: 'This item has already been published to all targets.' });
     }
-    const completed = await executeContentItem(item.id, 'initial');
-    return res.status(completed?.status === 'failed' ? 400 : 200).json({ item: completed || item });
+    try {
+      const completed = await executeContentItem(item.id, 'initial');
+      return res.status(completed?.status === 'failed' ? 400 : 200).json({ item: completed || item });
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to publish social content.' });
+    }
   });
 
   app.post('/api/v1/social/content/:id/retry', requireAuth, requireSocialOperations, async (req, res) => {
@@ -3029,8 +3033,12 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     if (!hasFailed) {
       return res.status(400).json({ error: 'There are no failed targets to retry.' });
     }
-    const completed = await executeContentItem(item.id, 'retry_failed');
-    return res.status(completed?.status === 'failed' ? 400 : 200).json({ item: completed || item });
+    try {
+      const completed = await executeContentItem(item.id, 'retry_failed');
+      return res.status(completed?.status === 'failed' ? 400 : 200).json({ item: completed || item });
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to retry social content.' });
+    }
   });
 
   app.get('/api/v1/social/accounts/:id/insights', requireAuth, requireSettingsView, async (req, res) => {

@@ -4878,21 +4878,21 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     const auth = req.auth!;
     const tenantId = auth.tenantId;
     const existing = ensureSingleTenantSession(tenantId);
-    const existingAuthStatus = wa.getAuthStateStatusAsync
-      ? await wa.getAuthStateStatusAsync(tenantId)
-      : wa.getAuthStateStatus(tenantId);
-    if (existing && (existing.status === 'Connected' || existingAuthStatus === 'authenticated')) {
-      return res.status(409).json({
-        error: 'An authenticated WhatsApp session already exists for this business. Disconnect or explicitly reset before linking a new phone.',
-        session: sanitizeSessionForAuth(auth, tenantId, existing),
-        requiresExplicitReset: true,
-      });
-    }
-    const { phoneNumber } = (req.body || {}) as { phoneNumber?: string };
-    if (!phoneNumber?.trim()) {
-      return res.status(400).json({ error: 'Phone number with country code is required.' });
-    }
     try {
+      const existingAuthStatus = wa.getAuthStateStatusAsync
+        ? await wa.getAuthStateStatusAsync(tenantId)
+        : wa.getAuthStateStatus(tenantId);
+      if (existing && (existing.status === 'Connected' || existingAuthStatus === 'authenticated')) {
+        return res.status(409).json({
+          error: 'An authenticated WhatsApp session already exists for this business. Disconnect or explicitly reset before linking a new phone.',
+          session: sanitizeSessionForAuth(auth, tenantId, existing),
+          requiresExplicitReset: true,
+        });
+      }
+      const { phoneNumber } = (req.body || {}) as { phoneNumber?: string };
+      if (!phoneNumber?.trim()) {
+        return res.status(400).json({ error: 'Phone number with country code is required.' });
+      }
       const result = await wa.requestLivePairingCode(tenantId, phoneNumber.trim());
       result.session.linkedByName = auth.name;
       auditLogger(
@@ -4929,18 +4929,22 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     session.lastSeenAt = new Date().toISOString();
     auditLogger(tenantId, auth.name, `Connected shared WhatsApp session (${session.phoneNumber})`, 'whatsapp_session', session.id);
 
-    let historySync: WhatsAppHistorySyncSummary | undefined;
-    if (syncHistory !== false) {
-      historySync = await ingestWhatsAppHistoryChats(
-        tenantId,
-        session,
-        buildSessionHistorySnapshot(tenantId, session.phoneNumber),
-        'pair_auto'
-      );
-    }
+    try {
+      let historySync: WhatsAppHistorySyncSummary | undefined;
+      if (syncHistory !== false) {
+        historySync = await ingestWhatsAppHistoryChats(
+          tenantId,
+          session,
+          buildSessionHistorySnapshot(tenantId, session.phoneNumber),
+          'pair_auto'
+        );
+      }
 
-    storeSaver();
-    res.json({ session: sanitizeSessionForAuth(auth, tenantId, session), historySync });
+      storeSaver();
+      res.json({ session: sanitizeSessionForAuth(auth, tenantId, session), historySync });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to confirm WhatsApp session.' });
+    }
   });
 
   app.post('/api/v1/whatsapp/sync-history', requireAuth, requirePermission('whatsapp:sync_history'), async (req, res) => {
@@ -4951,15 +4955,19 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     if (session.status !== 'Connected') {
       return res.status(400).json({ error: 'Connect WhatsApp session first before syncing chat history.' });
     }
-    const historySync = await ingestWhatsAppHistoryChats(
-      tenantId,
-      session,
-      buildSessionHistorySnapshot(tenantId, session.phoneNumber),
-      'manual_sync'
-    );
-    session.lastSeenAt = new Date().toISOString();
-    storeSaver();
-    res.json({ session: sanitizeSessionForAuth(auth, tenantId, session), historySync });
+    try {
+      const historySync = await ingestWhatsAppHistoryChats(
+        tenantId,
+        session,
+        buildSessionHistorySnapshot(tenantId, session.phoneNumber),
+        'manual_sync'
+      );
+      session.lastSeenAt = new Date().toISOString();
+      storeSaver();
+      res.json({ session: sanitizeSessionForAuth(auth, tenantId, session), historySync });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to sync WhatsApp history.' });
+    }
   });
 
   app.post('/api/v1/whatsapp/import-history', requireAuth, requirePermission('whatsapp:sync_history'), async (req, res) => {
@@ -5121,19 +5129,23 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     if (!wa.runSafeRecovery) {
       return res.status(501).json({ error: 'Safe recovery handler unavailable.' });
     }
-    const result = await wa.runSafeRecovery(tenantId);
-    auditLogger(
-      tenantId,
-      auth.name,
-      `Ran safe WhatsApp recovery (${result.action}, credentials preserved)`,
-      'whatsapp_session',
-      existing.id
-    );
-    storeSaver();
-    res.json({
-      ...result,
-      session: sanitizeSessionForAuth(auth, tenantId, ensureSingleTenantSession(tenantId)),
-    });
+    try {
+      const result = await wa.runSafeRecovery(tenantId);
+      auditLogger(
+        tenantId,
+        auth.name,
+        `Ran safe WhatsApp recovery (${result.action}, credentials preserved)`,
+        'whatsapp_session',
+        existing.id
+      );
+      storeSaver();
+      res.json({
+        ...result,
+        session: sanitizeSessionForAuth(auth, tenantId, ensureSingleTenantSession(tenantId)),
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Safe WhatsApp recovery failed.' });
+    }
   });
 
   // ==================== CONTACTS, TAGS & CUSTOM FIELDS ====================
@@ -5316,7 +5328,12 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       return res.json({ contact, updated: false, status: 'unavailable' });
     }
 
-    const picUrl = await wa.fetchContactProfilePictureUrl(tenantId, contact.whatsappId);
+    let picUrl: string | null = null;
+    try {
+      picUrl = await wa.fetchContactProfilePictureUrl(tenantId, contact.whatsappId);
+    } catch {
+      picUrl = null;
+    }
     if (!store.contactAvatarCache) store.contactAvatarCache = {};
     if (!store.contactAvatarCache[tenantId]) store.contactAvatarCache[tenantId] = {};
 
@@ -6987,21 +7004,25 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       conversationId?: string;
       testMode?: boolean;
     };
-    const result = await executeWorkflowAction(req.params.actionId, params || {}, {
-      store,
-      tenantId: auth.tenantId,
-      workflowId: 'action_test',
-      executionId: `atest_${Date.now()}`,
-      contactId,
-      conversationId,
-      userPermissions: auth.permissions,
-      variables: {},
-      testMode: testMode !== false,
-      saveStore: storeSaver,
-      auditLogger,
-      outgoingDispatcher,
-    });
-    res.json({ result });
+    try {
+      const result = await executeWorkflowAction(req.params.actionId, params || {}, {
+        store,
+        tenantId: auth.tenantId,
+        workflowId: 'action_test',
+        executionId: `atest_${Date.now()}`,
+        contactId,
+        conversationId,
+        userPermissions: auth.permissions,
+        variables: {},
+        testMode: testMode !== false,
+        saveStore: storeSaver,
+        auditLogger,
+        outgoingDispatcher,
+      });
+      res.json({ result });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Workflow action test failed.' });
+    }
   });
 
   app.get('/api/v1/workflows/v2/variables', requireAuth, requirePermission('workflows:read'), (req, res) => {
@@ -7047,16 +7068,20 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
 
   app.post('/api/v1/workflows/v2/executions/:execId/resume', requireAuth, requirePermission('workflows:manage'), async (req, res) => {
     const auth = req.auth!;
-    const exec = await resumeWorkflowExecution(req.params.execId, {
-      store: storeGetter(),
-      tenantId: auth.tenantId,
-      userPermissions: auth.permissions,
-      saveStore: storeSaver,
-      auditLogger,
-      outgoingDispatcher,
-    });
-    if (!exec) return res.status(404).json({ error: 'Paused execution not found.' });
-    res.json({ execution: exec });
+    try {
+      const exec = await resumeWorkflowExecution(req.params.execId, {
+        store: storeGetter(),
+        tenantId: auth.tenantId,
+        userPermissions: auth.permissions,
+        saveStore: storeSaver,
+        auditLogger,
+        outgoingDispatcher,
+      });
+      if (!exec) return res.status(404).json({ error: 'Paused execution not found.' });
+      res.json({ execution: exec });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to resume workflow execution.' });
+    }
   });
 
   app.post('/api/v1/workflows/v2/executions/:execId/cancel', requireAuth, requirePermission('workflows:manage'), (req, res) => {
@@ -7065,15 +7090,21 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     res.json({ execution: exec });
   });
 
-  app.post('/api/v1/workflows/v2/resume-due', requireAuth, requirePermission('workflows:manage'), async (_req, res) => {
-    const summary = await resumeDueWorkflowExecutions({
-      store: storeGetter(),
-      userPermissions: ['*'],
-      saveStore: storeSaver,
-      auditLogger,
-      outgoingDispatcher,
-    });
-    res.json(summary);
+  app.post('/api/v1/workflows/v2/resume-due', requireAuth, requirePermission('workflows:manage'), async (req, res) => {
+    const auth = req.auth!;
+    try {
+      const summary = await resumeDueWorkflowExecutions({
+        store: storeGetter(),
+        tenantId: auth.tenantId,
+        userPermissions: auth.permissions,
+        saveStore: storeSaver,
+        auditLogger,
+        outgoingDispatcher,
+      });
+      res.json(summary);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to resume due workflow executions.' });
+    }
   });
 
   app.get('/api/v1/workflows/v2/:id/graph', requireAuth, requirePermission('workflows:read'), (req, res) => {
@@ -7168,22 +7199,26 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       triggerEvent?: string;
       payload?: Record<string, unknown>;
     };
-    const execution = await startWorkflowGraphExecution({
-      workflow: wf,
-      triggerEvent: triggerEvent || wf.triggerType,
-      triggerPayload: payload || {},
-      contactId,
-      testMode: true, // NEVER sends real customer messages!
-      deps: {
-        store,
-        tenantId: auth.tenantId,
-        userPermissions: auth.permissions,
-        saveStore: storeSaver,
-        auditLogger,
-        outgoingDispatcher,
-      },
-    });
-    res.json({ execution });
+    try {
+      const execution = await startWorkflowGraphExecution({
+        workflow: wf,
+        triggerEvent: triggerEvent || wf.triggerType,
+        triggerPayload: payload || {},
+        contactId,
+        testMode: true, // NEVER sends real customer messages!
+        deps: {
+          store,
+          tenantId: auth.tenantId,
+          userPermissions: auth.permissions,
+          saveStore: storeSaver,
+          auditLogger,
+          outgoingDispatcher,
+        },
+      });
+      res.json({ execution });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Workflow test run failed.' });
+    }
   });
 
   // ==================== UNIVERSAL EVENT REGISTRY & CUSTOM WEBHOOK TRIGGERS ====================
@@ -7855,21 +7890,25 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     const store = storeGetter();
     const agent = store.aiAgents.find((a) => a.tenantId === auth.tenantId);
     if (!agent) return res.status(400).json({ error: 'No AI agent configured.' });
-    const result = await executeAIAction(
-      req.params.actionId,
-      req.body?.args || {},
-      {
-        store,
-        tenantId: auth.tenantId,
-        agent,
-        userPermissions: auth.permissions,
-        saveStore: storeSaver,
-        auditLogger,
-        outgoingDispatcher,
-      },
-      { skipAgentAllowlistCheck: true }
-    );
-    res.json({ execution: result });
+    try {
+      const result = await executeAIAction(
+        req.params.actionId,
+        req.body?.args || {},
+        {
+          store,
+          tenantId: auth.tenantId,
+          agent,
+          userPermissions: auth.permissions,
+          saveStore: storeSaver,
+          auditLogger,
+          outgoingDispatcher,
+        },
+        { skipAgentAllowlistCheck: true }
+      );
+      res.json({ execution: result });
+    } catch (err) {
+      handleAIError(res, err);
+    }
   });
 
   app.get('/api/v1/ai/v2/action-executions', requireAuth, requirePermission('ai:manage'), (req, res) => {
@@ -7894,71 +7933,75 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
   app.post('/api/v1/ai/v2/group-live-reply/process-due', requireAuth, requirePermission('ai:manage'), async (req, res) => {
     const tenantId = req.auth!.tenantId;
     const store = storeGetter();
-    const summary = await processDueGroupLiveReplyJobs(
-      {
-        store,
-        saveStore: storeSaver,
-        auditLogger,
-        outgoingDispatcher,
-        isTenantConnected: (tid) => wa.isLiveSocketConnected(tid),
-        executeJob: async ({ job, agent, conversation, config, quotedTarget }) => {
-          const sess = store.sessions.find((s) => s.tenantId === job.tenantId);
-          const aiRes = await runConversationAIPipeline({
-            store,
-            tenantId: job.tenantId,
-            agent,
-            conversation,
-            userMessageOverride: job.transcription || job.content || `[${job.messageType} message]`,
-            dispatchReply: true,
-            idempotencyKey: `wa_glr:${job.externalMessageId}`,
-            sessionId: job.sessionId,
-            ownAccountJid: sess?.phoneNumber ? `${sess.phoneNumber.replace(/[^\d]/g, '')}@s.whatsapp.net` : undefined,
-            ownPhoneNumber: sess?.phoneNumber,
-            currentMessageMeta: {
-              externalMessageId: job.externalMessageId,
-              senderJid: job.senderJid,
-              senderName: job.senderName,
-              senderType: 'contact',
-              messageType: job.messageType,
-              text: job.content,
-              transcription: job.transcription,
-              hasMedia: job.messageType !== 'text',
-              replyToMessageId: job.replyToMessageId,
-              quotedMessageContent: job.quotedMessageContent,
-              quotedSenderJid: job.quotedSenderJid,
-              quotedFromMe: job.quotedFromMe,
-              mentionedJids: job.mentionedJids,
-              timestamp: job.createdAt,
-            },
-            quotedTarget,
-            maxGroupContextMessages: config.maxGroupContextMessages,
-            bypassPolicyCheck: true,
-            saveStore: storeSaver,
-            auditLogger,
-            outgoingDispatcher,
-          });
-          return {
-            reply: aiRes.reply,
-            model: aiRes.log.model,
-            kbRetrievalStatus: aiRes.log.kbRetrievalStatus,
-            actionsExecuted: aiRes.actionsExecuted.map((a) => ({
-              actionId: a.actionId,
-              status: a.status,
-              durationMs: a.durationMs,
-            })),
-            outgoingMessageId: aiRes.dispatched?.messageId,
-            outgoingStatus: aiRes.log.outgoingStatus,
-            shouldHandoff: aiRes.shouldHandoff,
-            skipped: aiRes.skipped,
-            skipReason: aiRes.skipReason,
-            error: aiRes.log.status === 'failed' ? aiRes.log.errorMessage || 'AI generation failed.' : undefined,
-            totalDurationMs: aiRes.log.totalDurationMs,
-          };
+    try {
+      const summary = await processDueGroupLiveReplyJobs(
+        {
+          store,
+          saveStore: storeSaver,
+          auditLogger,
+          outgoingDispatcher,
+          isTenantConnected: (tid) => wa.isLiveSocketConnected(tid),
+          executeJob: async ({ job, agent, conversation, config, quotedTarget }) => {
+            const sess = store.sessions.find((s) => s.tenantId === job.tenantId);
+            const aiRes = await runConversationAIPipeline({
+              store,
+              tenantId: job.tenantId,
+              agent,
+              conversation,
+              userMessageOverride: job.transcription || job.content || `[${job.messageType} message]`,
+              dispatchReply: true,
+              idempotencyKey: `wa_glr:${job.externalMessageId}`,
+              sessionId: job.sessionId,
+              ownAccountJid: sess?.phoneNumber ? `${sess.phoneNumber.replace(/[^\d]/g, '')}@s.whatsapp.net` : undefined,
+              ownPhoneNumber: sess?.phoneNumber,
+              currentMessageMeta: {
+                externalMessageId: job.externalMessageId,
+                senderJid: job.senderJid,
+                senderName: job.senderName,
+                senderType: 'contact',
+                messageType: job.messageType,
+                text: job.content,
+                transcription: job.transcription,
+                hasMedia: job.messageType !== 'text',
+                replyToMessageId: job.replyToMessageId,
+                quotedMessageContent: job.quotedMessageContent,
+                quotedSenderJid: job.quotedSenderJid,
+                quotedFromMe: job.quotedFromMe,
+                mentionedJids: job.mentionedJids,
+                timestamp: job.createdAt,
+              },
+              quotedTarget,
+              maxGroupContextMessages: config.maxGroupContextMessages,
+              bypassPolicyCheck: true,
+              saveStore: storeSaver,
+              auditLogger,
+              outgoingDispatcher,
+            });
+            return {
+              reply: aiRes.reply,
+              model: aiRes.log.model,
+              kbRetrievalStatus: aiRes.log.kbRetrievalStatus,
+              actionsExecuted: aiRes.actionsExecuted.map((a) => ({
+                actionId: a.actionId,
+                status: a.status,
+                durationMs: a.durationMs,
+              })),
+              outgoingMessageId: aiRes.dispatched?.messageId,
+              outgoingStatus: aiRes.log.outgoingStatus,
+              shouldHandoff: aiRes.shouldHandoff,
+              skipped: aiRes.skipped,
+              skipReason: aiRes.skipReason,
+              error: aiRes.log.status === 'failed' ? aiRes.log.errorMessage || 'AI generation failed.' : undefined,
+              totalDurationMs: aiRes.log.totalDurationMs,
+            };
+          },
         },
-      },
-      { tenantId, maxJobs: 20 }
-    );
-    res.json({ summary });
+        { tenantId, maxJobs: 20 }
+      );
+      res.json({ summary });
+    } catch (err) {
+      handleAIError(res, err);
+    }
   });
 
   app.get('/api/v1/ai/v2/health', requireAuth, requirePermission('ai:use'), (req, res) => {
@@ -7986,8 +8029,12 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
 
   app.post('/api/v1/ai/v2/auto-reply-queue/process-due', requireAuth, requirePermission('ai:manage'), async (req, res) => {
     const tenantId = req.auth!.tenantId;
-    const summary = await drainAutoReplyQueue({ tenantId, maxJobs: 20 });
-    res.json({ summary });
+    try {
+      const summary = await drainAutoReplyQueue({ tenantId, maxJobs: 20 });
+      res.json({ summary });
+    } catch (err) {
+      handleAIError(res, err);
+    }
   });
 
   app.get('/api/v1/ai/v2/agents/:id/runtime-config', requireAuth, requirePermission('ai:use'), (req, res) => {

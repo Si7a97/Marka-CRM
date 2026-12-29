@@ -121,7 +121,7 @@ export function AnalyticsPage({ summary, workflows, agents, currency, lang = 'en
                     <td className="px-5 py-3 font-medium text-[13px]" style={{ color: 'var(--ar-text)' }}>{u.name}</td>
                     <td className="px-4 py-3 text-xs" style={{ color: 'var(--ar-text-secondary)' }}>{u.role}</td>
                     <td className="px-4 py-3 text-end font-mono text-xs tabular-nums" style={{ color: 'var(--ar-text)' }}>{u.activeConversations}</td>
-                    <td className="px-4 py-3 text-end font-mono text-xs tabular-nums" style={{ color: 'var(--ar-text-secondary)' }}>{u.avgResponseMinutes.toFixed(1)} min</td>
+                    <td className="px-4 py-3 text-end font-mono text-xs tabular-nums" style={{ color: 'var(--ar-text-secondary)' }}>{(Number(u.avgResponseMinutes) || 0).toFixed(1)} min</td>
                     <td className="px-5 py-3 text-end font-mono text-xs tabular-nums" style={{ color: 'var(--ar-text)' }}>{u.resolvedCount}</td>
                   </tr>
                 ))}

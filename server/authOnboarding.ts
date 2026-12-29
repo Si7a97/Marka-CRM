@@ -776,34 +776,38 @@ export function registerAuthOnboardingRoutes(app: Express, deps: AuthOnboardingD
         });
       }
 
-      const { invitation, activationUrl, delivery } = await issueInvitationForUser({
-        req,
-        user: target.linkedAuth,
-        createdByUserId: auth.id,
-        createdByName: auth.name,
-        workspaceName: tenant?.name || 'MARKA CRM',
-      });
+      try {
+        const { invitation, activationUrl, delivery } = await issueInvitationForUser({
+          req,
+          user: target.linkedAuth,
+          createdByUserId: auth.id,
+          createdByName: auth.name,
+          workspaceName: tenant?.name || 'MARKA CRM',
+        });
 
-      auditLogger(
-        auth.tenantId,
-        auth.name,
-        `Resent invitation to ${target.teamUser.name} [delivery:${delivery.status}]`,
-        'user_invitation',
-        invitation.id
-      );
-      logSecurityEvent('auth.invitation_resent', {
-        actorId: auth.id,
-        targetUserId: target.linkedAuth.id,
-        deliveryStatus: delivery.status,
-      });
-      storeSaver();
-      if (usePostgres()) await flushStore();
+        auditLogger(
+          auth.tenantId,
+          auth.name,
+          `Resent invitation to ${target.teamUser.name} [delivery:${delivery.status}]`,
+          'user_invitation',
+          invitation.id
+        );
+        logSecurityEvent('auth.invitation_resent', {
+          actorId: auth.id,
+          targetUserId: target.linkedAuth.id,
+          deliveryStatus: delivery.status,
+        });
+        storeSaver();
+        if (usePostgres()) await flushStore();
 
-      res.json({
-        invitation: toPublicInvitation(invitation),
-        delivery,
-        activationUrl,
-      });
+        res.json({
+          invitation: toPublicInvitation(invitation),
+          delivery,
+          activationUrl,
+        });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to resend invitation.' });
+      }
     }
   );
 
@@ -828,29 +832,33 @@ export function registerAuthOnboardingRoutes(app: Express, deps: AuthOnboardingD
         }
       }
 
-      if (usePostgres()) {
-        await db
-          .update(userInvitations)
-          .set({ status: 'revoked', revokedAt: nowIso })
-          .where(and(eq(userInvitations.userId, target.linkedAuth.id), eq(userInvitations.status, 'pending')));
+      try {
+        if (usePostgres()) {
+          await db
+            .update(userInvitations)
+            .set({ status: 'revoked', revokedAt: nowIso })
+            .where(and(eq(userInvitations.userId, target.linkedAuth.id), eq(userInvitations.status, 'pending')));
+        }
+
+        auditLogger(
+          auth.tenantId,
+          auth.name,
+          `Revoked pending invitation(s) for ${target.teamUser.name}`,
+          'user_invitation',
+          target.linkedAuth.id
+        );
+        logSecurityEvent('auth.invitation_revoked', {
+          actorId: auth.id,
+          targetUserId: target.linkedAuth.id,
+          count,
+        });
+        storeSaver();
+        if (usePostgres()) await flushStore();
+
+        res.json({ ok: true, revokedCount: count });
+      } catch (err) {
+        res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to revoke invitation.' });
       }
-
-      auditLogger(
-        auth.tenantId,
-        auth.name,
-        `Revoked pending invitation(s) for ${target.teamUser.name}`,
-        'user_invitation',
-        target.linkedAuth.id
-      );
-      logSecurityEvent('auth.invitation_revoked', {
-        actorId: auth.id,
-        targetUserId: target.linkedAuth.id,
-        count,
-      });
-      storeSaver();
-      if (usePostgres()) await flushStore();
-
-      res.json({ ok: true, revokedCount: count });
     }
   );
 
@@ -1017,33 +1025,37 @@ export function registerAuthOnboardingRoutes(app: Express, deps: AuthOnboardingD
       return res.json({ valid: false, reason: 'invalid' });
     }
 
-    const inv = await findInvitationByToken(sha256Hex(rawToken));
-    const check = validateInvitationState(inv);
-    if (!check.valid || !inv) {
-      return res.json({ valid: false, reason: check.reason || 'invalid' });
-    }
+    try {
+      const inv = await findInvitationByToken(sha256Hex(rawToken));
+      const check = validateInvitationState(inv);
+      if (!check.valid || !inv) {
+        return res.json({ valid: false, reason: check.reason || 'invalid' });
+      }
 
-    const store = storeGetter();
-    let user = (store.authUsers || []).find((u) => u.id === inv.userId) || null;
-    if (!user && usePostgres()) {
-      user = await loadAuthUserByIdFromPostgres(inv.userId);
-      if (user) await refreshUserFromDb(user);
-    }
-    if (!user || user.status !== 'pending_activation') {
-      return res.json({ valid: false, reason: user?.status === 'active' ? 'already_used' : 'invalid' });
-    }
+      const store = storeGetter();
+      let user = (store.authUsers || []).find((u) => u.id === inv.userId) || null;
+      if (!user && usePostgres()) {
+        user = await loadAuthUserByIdFromPostgres(inv.userId);
+        if (user) await refreshUserFromDb(user);
+      }
+      if (!user || user.status !== 'pending_activation') {
+        return res.json({ valid: false, reason: user?.status === 'active' ? 'already_used' : 'invalid' });
+      }
 
-    const tenant = store.tenants.find((t) => t.id === inv.tenantId);
-    res.json({
-      valid: true,
-      email: inv.email,
-      name: user.name,
-      role: user.role,
-      workspaceName: tenant?.name || 'MARKA CRM',
-      expiresAt: inv.expiresAt,
-      googleConfigured:
-        deps.googleConfiguredOverride !== undefined ? deps.googleConfiguredOverride : isGoogleAuthConfigured(),
-    });
+      const tenant = store.tenants.find((t) => t.id === inv.tenantId);
+      res.json({
+        valid: true,
+        email: inv.email,
+        name: user.name,
+        role: user.role,
+        workspaceName: tenant?.name || 'MARKA CRM',
+        expiresAt: inv.expiresAt,
+        googleConfigured:
+          deps.googleConfiguredOverride !== undefined ? deps.googleConfiguredOverride : isGoogleAuthConfigured(),
+      });
+    } catch (err) {
+      res.status(500).json({ valid: false, reason: 'invalid', error: err instanceof Error ? err.message : 'Unable to inspect invitation.' });
+    }
   });
 
   app.post('/api/v1/auth/invitations/activate-password', async (req, res) => {
@@ -2313,69 +2325,73 @@ export function registerAuthOnboardingRoutes(app: Express, deps: AuthOnboardingD
     const user = cols.authUsers.find((u) => u.id === auth.id);
     if (!user) return res.status(404).json({ error: 'Account not found.' });
 
-    const existingByUid = usePostgres()
-      ? await loadAuthUserByGoogleUidFromPostgres(googleIdentity.uid)
-      : cols.authUsers.find((u) => u.firebaseUid === googleIdentity.uid) || null;
-    if (existingByUid && existingByUid.id !== user.id) {
-      return res.status(409).json({
-        error: 'This Google account is already linked to another CRM user.',
-      });
-    }
+    try {
+      const existingByUid = usePostgres()
+        ? await loadAuthUserByGoogleUidFromPostgres(googleIdentity.uid)
+        : cols.authUsers.find((u) => u.firebaseUid === googleIdentity.uid) || null;
+      if (existingByUid && existingByUid.id !== user.id) {
+        return res.status(409).json({
+          error: 'This Google account is already linked to another CRM user.',
+        });
+      }
 
-    const nowIso = new Date().toISOString();
-    user.firebaseUid = googleIdentity.uid;
-    user.updatedAt = nowIso;
+      const nowIso = new Date().toISOString();
+      user.firebaseUid = googleIdentity.uid;
+      user.updatedAt = nowIso;
 
-    const identity: AuthIdentityRecord = {
-      id: `ident_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
-      userId: user.id,
-      provider: 'google',
-      providerSubject: googleIdentity.uid,
-      providerEmail: googleIdentity.email.toLowerCase(),
-      emailVerified: true,
-      linkedAt: nowIso,
-      lastUsedAt: nowIso,
-    };
-    upsertMemoryIdentity(store, identity);
+      const identity: AuthIdentityRecord = {
+        id: `ident_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+        userId: user.id,
+        provider: 'google',
+        providerSubject: googleIdentity.uid,
+        providerEmail: googleIdentity.email.toLowerCase(),
+        emailVerified: true,
+        linkedAt: nowIso,
+        lastUsedAt: nowIso,
+      };
+      upsertMemoryIdentity(store, identity);
 
-    if (usePostgres()) {
-      await db.transaction(async (tx) => {
-        await tx
-          .update(authUsers)
-          .set({ firebaseUid: googleIdentity.uid, updatedAt: nowIso })
-          .where(eq(authUsers.id, user.id));
-        await tx
-          .insert(authIdentities)
-          .values({
-            id: identity.id,
-            userId: identity.userId,
-            provider: 'google',
-            providerSubject: identity.providerSubject,
-            providerEmail: identity.providerEmail,
-            emailVerified: true,
-            linkedAt: nowIso,
-            lastUsedAt: nowIso,
-          })
-          .onConflictDoUpdate({
-            target: [authIdentities.userId, authIdentities.provider],
-            set: {
+      if (usePostgres()) {
+        await db.transaction(async (tx) => {
+          await tx
+            .update(authUsers)
+            .set({ firebaseUid: googleIdentity.uid, updatedAt: nowIso })
+            .where(eq(authUsers.id, user.id));
+          await tx
+            .insert(authIdentities)
+            .values({
+              id: identity.id,
+              userId: identity.userId,
+              provider: 'google',
               providerSubject: identity.providerSubject,
               providerEmail: identity.providerEmail,
+              emailVerified: true,
+              linkedAt: nowIso,
               lastUsedAt: nowIso,
-            },
-          });
+            })
+            .onConflictDoUpdate({
+              target: [authIdentities.userId, authIdentities.provider],
+              set: {
+                providerSubject: identity.providerSubject,
+                providerEmail: identity.providerEmail,
+                lastUsedAt: nowIso,
+              },
+            });
+        });
+        markAuthUserHashFromPostgres(user);
+      }
+
+      auditLogger(auth.tenantId, auth.name, 'Linked Google Sign-In identity', 'auth', user.id);
+      storeSaver();
+      if (usePostgres()) await flushStore();
+
+      res.json({
+        ok: true,
+        authProviders: getUserAuthProviders(store, user.id),
       });
-      markAuthUserHashFromPostgres(user);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to link Google identity.' });
     }
-
-    auditLogger(auth.tenantId, auth.name, 'Linked Google Sign-In identity', 'auth', user.id);
-    storeSaver();
-    if (usePostgres()) await flushStore();
-
-    res.json({
-      ok: true,
-      authProviders: getUserAuthProviders(store, user.id),
-    });
   });
 
   app.post(
@@ -2385,36 +2401,55 @@ export function registerAuthOnboardingRoutes(app: Express, deps: AuthOnboardingD
     async (req, res) => {
       const auth = req.auth!;
       const { sendTest } = (req.body || {}) as { sendTest?: boolean };
-      const verification = await verifyEmailTransport();
-      if (!verification.ok || !sendTest) {
-        return res.status(verification.configured ? 200 : 400).json({
+      try {
+        const verification = await verifyEmailTransport();
+        if (!verification.ok || !sendTest) {
+          return res.status(verification.configured ? 200 : 400).json({
+            ...verification,
+            testedSend: false,
+          });
+        }
+
+        const safeEmail = auth.email
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;');
+        const safeProvider = String(verification.provider)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;');
+
+        const delivery = await sendEmail({
+          to: auth.email,
+          subject: 'MARKA CRM — SMTP / Email Delivery Test',
+          text: `This is a configuration verification message sent to ${auth.email} via ${verification.provider}.`,
+          html: `<div style="font-family:Arial,sans-serif;max-width:480px;margin:0 auto;color:#1C1B2E;background:#FFFCF4;border:1px solid #D6CBB3;border-radius:10px;padding:24px;"><h2 style="margin:0 0 10px;font-size:18px;">Email Delivery Verified</h2><p style="margin:0;font-size:13px;line-height:1.6;">MARKA CRM successfully delivered this test message to <strong>${safeEmail}</strong> using provider <strong>${safeProvider}</strong>.</p></div>`,
+        });
+
+        auditLogger(
+          auth.tenantId,
+          auth.name,
+          `Tested email delivery via ${verification.provider} [${delivery.status}]`,
+          'settings_email',
+          auth.id
+        );
+        storeSaver();
+        if (usePostgres()) await flushStore();
+
+        res.status(delivery.delivered ? 200 : 502).json({
           ...verification,
+          testedSend: true,
+          delivery,
+        });
+      } catch (err) {
+        res.status(500).json({
+          ok: false,
+          configured: false,
           testedSend: false,
+          error: err instanceof Error ? err.message : 'Email delivery verification failed.',
         });
       }
-
-      const delivery = await sendEmail({
-        to: auth.email,
-        subject: 'MARKA CRM — SMTP / Email Delivery Test',
-        text: `This is a configuration verification message sent to ${auth.email} via ${verification.provider}.`,
-        html: `<div style="font-family:Arial,sans-serif;max-width:480px;margin:0 auto;color:#1C1B2E;background:#FFFCF4;border:1px solid #D6CBB3;border-radius:10px;padding:24px;"><h2 style="margin:0 0 10px;font-size:18px;">Email Delivery Verified</h2><p style="margin:0;font-size:13px;line-height:1.6;">MARKA CRM successfully delivered this test message to <strong>${auth.email}</strong> using provider <strong>${verification.provider}</strong>.</p></div>`,
-      });
-
-      auditLogger(
-        auth.tenantId,
-        auth.name,
-        `Tested email delivery via ${verification.provider} [${delivery.status}]`,
-        'settings_email',
-        auth.id
-      );
-      storeSaver();
-      if (usePostgres()) await flushStore();
-
-      res.status(delivery.delivered ? 200 : 502).json({
-        ...verification,
-        testedSend: true,
-        delivery,
-      });
     }
   );
 }

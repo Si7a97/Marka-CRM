@@ -1587,6 +1587,23 @@ export function AuthPortal({
               </>
             )}
           </div>
+          <nav
+            aria-label={isAr ? 'روابط عامة' : 'Public links'}
+            className="mt-5 flex flex-wrap items-center justify-center gap-x-4 gap-y-1.5 text-xs"
+            style={{ color: 'var(--ar-text-muted)' }}
+          >
+            <a href="/" className="hover:underline">
+              {isAr ? 'الصفحة الرئيسية' : 'Home'}
+            </a>
+            <span aria-hidden="true">·</span>
+            <a href="/privacy" className="hover:underline">
+              {isAr ? 'سياسة الخصوصية' : 'Privacy Policy'}
+            </a>
+            <span aria-hidden="true">·</span>
+            <a href="/terms" className="hover:underline">
+              {isAr ? 'شروط الخدمة' : 'Terms of Service'}
+            </a>
+          </nav>
         </div>
       </main>
     </div>

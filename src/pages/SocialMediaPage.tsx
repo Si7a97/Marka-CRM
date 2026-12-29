@@ -580,6 +580,7 @@ export function SocialMediaPage({ tenantId, lang, onNavigate, onToast }: SocialM
       {/* COMPOSE */}
       {tab === 'compose' && (
         <SocialPostComposer
+          key={editingContentItem?.id || 'new'}
           accounts={overview.accounts}
           lang={lang}
           canManage={overview.canManage}

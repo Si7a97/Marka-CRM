@@ -14,6 +14,7 @@ interface OpportunitiesPageProps {
   onCreateOpportunity: (body: Partial<Opportunity>) => Promise<void>;
   onUpdateOpportunity: (id: string, body: Partial<Opportunity>) => Promise<void>;
   onDeleteOpportunity: (id: string) => Promise<void>;
+  onToast?: (msg: string, tone?: 'ok' | 'err') => void;
 }
 
 export function OpportunitiesPage({
@@ -26,6 +27,7 @@ export function OpportunitiesPage({
   onCreateOpportunity,
   onUpdateOpportunity,
   onDeleteOpportunity,
+  onToast,
 }: OpportunitiesPageProps) {
   const [activePipelineId, setActivePipelineId] = useState(pipelines[0]?.id || '');
   const [showCreate, setShowCreate] = useState(false);
@@ -57,15 +59,21 @@ export function OpportunitiesPage({
     if (opp.stageId === nextStageId) return;
     const targetStage = pipeline?.stages.find((s) => s.id === nextStageId);
     const isWon = targetStage?.probability === 100 || targetStage?.name.toLowerCase() === 'won';
-    await onUpdateOpportunity(opp.id, {
-      stageId: nextStageId,
-      status: isWon ? 'won' : 'open',
-    });
+    try {
+      await onUpdateOpportunity(opp.id, {
+        stageId: nextStageId,
+        status: isWon ? 'won' : 'open',
+      });
+    } catch (err) {
+      onToast?.(err instanceof Error ? err.message : 'Failed to move opportunity stage.', 'err');
+    }
   }
 
   async function handleCreateSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!pipeline || !title.trim() || !(contactId || contacts[0]?.id)) return;
+    const fallbackStageId = pipeline?.stages[0]?.id;
+    const resolvedStageId = stageId || fallbackStageId;
+    if (!pipeline || !resolvedStageId || !title.trim() || !(contactId || contacts[0]?.id)) return;
     setSaving(true);
     try {
       await onCreateOpportunity({
@@ -73,13 +81,15 @@ export function OpportunitiesPage({
         value: Number(value) || 0,
         contactId: contactId || contacts[0].id,
         pipelineId: pipeline.id,
-        stageId: stageId || pipeline.stages[0].id,
+        stageId: resolvedStageId,
         expectedCloseDate,
         assignedUserId: users[0]?.id,
       });
       setTitle('');
       setValue('12000');
       setShowCreate(false);
+    } catch (err) {
+      onToast?.(err instanceof Error ? err.message : 'Failed to create opportunity.', 'err');
     } finally {
       setSaving(false);
     }
@@ -205,7 +215,14 @@ export function OpportunitiesPage({
                               {opp.title}
                             </h4>
                             <button
-                              onClick={() => onDeleteOpportunity(opp.id)}
+                              type="button"
+                              onClick={async () => {
+                                try {
+                                  await onDeleteOpportunity(opp.id);
+                                } catch (err) {
+                                  onToast?.(err instanceof Error ? err.message : 'Failed to delete opportunity.', 'err');
+                                }
+                              }}
                               className="opacity-50 hover:opacity-100 p-0.5 cursor-pointer shrink-0"
                               style={{ color: 'var(--ar-text-muted)' }}
                               aria-label="Delete opportunity"
