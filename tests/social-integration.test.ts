@@ -541,4 +541,274 @@ describe('Social Media Integration (Security, Webhooks, Identities & Manual Merg
     assert.equal(result.metrics[0].value, 412);
     assert.equal(result.metrics[1].value, 789);
   });
+
+  it('ingests Instagram entry.changes messages webhooks and syncs FB/IG conversations via Graph API without duplicates or auto-replies', async () => {
+    const store = makeEmptyStore();
+    store.workflows.push({
+      id: 'wf_ig_dm',
+      tenantId: 't_a',
+      name: 'IG DM Tagging',
+      description: 'Tags IG leads on live inbound DMs',
+      status: 'active',
+      triggerType: 'instagram.dm_received',
+      version: 1,
+      runsTotal: 0,
+      runsSuccess: 0,
+      runsFailed: 0,
+      nodes: [
+        {
+          id: 'n_trig',
+          kind: 'trigger',
+          label: 'IG DM',
+          subtitle: 'Instagram DM',
+          config: { triggerType: 'instagram.dm_received' },
+          position: { x: 0, y: 0 },
+        },
+        {
+          id: 'n_tag',
+          kind: 'action',
+          label: 'Tag IG Lead',
+          subtitle: 'Add tag',
+          actionId: 'add_tag',
+          config: { tagName: 'ig_inbound' },
+          position: { x: 200, y: 0 },
+        },
+      ],
+      graph: {
+        nodes: [
+          {
+            id: 'n_trig',
+            kind: 'trigger',
+            label: 'IG DM',
+            subtitle: 'Instagram DM',
+            config: { triggerType: 'instagram.dm_received' },
+            position: { x: 0, y: 0 },
+          },
+          {
+            id: 'n_tag',
+            kind: 'action',
+            label: 'Tag IG Lead',
+            subtitle: 'Add tag',
+            actionId: 'add_tag',
+            config: { tagName: 'ig_inbound' },
+            position: { x: 200, y: 0 },
+          },
+        ],
+        edges: [
+          {
+            id: 'e_1',
+            sourceNodeId: 'n_trig',
+            sourceHandle: 'default',
+            targetNodeId: 'n_tag',
+          },
+        ],
+      },
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input, init) => {
+      const url = String(input);
+      if (url.startsWith('http://127.0.0.1') || url.startsWith('http://localhost')) {
+        return originalFetch(input, init);
+      }
+      if (url.includes('/fb_pg_900/conversations') && url.includes('platform=instagram')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 'conv_ig_1',
+                updated_time: new Date().toISOString(),
+                participants: {
+                  data: [
+                    { id: 'ig_biz_901', username: 'ig_store' },
+                    { id: 'ig_sender_44', username: 'nadia_ig', name: 'Nadia IG' },
+                  ],
+                },
+                messages: {
+                  data: [
+                    {
+                      id: 'ig_changes_mid_1',
+                      message: 'Hello from IG changes webhook!',
+                      from: { id: 'ig_sender_44', username: 'nadia_ig' },
+                      created_time: new Date().toISOString(),
+                    },
+                    {
+                      id: 'ig_hist_mid_2',
+                      message: 'Previous IG DM question',
+                      from: { id: 'ig_sender_44', username: 'nadia_ig' },
+                      created_time: new Date(Date.now() - 120_000).toISOString(),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/fb_pg_900/conversations')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 'conv_fb_1',
+                updated_time: new Date().toISOString(),
+                participants: {
+                  data: [
+                    { id: 'fb_pg_900', name: 'FB Store Page' },
+                    { id: 'psid_hist_88', name: 'Karim FB' },
+                  ],
+                },
+                messages: {
+                  data: [
+                    {
+                      id: 'fb_hist_mid_1',
+                      message: 'Hi from Messenger history',
+                      from: { id: 'psid_hist_88', name: 'Karim FB' },
+                      created_time: new Date(Date.now() - 60_000).toISOString(),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ data: [] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const { server } = makeTestServer(store);
+    await new Promise<void>((resolve) => server.once('listening', resolve));
+
+    try {
+      const setup = await apiRequest(server, '/api/v1/auth/setup', {
+        method: 'POST',
+        body: {
+          name: 'Owner User',
+          email: 'owner2@social.test',
+          password: 'Password123!',
+          setupSecret: 'test-bootstrap-secret-0123456789',
+          tenantId: 't_a',
+        },
+      });
+      assert.equal(setup.status, 201);
+      const tokenA = (setup.data as { token: string }).token;
+
+      saveSocialAccount({
+        id: 'soc_fb_inbox',
+        tenantId: 't_a',
+        platform: 'facebook',
+        providerAccountId: 'fb_pg_900',
+        accountName: 'FB Store Page',
+        accountType: 'facebook_page',
+        status: 'connected',
+        permissions: [{ scope: 'pages_messaging', label: 'Pages Messaging', granted: true }],
+        accessTokenEnc: encryptSocialToken('fb_page_tok'),
+        refreshSupported: false,
+        scope: 'pages_messaging',
+        providerIdentifiers: { pageId: 'fb_pg_900' },
+        connectedAt: new Date().toISOString(),
+      });
+
+      saveSocialAccount({
+        id: 'soc_ig_inbox',
+        tenantId: 't_a',
+        platform: 'instagram',
+        providerAccountId: 'ig_biz_901',
+        accountName: '@ig_store',
+        username: 'ig_store',
+        accountType: 'instagram_business',
+        status: 'connected',
+        permissions: [{ scope: 'instagram_manage_messages', label: 'IG Messages', granted: true }],
+        accessTokenEnc: encryptSocialToken('ig_page_tok'),
+        refreshSupported: false,
+        scope: 'instagram_manage_messages',
+        providerIdentifiers: { igUserId: 'ig_biz_901', linkedPageId: 'fb_pg_900' },
+        connectedAt: new Date().toISOString(),
+      });
+
+      // Verify /api/v1/webhooks/social/instagram GET challenge works too
+      const igChallenge = await apiRequest(
+        server,
+        '/api/v1/webhooks/social/instagram?hub.mode=subscribe&hub.verify_token=meta_verify_tok_0123456789&hub.challenge=IG_OK'
+      );
+      assert.equal(igChallenge.status, 200);
+      assert.equal(igChallenge.raw, 'IG_OK');
+
+      // Instagram Graph v21+ entry[].changes[] with field='messages'
+      const igChangesPayload = JSON.stringify({
+        object: 'instagram',
+        entry: [
+          {
+            id: 'ig_biz_901',
+            time: Math.floor(Date.now() / 1000),
+            changes: [
+              {
+                field: 'messages',
+                value: {
+                  sender: { id: 'ig_sender_44' },
+                  recipient: { id: 'ig_biz_901' },
+                  timestamp: String(Math.floor(Date.now() / 1000)),
+                  message: {
+                    mid: 'ig_changes_mid_1',
+                    text: 'Hello from IG changes webhook!',
+                  },
+                },
+              },
+            ],
+          },
+        ],
+      });
+      const sig = `sha256=${crypto.createHmac('sha256', process.env.META_APP_SECRET!).update(igChangesPayload).digest('hex')}`;
+
+      const whRes = await apiRequest(server, '/api/v1/webhooks/social/instagram', {
+        method: 'POST',
+        rawBody: igChangesPayload,
+        headers: { 'X-Hub-Signature-256': sig },
+      });
+      assert.equal(whRes.status, 200);
+      assert.equal((whRes.data as { processed: number }).processed, 1);
+      assert.equal(store.messages.length, 1);
+      assert.equal(store.messages[0].platform, 'instagram');
+      assert.equal(store.messages[0].content, 'Hello from IG changes webhook!');
+      assert.equal(store.executions.length, 1); // Live webhook triggers automations
+
+      // Now test Graph API Inbox Sync (/api/v1/social/sync-inbox)
+      const sync1 = await apiRequest(server, '/api/v1/social/sync-inbox', {
+        method: 'POST',
+        token: tokenA,
+      });
+      assert.equal(sync1.status, 200);
+      const s1 = sync1.data as {
+        ok: boolean;
+        accountsSynced: number;
+        conversationsSynced: number;
+        messagesSynced: number;
+      };
+      assert.equal(s1.ok, true);
+      assert.equal(s1.accountsSynced, 2);
+      assert.equal(s1.conversationsSynced, 2);
+      assert.equal(s1.messagesSynced, 2); // ig_changes_mid_1 deduplicated, ig_hist_mid_2 + fb_hist_mid_1 added
+      assert.equal(store.messages.length, 3);
+      assert.equal(store.executions.length, 1); // Historical sync MUST NOT trigger inbound automations/AI
+
+      // Idempotent second sync adds 0 duplicate messages
+      const sync2 = await apiRequest(server, '/api/v1/social/sync-inbox', {
+        method: 'POST',
+        token: tokenA,
+      });
+      assert.equal(sync2.status, 200);
+      assert.equal((sync2.data as { messagesSynced: number }).messagesSynced, 0);
+      assert.equal(store.messages.length, 3);
+    } finally {
+      globalThis.fetch = originalFetch;
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });

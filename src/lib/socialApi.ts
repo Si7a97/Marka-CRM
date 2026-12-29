@@ -164,6 +164,17 @@ export const socialApi = {
       method: 'POST',
     }),
 
+  syncInbox: () =>
+    socialRequest<{
+      ok: boolean;
+      accountsSynced: number;
+      conversationsSynced: number;
+      messagesSynced: number;
+      errors: Array<{ accountId: string; accountName: string; platform: string; error: string }>;
+    }>('/social/sync-inbox', {
+      method: 'POST',
+    }),
+
   toggleAccount: (id: string, enabled: boolean) =>
     socialRequest<{ account: SocialAccountPublic }>(`/social/accounts/${encodeURIComponent(id)}/toggle`, {
       method: 'PATCH',

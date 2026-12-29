@@ -1053,9 +1053,9 @@ export function InboxPage({
                     setSyncingHistory(false);
                   }
                 }}
-                title={isAr ? 'سحب سجل كل الشاتات الخاصة والجروبات' : 'Sync all Private & Group WhatsApp history'}
+                title={isAr ? 'مزامنة رسائل واتساب وفيسبوك وإنستغرام' : 'Sync WhatsApp, Facebook & Instagram inbox'}
                 className="ar-btn-secondary p-1.5 rounded-lg shrink-0 cursor-pointer disabled:opacity-60"
-                aria-label="Sync WhatsApp history"
+                aria-label="Sync inbox channels"
               >
                 <RefreshCw className={`w-4 h-4 ${syncingHistory ? 'animate-spin' : ''}`} />
               </button>

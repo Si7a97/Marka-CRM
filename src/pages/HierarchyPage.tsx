@@ -518,25 +518,27 @@ export function HierarchyPage({
                     >
                       {isAr ? 'أدمن أونر' : 'Owner Admin'}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => onToggleAdminStatus(adm)}
-                      className="ar-btn-secondary px-2.5 py-1.5 rounded-md text-xs cursor-pointer"
-                    >
-                      {adm.status === 'active'
-                        ? isAr ? 'إيقاف' : 'Suspend'
-                        : isAr ? 'تفعيل' : 'Activate'}
-                    </button>
                     {canRemoveAccountAdmin(activeActor, adm) && (
-                      <button
-                        type="button"
-                        onClick={() => onDeleteAdmin(adm.id)}
-                        className="p-1.5 rounded-md cursor-pointer hover:opacity-75"
-                        style={{ color: 'var(--ar-danger)' }}
-                        aria-label="Remove admin"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => onToggleAdminStatus(adm)}
+                          className="ar-btn-secondary px-2.5 py-1.5 rounded-md text-xs cursor-pointer"
+                        >
+                          {adm.status === 'active'
+                            ? isAr ? 'إيقاف' : 'Suspend'
+                            : isAr ? 'تفعيل' : 'Activate'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onDeleteAdmin(adm.id)}
+                          className="p-1.5 rounded-md cursor-pointer hover:opacity-75"
+                          style={{ color: 'var(--ar-danger)' }}
+                          aria-label="Remove admin"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </>
                     )}
                   </div>
                 </div>

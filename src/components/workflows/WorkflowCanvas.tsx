@@ -2,6 +2,7 @@ import { useCallback, useRef, useState } from 'react';
 import {
   Activity,
   Clock,
+  Copy,
   Flag,
   GitBranch,
   Globe,
@@ -36,6 +37,7 @@ interface WorkflowCanvasProps {
   onConnect: (sourceNodeId: string, sourceHandle: string, targetNodeId: string, label?: string) => void;
   onDeleteEdge: (edgeId: string) => void;
   onDeleteNode: (nodeId: string) => void;
+  onDuplicateNode?: (nodeId: string) => void;
   onViewportChange?: (vp: { x: number; y: number; zoom: number }) => void;
 }
 
@@ -188,6 +190,7 @@ export function WorkflowCanvas({
   onConnect,
   onDeleteEdge,
   onDeleteNode,
+  onDuplicateNode,
   onViewportChange,
 }: WorkflowCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -457,19 +460,36 @@ export function WorkflowCanvas({
                   </div>
                 </div>
                 {node.kind !== 'trigger' && (
-                  <button
-                    type="button"
-                    onMouseDown={(e) => e.stopPropagation()}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onDeleteNode(node.id);
-                    }}
-                    className="p-1 rounded hover:opacity-80 cursor-pointer shrink-0"
-                    style={{ color: 'var(--ar-text-muted)' }}
-                    title="Delete node"
-                  >
-                    <Trash2 className="w-3 h-3" />
-                  </button>
+                  <div className="flex items-center gap-0.5 shrink-0">
+                    {onDuplicateNode && (
+                      <button
+                        type="button"
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onDuplicateNode(node.id);
+                        }}
+                        className="p-1 rounded hover:opacity-80 cursor-pointer"
+                        style={{ color: 'var(--ar-text-muted)' }}
+                        title="Duplicate node"
+                      >
+                        <Copy className="w-3 h-3" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onMouseDown={(e) => e.stopPropagation()}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDeleteNode(node.id);
+                      }}
+                      className="p-1 rounded hover:opacity-80 cursor-pointer"
+                      style={{ color: 'var(--ar-text-muted)' }}
+                      title="Delete node"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  </div>
                 )}
               </div>
 

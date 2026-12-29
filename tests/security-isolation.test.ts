@@ -2145,40 +2145,104 @@ describe('Feature: Personal User Profile & Account Settings', () => {
       })
     ).data.token as string;
 
-    // 1. Inside Owner's own primary company (t_alpha): Owner Admin & Editor remain blocked (403)
-    for (const [label, tok] of [
-      ['owner_admin', oaToken],
-      ['editor', edToken],
-    ] as const) {
-      const patchCurrent = await env.req('/tenants/current', {
-        method: 'PATCH',
-        token: tok,
-        body: { name: `Illegal Rename by ${label}` },
-      });
-      assert.equal(patchCurrent.status, 403, `Expected 403 on PATCH /tenants/current for ${label}`);
+    // 1. Inside Owner's own primary company (t_alpha):
+    //    - Editor remains blocked (403)
+    //    - Owner Admin has equal operational/workspace/platform permissions to Root Owner (200),
+    //      except Owner Admin CANNOT remove/suspend/modify Root Owner, while Root Owner CAN remove Owner Admin.
+    const edPatchCurrent = await env.req('/tenants/current', {
+      method: 'PATCH',
+      token: edToken,
+      body: { name: 'Illegal Rename by editor' },
+    });
+    assert.equal(edPatchCurrent.status, 403, 'Expected 403 on PATCH /tenants/current for editor');
 
-      const patchBuild = await env.req('/tenants/t_alpha/build', {
-        method: 'PATCH',
-        token: tok,
-        body: { industry: 'Illegal Change' },
-      });
-      assert.equal(patchBuild.status, 403, `Expected 403 on PATCH /tenants/t_alpha/build for ${label}`);
+    const edPatchBuild = await env.req('/tenants/t_alpha/build', {
+      method: 'PATCH',
+      token: edToken,
+      body: { industry: 'Illegal Change' },
+    });
+    assert.equal(edPatchBuild.status, 403, 'Expected 403 on PATCH /tenants/t_alpha/build for editor');
 
-      const startSocial = await env.req('/social/oauth/start/facebook', {
-        method: 'POST',
-        token: tok,
-        body: {},
-      });
-      assert.equal(startSocial.status, 403, `Expected 403 on POST /social/oauth/start/facebook for ${label}`);
+    const edStartSocial = await env.req('/social/oauth/start/facebook', {
+      method: 'POST',
+      token: edToken,
+      body: {},
+    });
+    assert.equal(edStartSocial.status, 403, 'Expected 403 on POST /social/oauth/start/facebook for editor');
 
-      const overview = await env.req('/social/overview', { token: tok });
-      if (label === 'editor') {
-        assert.equal(overview.status, 403, 'Expected 403 on GET /social/overview for editor');
-      } else {
-        assert.equal(overview.status, 200);
-        assert.equal(overview.data.canManageConnections, false, `Expected canManageConnections=false for ${label}`);
-      }
-    }
+    const edOverview = await env.req('/social/overview', { token: edToken });
+    assert.equal(edOverview.status, 403, 'Expected 403 on GET /social/overview for editor');
+
+    const oaOverview = await env.req('/social/overview', { token: oaToken });
+    assert.equal(oaOverview.status, 200);
+    assert.equal(oaOverview.data.canManageConnections, true, 'Expected canManageConnections=true for owner_admin');
+
+    const oaPatchCurrent = await env.req('/tenants/current', {
+      method: 'PATCH',
+      token: oaToken,
+      body: { name: 'Owner HQ Updated By Owner Admin', currency: 'USD' },
+    });
+    assert.equal(oaPatchCurrent.status, 200);
+    assert.equal(oaPatchCurrent.data.tenant.name, 'Owner HQ Updated By Owner Admin');
+
+    const oaPatchBuild = await env.req('/tenants/t_alpha/build', {
+      method: 'PATCH',
+      token: oaToken,
+      body: { industry: 'Omnichannel CRM' },
+    });
+    assert.equal(oaPatchBuild.status, 200);
+    assert.equal(oaPatchBuild.data.tenant.industry, 'Omnichannel CRM');
+
+    const oaStartSocial = await env.req('/social/oauth/start/facebook', {
+      method: 'POST',
+      token: oaToken,
+      body: {},
+    });
+    assert.equal(oaStartSocial.status, 200);
+    assert.ok(String(oaStartSocial.data.url).includes('facebook.com'));
+
+    const oaBackups = await env.req('/platform/backups', { token: oaToken });
+    assert.equal(oaBackups.status, 200);
+
+    // Owner Admin CANNOT disable/delete Root Owner or mutate Root Owner locked phone/email
+    const rootTeamUser = env.store.users.find(
+      (u) => u.tenantId === 't_alpha' && u.email === 'owner@autorebh.test'
+    );
+    assert.ok(rootTeamUser, 'Expected Root Owner team user in t_alpha');
+    assert.equal(
+      (await env.req(`/users/${rootTeamUser.id}`, { method: 'DELETE', token: oaToken })).status,
+      403
+    );
+    assert.equal(
+      (
+        await env.req(`/users/${rootTeamUser.id}/status`, {
+          method: 'PATCH',
+          token: oaToken,
+          body: { status: 'disabled' },
+        })
+      ).status,
+      403
+    );
+    assert.equal(
+      (await env.req('/owner/claim-phone', { method: 'POST', token: oaToken, body: { phone: '+201000000999' } })).status,
+      403
+    );
+
+    // Root Owner CAN suspend and restore/remove Owner Admin
+    const oaAdminRecordId = oaRes.data.admin.id as string;
+    const suspendOa = await env.req(`/admins/${oaAdminRecordId}`, {
+      method: 'PATCH',
+      token: rootToken,
+      body: { status: 'suspended' },
+    });
+    assert.equal(suspendOa.status, 200);
+    assert.equal(suspendOa.data.admin.status, 'suspended');
+    const reactivateOa = await env.req(`/admins/${oaAdminRecordId}`, {
+      method: 'PATCH',
+      token: rootToken,
+      body: { status: 'active' },
+    });
+    assert.equal(reactivateOa.status, 200);
 
     // 2. Inside Owner's own company (t_alpha, isOwnerCompany === true), Root Owner IS admin and CAN manage Business Profile, Build & Social OAuth
     const ownerWs = await env.req('/workspace', { token: rootToken });

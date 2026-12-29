@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { publishEvent } from '../eventRegistry.ts';
 import type {
   AIAgent,
   AIErrorCategory,
@@ -339,6 +340,25 @@ export async function runConversationAIPipeline(
       createdAt: new Date().toISOString(),
     };
     recordAIExecutionLog(log);
+    if (!params.bypassPolicyCheck && params.conversation) {
+      try {
+        publishEvent(params.store, {
+          eventName: 'ai.conversation_completed',
+          tenantId: params.tenantId,
+          idempotencyKey: `ai_done:${log.id}`,
+          source: 'ai',
+          origin: 'automation',
+          payload: {
+            conversationId: params.conversation.id,
+            contactId: params.contact?.id || params.conversation.contactId || '',
+            platform: params.conversation.platform || 'whatsapp',
+            status: log.status,
+          },
+        });
+      } catch {
+        // non-blocking
+      }
+    }
     return {
       log,
       reply: '',

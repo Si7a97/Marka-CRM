@@ -1,5 +1,10 @@
 import { getInstagramLoginConfig, INSTAGRAM_GRAPH_BASE } from './socialConfig.ts';
-import { MetaApiError, type MetaAttachmentType } from './metaAdapter.ts';
+import {
+  MetaApiError,
+  parseMetaConversationGraphResponse,
+  type MetaAttachmentType,
+  type MetaPulledConversation,
+} from './metaAdapter.ts';
 
 /**
  * Dedicated adapter for the official "Instagram API with Instagram Login".
@@ -168,22 +173,27 @@ async function waitForInstagramContainer(
 
 export async function publishInstagramLoginMedia(
   accessToken: string,
-  input: { imageUrl?: string; videoUrl?: string; caption?: string; mediaType?: 'IMAGE' | 'REELS' },
+  input: { imageUrl?: string; videoUrl?: string; caption?: string; mediaType?: 'IMAGE' | 'REELS' | 'STORIES' },
   fetchFn: typeof fetch = fetch
 ): Promise<{ id: string; containerId: string; permalink?: string }> {
+  const isStory = input.mediaType === 'STORIES';
   const isVideo = Boolean(input.videoUrl) || input.mediaType === 'REELS';
   if (!isVideo && !input.imageUrl) {
     throw new MetaApiError('Instagram publishing requires a public imageUrl or videoUrl.', 400);
   }
 
   const createBody = new URLSearchParams();
-  if (isVideo) {
+  if (isStory) {
+    createBody.set('media_type', 'STORIES');
+    if (input.videoUrl) createBody.set('video_url', input.videoUrl);
+    else createBody.set('image_url', input.imageUrl!);
+  } else if (isVideo) {
     createBody.set('media_type', 'REELS');
     createBody.set('video_url', input.videoUrl!);
   } else {
     createBody.set('image_url', input.imageUrl!);
   }
-  if (input.caption) createBody.set('caption', input.caption);
+  if (!isStory && input.caption) createBody.set('caption', input.caption);
   createBody.set('access_token', accessToken);
 
   const created = await igFetchJson<{ id: string }>(
@@ -290,6 +300,52 @@ export async function replyToInstagramLoginComment(
     },
     fetchFn
   );
+}
+
+export async function setInstagramLoginCommentHidden(
+  commentId: string,
+  accessToken: string,
+  hide: boolean,
+  fetchFn: typeof fetch = fetch
+): Promise<{ success: boolean }> {
+  const body = new URLSearchParams();
+  body.set('hide', hide ? 'true' : 'false');
+  body.set('access_token', accessToken);
+
+  const data = await igFetchJson<{ success?: boolean }>(
+    igUrl(`/${commentId}`),
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+    },
+    fetchFn
+  );
+  return { success: data.success !== false };
+}
+
+export async function sendInstagramLoginPrivateCommentReply(
+  commentId: string,
+  accessToken: string,
+  message: string,
+  fetchFn: typeof fetch = fetch
+): Promise<{ messageId?: string; recipientId?: string }> {
+  const res = await igFetchJson<{ message_id?: string; recipient_id?: string }>(
+    igUrl('/me/messages'),
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({
+        recipient: { comment_id: commentId },
+        message: { text: message },
+      }),
+    },
+    fetchFn
+  );
+  return { messageId: res.message_id, recipientId: res.recipient_id };
 }
 
 export interface InstagramLoginInsightMetric {
@@ -436,6 +492,28 @@ export async function subscribeInstagramLoginWebhooks(
     },
     fetchFn
   );
+}
+
+export async function fetchInstagramLoginConversations(
+  accessToken: string,
+  ownIds: string[],
+  limit = 20,
+  fetchFn: typeof fetch = fetch
+): Promise<MetaPulledConversation[]> {
+  const url = igUrl('/me/conversations', {
+    platform: 'instagram',
+    fields:
+      'id,updated_time,participants{id,name,username},messages.limit(20){id,message,created_time,from,to,attachments{mime_type,name,file_url,image_data,video_data}}',
+    limit,
+    access_token: accessToken,
+  });
+  const data = await igFetchJson<Parameters<typeof parseMetaConversationGraphResponse>[0]>(
+    url,
+    { method: 'GET' },
+    fetchFn
+  );
+  const idSet = new Set<string>(ownIds.map((v) => String(v || '').trim()).filter(Boolean));
+  return parseMetaConversationGraphResponse(data, idSet);
 }
 
 export function formatInstagramLoginError(err: unknown): string {

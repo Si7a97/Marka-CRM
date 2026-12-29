@@ -100,7 +100,11 @@ export function TeamManagementPanel({
     if (currentUser?.hierarchyRole === 'business_admin') {
       return ['Manager', 'Agent', 'Viewer'];
     }
-    if (currentUser?.role === 'Owner') {
+    if (
+      currentUser?.role === 'Owner' ||
+      currentUser?.hierarchyRole === 'root_owner' ||
+      currentUser?.hierarchyRole === 'owner_admin'
+    ) {
       return ['Admin', 'Manager', 'Agent', 'Viewer', 'Owner'];
     }
     return ['Admin', 'Manager', 'Agent', 'Viewer'];

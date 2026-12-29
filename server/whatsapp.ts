@@ -164,7 +164,27 @@ export type OutgoingMediaSocketPayload =
   | { video: Buffer; caption?: string; mimetype?: string }
   | { audio: Buffer; mimetype?: string; ptt?: boolean; seconds?: number; waveform?: Uint8Array }
   | { sticker: Buffer; isAnimated?: boolean; mimetype?: string }
-  | { document: Buffer; fileName?: string; caption?: string; mimetype?: string };
+  | { document: Buffer; fileName?: string; caption?: string; mimetype?: string }
+  | {
+      location: {
+        degreesLatitude: number;
+        degreesLongitude: number;
+        name?: string;
+        address?: string;
+      };
+    }
+  | {
+      contacts: {
+        displayName: string;
+        contacts: Array<{ vcard: string }>;
+      };
+    }
+  | {
+      react: {
+        text: string;
+        key: { remoteJid: string; id: string; fromMe?: boolean; participant?: string };
+      };
+    };
 
 export type SocketLike = {
   user?: { id?: string; name?: string } | null;
@@ -2772,6 +2792,58 @@ export function createWhatsAppManager(deps: WhatsAppManagerDeps = {}) {
     };
   }
 
+  async function sendLiveWhatsAppSpecialMessage(
+    tenantId: string,
+    externalChatId: string,
+    payload: OutgoingMediaSocketPayload
+  ): Promise<SendLiveMessageResult> {
+    const sock = activeSockets.get(tenantId);
+    if (!sock || !sock.user || !sock.user.id) {
+      return {
+        sent: false,
+        status: 'failed',
+        outcome: 'pre_send_failed',
+        retryable: true,
+        errorCode: 'NOT_CONNECTED',
+        error: 'WhatsApp socket is not connected. Reconnect the company WhatsApp session first.',
+      };
+    }
+    if (!externalChatId?.trim()) {
+      return {
+        sent: false,
+        status: 'failed',
+        outcome: 'definitive_failed',
+        retryable: false,
+        errorCode: 'NO_CHAT_ID',
+        error: 'Conversation is missing a valid WhatsApp chat JID.',
+      };
+    }
+    try {
+      const result = await sock.sendMessage(externalChatId, payload);
+      const msgId = result?.key?.id || undefined;
+      if (!msgId) {
+        return {
+          sent: false,
+          status: 'failed',
+          outcome: 'uncertain',
+          retryable: false,
+          errorCode: 'SEND_FAILED',
+          error: 'WhatsApp socket did not return a message ID for the special payload.',
+        };
+      }
+      return { sent: true, status: 'sent', outcome: 'sent', retryable: false, messageId: msgId };
+    } catch (err) {
+      return {
+        sent: false,
+        status: 'failed',
+        outcome: 'definitive_failed',
+        retryable: true,
+        errorCode: 'SEND_FAILED',
+        error: err instanceof Error ? err.message : 'Failed to send WhatsApp payload.',
+      };
+    }
+  }
+
   function disposeAll() {
     if (ownershipTimer) {
       clearInterval(ownershipTimer);
@@ -2826,6 +2898,7 @@ export function createWhatsAppManager(deps: WhatsAppManagerDeps = {}) {
     isSessionInitializing,
     reconcileSessionStatus,
     sendLiveWhatsAppMessage,
+    sendLiveWhatsAppSpecialMessage,
     startLiveWhatsAppSession,
     requestLivePairingCode,
     disconnectLiveWhatsApp,
@@ -2851,6 +2924,7 @@ export const isLiveSocketConnected = defaultManager.isLiveSocketConnected;
 export const isSessionInitializing = defaultManager.isSessionInitializing;
 export const reconcileSessionStatus = defaultManager.reconcileSessionStatus;
 export const sendLiveWhatsAppMessage = defaultManager.sendLiveWhatsAppMessage;
+export const sendLiveWhatsAppSpecialMessage = defaultManager.sendLiveWhatsAppSpecialMessage;
 export const startLiveWhatsAppSession = defaultManager.startLiveWhatsAppSession;
 export const requestLivePairingCode = defaultManager.requestLivePairingCode;
 export const disconnectLiveWhatsApp = defaultManager.disconnectLiveWhatsApp;

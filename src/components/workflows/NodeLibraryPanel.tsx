@@ -47,15 +47,53 @@ const CONTROL_NODES: Array<{
   { kind: 'end', label: 'End Node', subtitle: 'Clean terminal node', icon: Square, config: {} },
 ];
 
+const PLATFORM_ORDER = [
+  'WhatsApp Private',
+  'WhatsApp Groups',
+  'Facebook Messenger',
+  'Facebook Pages',
+  'Instagram',
+  'TikTok',
+  'CRM',
+  'Contacts',
+  'Conversations & Inbox',
+  'Messages & Communication',
+  'Opportunities & Pipelines',
+  'Tasks',
+  'Knowledge Base & AI',
+  'Webhook & HTTP',
+  'WhatsApp',
+  'Appointments & Calendar',
+  'Products, Orders & Payments',
+  'Google Workspace',
+  'GHL Integration',
+];
+
+function getStatusBadge(avail: WorkflowActionDefinitionPublic['availability']) {
+  if (avail === 'implemented') return { label: 'Live', color: 'var(--ar-success)' };
+  if (avail === 'requires_approval') return { label: 'Needs Approval', color: 'var(--ar-warning)' };
+  if (avail === 'disconnected') return { label: 'Disconnected', color: 'var(--ar-text-muted)' };
+  if (avail === 'temporarily_unavailable') return { label: 'Unavailable', color: 'var(--ar-warning)' };
+  if (avail === 'unsupported') return { label: 'Unsupported', color: 'var(--ar-danger)' };
+  return { label: 'Not Connected', color: 'var(--ar-text-muted)' };
+}
+
 export function NodeLibraryPanel({ actions, onAddControlNode, onAddActionNode }: NodeLibraryPanelProps) {
   const [search, setSearch] = useState('');
-  const [tab, setTab] = useState<'controls' | 'actions'>('controls');
+  const [tab, setTab] = useState<'controls' | 'actions'>('actions');
   const [catFilter, setCatFilter] = useState('ALL');
 
-  const categories = useMemo(
-    () => Array.from(new Set(actions.map((a) => a.category))),
-    [actions]
-  );
+  const categories = useMemo(() => {
+    const present = Array.from(new Set(actions.map((a) => a.category)));
+    return present.sort((a, b) => {
+      const ia = PLATFORM_ORDER.indexOf(a);
+      const ib = PLATFORM_ORDER.indexOf(b);
+      if (ia === -1 && ib === -1) return a.localeCompare(b);
+      if (ia === -1) return 1;
+      if (ib === -1) return -1;
+      return ia - ib;
+    });
+  }, [actions]);
 
   const filteredActions = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -66,10 +104,23 @@ export function NodeLibraryPanel({ actions, onAddControlNode, onAddActionNode }:
         a.displayName.toLowerCase().includes(q) ||
         a.id.toLowerCase().includes(q) ||
         a.category.toLowerCase().includes(q) ||
-        a.description.toLowerCase().includes(q)
+        a.description.toLowerCase().includes(q) ||
+        (a.platform || '').toLowerCase().includes(q)
       );
     });
   }, [actions, search, catFilter]);
+
+  const groupedActions = useMemo(() => {
+    const groups = new Map<string, WorkflowActionDefinitionPublic[]>();
+    for (const act of filteredActions) {
+      const list = groups.get(act.category) || [];
+      list.push(act);
+      groups.set(act.category, list);
+    }
+    return categories
+      .filter((c) => groups.has(c))
+      .map((c) => ({ category: c, items: groups.get(c)! }));
+  }, [filteredActions, categories]);
 
   const filteredControls = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -89,7 +140,7 @@ export function NodeLibraryPanel({ actions, onAddControlNode, onAddActionNode }:
           <input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search nodes & actions..."
+            placeholder="Search platforms, actions..."
             className="w-full ps-8 pe-2.5 py-1.5 rounded-lg border text-xs"
             style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
           />
@@ -97,19 +148,19 @@ export function NodeLibraryPanel({ actions, onAddControlNode, onAddActionNode }:
         <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg" style={{ backgroundColor: 'var(--ar-surface-muted)' }}>
           <button
             type="button"
-            onClick={() => setTab('controls')}
-            className="py-1 rounded text-[11px] font-medium cursor-pointer"
-            style={tab === 'controls' ? { backgroundColor: 'var(--ar-surface)', color: 'var(--ar-text)' } : { color: 'var(--ar-text-muted)' }}
-          >
-            Flow Control
-          </button>
-          <button
-            type="button"
             onClick={() => setTab('actions')}
             className="py-1 rounded text-[11px] font-medium cursor-pointer"
             style={tab === 'actions' ? { backgroundColor: 'var(--ar-surface)', color: 'var(--ar-text)' } : { color: 'var(--ar-text-muted)' }}
           >
             Actions ({actions.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('controls')}
+            className="py-1 rounded text-[11px] font-medium cursor-pointer"
+            style={tab === 'controls' ? { backgroundColor: 'var(--ar-surface)', color: 'var(--ar-text)' } : { color: 'var(--ar-text-muted)' }}
+          >
+            Flow Control
           </button>
         </div>
         {tab === 'actions' && (
@@ -119,7 +170,7 @@ export function NodeLibraryPanel({ actions, onAddControlNode, onAddActionNode }:
             className="w-full px-2 py-1 rounded-lg border text-[11px]"
             style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
           >
-            <option value="ALL">All Categories</option>
+            <option value="ALL">All Platforms & Categories</option>
             {categories.map((c) => (
               <option key={c} value={c}>{c}</option>
             ))}
@@ -127,7 +178,7 @@ export function NodeLibraryPanel({ actions, onAddControlNode, onAddActionNode }:
         )}
       </div>
 
-      <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
+      <div className="flex-1 overflow-y-auto p-2 space-y-2">
         {tab === 'controls' ? (
           filteredControls.map((c) => {
             const Icon = c.icon;
@@ -149,30 +200,41 @@ export function NodeLibraryPanel({ actions, onAddControlNode, onAddActionNode }:
             );
           })
         ) : (
-          filteredActions.map((act) => {
-            const isLive = act.availability === 'implemented';
-            return (
-              <button
-                key={act.id}
-                type="button"
-                onClick={() => onAddActionNode(act)}
-                className="w-full text-start p-2 rounded-lg border flex items-start justify-between gap-2 hover:opacity-90 cursor-pointer"
-                style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border-subtle)', opacity: isLive ? 1 : 0.72 }}
-                title={act.unavailableReason || act.description}
-              >
-                <div className="min-w-0">
-                  <div className="text-[11px] font-semibold truncate flex items-center gap-1" style={{ color: 'var(--ar-text)' }}>
-                    {!isLive && <ShieldOff className="w-3 h-3 shrink-0" style={{ color: 'var(--ar-danger)' }} />}
-                    <span className="truncate">{act.displayName}</span>
-                  </div>
-                  <div className="text-[9px] font-mono truncate" style={{ color: 'var(--ar-text-muted)' }}>
-                    {act.category} · {isLive ? 'Live' : act.availability === 'unsupported' ? 'Unsupported' : 'Not Connected'}
-                  </div>
-                </div>
-                <Plus className="w-3 h-3 mt-1 shrink-0" style={{ color: 'var(--ar-text-muted)' }} />
-              </button>
-            );
-          })
+          groupedActions.map((group) => (
+            <div key={group.category} className="space-y-1">
+              <div className="px-1 pt-1 text-[10px] font-semibold uppercase tracking-wide flex items-center justify-between" style={{ color: 'var(--ar-text-muted)' }}>
+                <span className="truncate">{group.category}</span>
+                <span className="font-mono">{group.items.length}</span>
+              </div>
+              {group.items.map((act) => {
+                const badge = getStatusBadge(act.availability);
+                const isLive = act.availability === 'implemented';
+                return (
+                  <button
+                    key={act.id}
+                    type="button"
+                    onClick={() => onAddActionNode(act)}
+                    className="w-full text-start p-2 rounded-lg border flex items-start justify-between gap-2 hover:opacity-90 cursor-pointer"
+                    style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border-subtle)', opacity: isLive ? 1 : 0.8 }}
+                    title={act.unavailableReason || act.approvalNote || act.description}
+                  >
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-semibold truncate flex items-center gap-1" style={{ color: 'var(--ar-text)' }}>
+                        {!isLive && <ShieldOff className="w-3 h-3 shrink-0" style={{ color: badge.color }} />}
+                        <span className="truncate">{act.displayName}</span>
+                      </div>
+                      <div className="text-[9px] font-mono truncate flex items-center gap-1" style={{ color: 'var(--ar-text-muted)' }}>
+                        <span style={{ color: badge.color }}>{badge.label}</span>
+                        {act.requiresApproval && <span>· Approval</span>}
+                        {act.requiredScopes?.length ? <span>· {act.requiredScopes[0]}</span> : null}
+                      </div>
+                    </div>
+                    <Plus className="w-3 h-3 mt-1 shrink-0" style={{ color: 'var(--ar-text-muted)' }} />
+                  </button>
+                );
+              })}
+            </div>
+          ))
         )}
       </div>
     </div>

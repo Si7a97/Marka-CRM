@@ -650,6 +650,160 @@ export async function replyToMetaComment(
   );
 }
 
+/**
+ * Official Meta Graph API comment visibility toggle:
+ * - Facebook Page comments use `is_hidden` (requires `pages_manage_engagement`).
+ * - Instagram comments use `hide` (requires `instagram_manage_comments`).
+ */
+export async function setMetaCommentHidden(
+  commentId: string,
+  pageAccessToken: string,
+  platform: 'facebook' | 'instagram',
+  hidden: boolean,
+  fetchFn: typeof fetch = fetch
+): Promise<{ success: boolean }> {
+  const url = graphUrl(`/${encodeURIComponent(commentId)}`, { access_token: pageAccessToken });
+  const body = platform === 'instagram' ? { hide: hidden } : { is_hidden: hidden };
+  const data = await metaFetchJson<{ success?: boolean }>(
+    url,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    },
+    fetchFn
+  );
+  return { success: data.success !== false };
+}
+
+/**
+ * Official Facebook Graph API Page comment/object like (requires `pages_manage_engagement`).
+ * Note: Instagram Graph API does not expose comment liking.
+ */
+export async function setFacebookObjectLike(
+  objectId: string,
+  pageAccessToken: string,
+  like: boolean,
+  fetchFn: typeof fetch = fetch
+): Promise<{ success: boolean }> {
+  const url = graphUrl(`/${encodeURIComponent(objectId)}/likes`, { access_token: pageAccessToken });
+  const data = await metaFetchJson<{ success?: boolean }>(
+    url,
+    { method: like ? 'POST' : 'DELETE' },
+    fetchFn
+  );
+  return { success: data.success !== false };
+}
+
+/**
+ * Official Meta Private Reply to a Facebook Page or Instagram comment.
+ * Meta allows one private reply within 7 days of the comment creation.
+ */
+export async function sendMetaPrivateCommentReply(
+  pageOrIgId: string,
+  commentId: string,
+  pageAccessToken: string,
+  platform: 'facebook' | 'instagram',
+  message: string,
+  fetchFn: typeof fetch = fetch
+): Promise<{ recipientId?: string; messageId?: string }> {
+  const targetPath =
+    platform === 'instagram'
+      ? `/${encodeURIComponent(pageOrIgId)}/messages`
+      : `/${encodeURIComponent(pageOrIgId)}/messages`;
+  const url = graphUrl(targetPath, { access_token: pageAccessToken });
+  const data = await metaFetchJson<{ recipient_id?: string; message_id?: string }>(
+    url,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        recipient: { comment_id: commentId },
+        ...(platform === 'facebook' ? { messaging_type: 'RESPONSE' } : {}),
+        message: { text: message },
+      }),
+    },
+    fetchFn
+  );
+  return { recipientId: data.recipient_id, messageId: data.message_id };
+}
+
+/**
+ * Official Instagram Content Publishing API container creator supporting IMAGE, REELS/VIDEO, and STORIES.
+ */
+export async function publishInstagramContainerMedia(
+  igAccountId: string,
+  pageAccessToken: string,
+  input: {
+    mediaType: 'IMAGE' | 'REELS' | 'STORIES';
+    imageUrl?: string;
+    videoUrl?: string;
+    caption?: string;
+  },
+  fetchFn: typeof fetch = fetch
+): Promise<{ id: string; containerId: string }> {
+  const payload: Record<string, unknown> = {};
+  if (input.mediaType === 'IMAGE') {
+    if (!input.imageUrl) throw new MetaApiError('Instagram image publishing requires a public imageUrl.', 400);
+    payload.image_url = input.imageUrl;
+    if (input.caption) payload.caption = input.caption;
+  } else if (input.mediaType === 'REELS') {
+    if (!input.videoUrl) throw new MetaApiError('Instagram Reel/Video publishing requires a public videoUrl.', 400);
+    payload.media_type = 'REELS';
+    payload.video_url = input.videoUrl;
+    if (input.caption) payload.caption = input.caption;
+  } else {
+    payload.media_type = 'STORIES';
+    if (input.videoUrl) payload.video_url = input.videoUrl;
+    else if (input.imageUrl) payload.image_url = input.imageUrl;
+    else throw new MetaApiError('Instagram Story publishing requires a public imageUrl or videoUrl.', 400);
+  }
+
+  const containerUrl = graphUrl(`/${encodeURIComponent(igAccountId)}/media`, { access_token: pageAccessToken });
+  const container = await metaFetchJson<{ id: string }>(
+    containerUrl,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+    fetchFn
+  );
+
+  // Brief processing wait for video/reel containers before publishing
+  if (input.videoUrl || input.mediaType === 'REELS') {
+    for (let i = 0; i < 12; i++) {
+      const statusUrl = graphUrl(`/${encodeURIComponent(container.id)}`, {
+        fields: 'status_code',
+        access_token: pageAccessToken,
+      });
+      const st = await metaFetchJson<{ status_code?: string }>(statusUrl, { method: 'GET' }, fetchFn).catch(() => ({
+        status_code: 'FINISHED',
+      }));
+      const code = String(st.status_code || '').toUpperCase();
+      if (!code || code === 'FINISHED' || code === 'PUBLISHED') break;
+      if (code === 'ERROR' || code === 'EXPIRED') {
+        throw new MetaApiError(`Instagram media container processing failed (${code}).`, 400);
+      }
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+  }
+
+  const publishUrl = graphUrl(`/${encodeURIComponent(igAccountId)}/media_publish`, {
+    access_token: pageAccessToken,
+  });
+  const published = await metaFetchJson<{ id: string }>(
+    publishUrl,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ creation_id: container.id }),
+    },
+    fetchFn
+  );
+  return { id: published.id, containerId: container.id };
+}
+
 // ==================== INSIGHTS ====================
 
 export interface SocialInsightMetric {
@@ -920,6 +1074,181 @@ export function verifyMetaWebhookSignature(
   return expectedBuf.length === providedBuf.length && crypto.timingSafeEqual(expectedBuf, providedBuf);
 }
 
+export interface MetaPulledConversationMessage {
+  id: string;
+  text: string;
+  createdAt: string;
+  senderId?: string;
+  senderName?: string;
+  isOutbound: boolean;
+  mediaUrl?: string;
+  mediaType?: 'image' | 'video' | 'audio' | 'document';
+  mimeType?: string;
+  fileName?: string;
+}
+
+export interface MetaPulledConversation {
+  id: string;
+  updatedAt: string;
+  partnerId?: string;
+  partnerName?: string;
+  partnerUsername?: string;
+  messages: MetaPulledConversationMessage[];
+}
+
+export function normalizeWebhookTimestamp(rawTs: unknown): string {
+  if (typeof rawTs === 'number' && Number.isFinite(rawTs) && rawTs > 0) {
+    const ms = rawTs < 1e12 ? rawTs * 1000 : rawTs;
+    return new Date(ms).toISOString();
+  }
+  if (typeof rawTs === 'string') {
+    const trimmed = rawTs.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const num = Number(trimmed);
+      if (Number.isFinite(num) && num > 0) {
+        const ms = num < 1e12 ? num * 1000 : num;
+        return new Date(ms).toISOString();
+      }
+    }
+    const parsed = Date.parse(trimmed);
+    if (Number.isFinite(parsed)) {
+      return new Date(parsed).toISOString();
+    }
+  }
+  return new Date().toISOString();
+}
+
+export function parseMetaConversationGraphResponse(
+  data: {
+    data?: Array<{
+      id?: string;
+      updated_time?: string;
+      participants?: {
+        data?: Array<{ id?: string; name?: string; username?: string }>;
+      };
+      messages?: {
+        data?: Array<{
+          id?: string;
+          message?: string;
+          created_time?: string;
+          from?: { id?: string; name?: string; username?: string };
+          to?: { data?: Array<{ id?: string; name?: string; username?: string }> };
+          attachments?: {
+            data?: Array<{
+              mime_type?: string;
+              name?: string;
+              file_url?: string;
+              image_data?: { url?: string; preview_url?: string };
+              video_data?: { url?: string };
+            }>;
+          };
+        }>;
+      };
+    }>;
+  },
+  ownIds: Set<string>
+): MetaPulledConversation[] {
+  const results: MetaPulledConversation[] = [];
+  for (const conv of data.data || []) {
+    if (!conv.id) continue;
+    const participants = conv.participants?.data || [];
+    const partner = participants.find((p) => p.id && !ownIds.has(String(p.id))) || participants[0];
+    let partnerId = partner?.id ? String(partner.id) : undefined;
+    let partnerName = partner?.name || (partner?.username ? `@${partner.username}` : undefined);
+    let partnerUsername = partner?.username;
+
+    const msgs: MetaPulledConversationMessage[] = [];
+    for (const m of conv.messages?.data || []) {
+      if (!m.id) continue;
+      const fromId = m.from?.id ? String(m.from.id) : undefined;
+      const isOutbound = Boolean(fromId && ownIds.has(fromId));
+      if (!isOutbound && fromId && !partnerId) {
+        partnerId = fromId;
+      }
+      if (!isOutbound && !partnerName && (m.from?.name || m.from?.username)) {
+        partnerName = m.from?.name || (m.from?.username ? `@${m.from.username}` : undefined);
+      }
+      if (!isOutbound && !partnerUsername && m.from?.username) {
+        partnerUsername = m.from.username;
+      }
+      if (isOutbound && !partnerId && Array.isArray(m.to?.data)) {
+        const toPartner = m.to!.data.find((t) => t.id && !ownIds.has(String(t.id)));
+        if (toPartner?.id) {
+          partnerId = String(toPartner.id);
+          if (!partnerName) partnerName = toPartner.name || (toPartner.username ? `@${toPartner.username}` : undefined);
+          if (!partnerUsername) partnerUsername = toPartner.username;
+        }
+      }
+
+      const firstAtt = m.attachments?.data?.[0];
+      const mediaUrl =
+        firstAtt?.image_data?.url ||
+        firstAtt?.image_data?.preview_url ||
+        firstAtt?.video_data?.url ||
+        firstAtt?.file_url;
+      let mediaType: MetaPulledConversationMessage['mediaType'];
+      if (firstAtt) {
+        const mime = String(firstAtt.mime_type || '').toLowerCase();
+        if (firstAtt.image_data?.url || mime.startsWith('image/')) mediaType = 'image';
+        else if (firstAtt.video_data?.url || mime.startsWith('video/')) mediaType = 'video';
+        else if (mime.startsWith('audio/')) mediaType = 'audio';
+        else if (mediaUrl) mediaType = 'document';
+      }
+
+      const text = (m.message || '').trim() || (firstAtt && !mediaUrl ? `[${firstAtt.mime_type || 'attachment'}]` : '');
+      if (!text && !mediaUrl) continue;
+
+      msgs.push({
+        id: String(m.id),
+        text,
+        createdAt: normalizeWebhookTimestamp(m.created_time),
+        senderId: fromId,
+        senderName: m.from?.name || (m.from?.username ? `@${m.from.username}` : undefined),
+        isOutbound,
+        mediaUrl,
+        mediaType,
+        mimeType: firstAtt?.mime_type,
+        fileName: firstAtt?.name,
+      });
+    }
+
+    msgs.sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+    results.push({
+      id: String(conv.id),
+      updatedAt: normalizeWebhookTimestamp(conv.updated_time || msgs[msgs.length - 1]?.createdAt),
+      partnerId,
+      partnerName,
+      partnerUsername,
+      messages: msgs,
+    });
+  }
+  return results;
+}
+
+export async function fetchMetaConversations(
+  nodeId: string,
+  pageAccessToken: string,
+  platform: 'facebook' | 'instagram',
+  limit = 20,
+  fetchFn: typeof fetch = fetch,
+  extraOwnIds: string[] = []
+): Promise<MetaPulledConversation[]> {
+  const url = graphUrl(`/${encodeURIComponent(nodeId)}/conversations`, {
+    ...(platform === 'instagram' ? { platform: 'instagram' } : {}),
+    fields:
+      'id,updated_time,participants{id,name,username},messages.limit(20){id,message,created_time,from,to,attachments{mime_type,name,file_url,image_data,video_data}}',
+    limit,
+    access_token: pageAccessToken,
+  });
+  const data = await metaFetchJson<Parameters<typeof parseMetaConversationGraphResponse>[0]>(
+    url,
+    { method: 'GET' },
+    fetchFn
+  );
+  const ownIds = new Set<string>([nodeId, ...extraOwnIds].map((v) => String(v || '').trim()).filter(Boolean));
+  return parseMetaConversationGraphResponse(data, ownIds);
+}
+
 export interface ParsedMetaWebhookEvent {
   platform: 'facebook' | 'instagram';
   kind: 'message' | 'comment' | 'change' | 'delivery' | 'read' | 'postback';
@@ -936,8 +1265,169 @@ export interface ParsedMetaWebhookEvent {
   timestamp: string;
   isEcho?: boolean;
   rawField?: string;
+  item?: string;
+  commentId?: string;
+  postId?: string;
+  storyId?: string;
+  isStoryReply?: boolean;
+  isStoryMention?: boolean;
   mids?: string[];
   watermark?: number;
+}
+
+interface RawMetaMessagingItem {
+  sender?: { id?: string; name?: string; username?: string };
+  recipient?: { id?: string };
+  timestamp?: number | string;
+  message?: {
+    mid?: string;
+    text?: string;
+    is_echo?: boolean;
+    is_unsupported?: boolean;
+    reply_to?: { story?: { id?: string; url?: string } };
+    attachments?: Array<{
+      type?: string;
+      payload?: { url?: string; title?: string };
+    }>;
+  };
+  postback?: {
+    mid?: string;
+    title?: string;
+    payload?: string;
+  };
+  delivery?: {
+    mids?: string[];
+    watermark?: number;
+  };
+  read?: {
+    watermark?: number;
+  };
+}
+
+function mapAttachmentInfo(firstAtt?: {
+  type?: string;
+  payload?: { url?: string; title?: string };
+}): {
+  mediaType?: ParsedMetaWebhookEvent['mediaType'];
+  mimeType?: string;
+  fallbackLabel?: string;
+} {
+  if (!firstAtt?.type) return {};
+  const attType = firstAtt.type.toLowerCase();
+  if (attType === 'image' || attType === 'sticker') {
+    return { mediaType: 'image', mimeType: 'image/jpeg' };
+  }
+  if (attType === 'video' || attType === 'ig_reel' || attType === 'reel') {
+    return { mediaType: 'video', mimeType: 'video/mp4' };
+  }
+  if (attType === 'audio') {
+    return { mediaType: 'audio', mimeType: 'audio/mpeg' };
+  }
+  if (attType === 'file') {
+    return { mediaType: 'document', mimeType: 'application/octet-stream' };
+  }
+  if (attType === 'story_mention' || attType === 'share' || attType === 'media_share') {
+    return {
+      mediaType: firstAtt.payload?.url ? 'image' : undefined,
+      mimeType: firstAtt.payload?.url ? 'image/jpeg' : undefined,
+      fallbackLabel: `[${attType}]`,
+    };
+  }
+  return {
+    mediaType: firstAtt.payload?.url ? 'document' : undefined,
+    mimeType: firstAtt.payload?.url ? 'application/octet-stream' : undefined,
+    fallbackLabel: `[${attType}]`,
+  };
+}
+
+function parseMetaMessagingItem(
+  platform: 'facebook' | 'instagram',
+  entryId: string,
+  m: RawMetaMessagingItem,
+  rawField?: string
+): ParsedMetaWebhookEvent | null {
+  const senderId = m.sender?.id ? String(m.sender.id) : '';
+  const senderName = m.sender?.name || m.sender?.username || undefined;
+  const recipientId = m.recipient?.id ? String(m.recipient.id) : '';
+  const ts = normalizeWebhookTimestamp(m.timestamp);
+
+  if (m.delivery && (Array.isArray(m.delivery.mids) || typeof m.delivery.watermark === 'number')) {
+    const evKey = m.delivery.mids?.length
+      ? m.delivery.mids.join(',')
+      : String(m.delivery.watermark || m.timestamp || Date.now());
+    return {
+      platform,
+      kind: 'delivery',
+      providerAccountId: entryId,
+      providerEventId: `delivery:${senderId}:${evKey}`,
+      senderExternalId: senderId || undefined,
+      recipientExternalId: recipientId || undefined,
+      mids: Array.isArray(m.delivery.mids) ? m.delivery.mids.filter(Boolean) : undefined,
+      watermark: typeof m.delivery.watermark === 'number' ? m.delivery.watermark : undefined,
+      timestamp: ts,
+      rawField,
+    };
+  }
+
+  if (m.read && typeof m.read.watermark === 'number') {
+    return {
+      platform,
+      kind: 'read',
+      providerAccountId: entryId,
+      providerEventId: `read:${senderId}:${m.read.watermark}`,
+      senderExternalId: senderId || undefined,
+      recipientExternalId: recipientId || undefined,
+      watermark: m.read.watermark,
+      timestamp: ts,
+      rawField,
+    };
+  }
+
+  if (m.postback && (m.postback.title || m.postback.payload)) {
+    const pid = m.postback.mid || `${entryId}:${senderId}:${m.timestamp || Date.now()}`;
+    return {
+      platform,
+      kind: 'postback',
+      providerAccountId: entryId,
+      providerEventId: `postback:${pid}`,
+      senderExternalId: senderId || undefined,
+      senderName,
+      recipientExternalId: recipientId || undefined,
+      text: m.postback.title || m.postback.payload || '',
+      timestamp: ts,
+      rawField,
+    };
+  }
+
+  if (!m.message) return null;
+  const mid = m.message.mid || `${entryId}:${senderId}:${m.timestamp || Date.now()}`;
+  const firstAtt = m.message.attachments?.[0];
+  const attInfo = mapAttachmentInfo(firstAtt);
+  const text =
+    m.message.text ||
+    attInfo.fallbackLabel ||
+    (m.message.is_unsupported ? '[Unsupported message type]' : '');
+
+  return {
+    platform,
+    kind: 'message',
+    providerAccountId: entryId,
+    providerEventId: `msg:${mid}`,
+    senderExternalId: senderId || undefined,
+    senderName,
+    recipientExternalId: recipientId || undefined,
+    text,
+    mediaUrl: firstAtt?.payload?.url,
+    mediaType: attInfo.mediaType,
+    mimeType: attInfo.mimeType,
+    fileName: firstAtt?.payload?.title || undefined,
+    timestamp: ts,
+    isEcho: Boolean(m.message.is_echo),
+    storyId: m.message.reply_to?.story?.id || undefined,
+    isStoryReply: Boolean(m.message.reply_to?.story),
+    isStoryMention: firstAtt?.type === 'story_mention',
+    rawField,
+  };
 }
 
 export function parseMetaWebhookPayload(payload: unknown): ParsedMetaWebhookEvent[] {
@@ -946,160 +1436,90 @@ export function parseMetaWebhookPayload(payload: unknown): ParsedMetaWebhookEven
     object?: string;
     entry?: Array<{
       id?: string;
-      time?: number;
-      messaging?: Array<{
-        sender?: { id?: string };
-        recipient?: { id?: string };
-        timestamp?: number;
-        message?: {
-          mid?: string;
-          text?: string;
-          is_echo?: boolean;
-          attachments?: Array<{
-            type?: string;
-            payload?: { url?: string; title?: string };
-          }>;
-        };
-        postback?: {
-          mid?: string;
-          title?: string;
-          payload?: string;
-        };
-        delivery?: {
-          mids?: string[];
-          watermark?: number;
-        };
-        read?: {
-          watermark?: number;
-        };
-      }>;
+      time?: number | string;
+      messaging?: RawMetaMessagingItem[];
+      standby?: RawMetaMessagingItem[];
       changes?: Array<{
         field?: string;
-        value?: {
-          item?: string;
-          comment_id?: string;
-          post_id?: string;
-          media_id?: string;
-          id?: string;
-          message?: string;
-          text?: string;
-          from?: { id?: string; name?: string; username?: string };
-          created_time?: number;
-        };
+        value?: Record<string, unknown>;
       }>;
     }>;
   };
 
+  const objectName = String(root.object || '').trim().toLowerCase();
   const platform: 'facebook' | 'instagram' | null =
-    root.object === 'instagram' ? 'instagram' : root.object === 'page' ? 'facebook' : null;
+    objectName === 'instagram' ? 'instagram' : objectName === 'page' ? 'facebook' : null;
   if (!platform || !Array.isArray(root.entry)) return [];
 
   const events: ParsedMetaWebhookEvent[] = [];
 
   for (const entry of root.entry) {
-    const entryId = String(entry.id || '');
+    const entryId = String(entry.id || '').trim();
     if (!entryId) continue;
 
     if (Array.isArray(entry.messaging)) {
       for (const m of entry.messaging) {
-        const senderId = m.sender?.id || '';
-        const recipientId = m.recipient?.id || '';
-        const ts = m.timestamp ? new Date(m.timestamp).toISOString() : new Date().toISOString();
+        const parsed = parseMetaMessagingItem(platform, entryId, m, 'messaging');
+        if (parsed) events.push(parsed);
+      }
+    }
 
-        if (m.delivery && (Array.isArray(m.delivery.mids) || typeof m.delivery.watermark === 'number')) {
-          const evKey = m.delivery.mids?.length
-            ? m.delivery.mids.join(',')
-            : String(m.delivery.watermark || m.timestamp || Date.now());
-          events.push({
-            platform,
-            kind: 'delivery',
-            providerAccountId: entryId,
-            providerEventId: `delivery:${senderId}:${evKey}`,
-            senderExternalId: senderId || undefined,
-            recipientExternalId: recipientId || undefined,
-            mids: Array.isArray(m.delivery.mids) ? m.delivery.mids.filter(Boolean) : undefined,
-            watermark: typeof m.delivery.watermark === 'number' ? m.delivery.watermark : undefined,
-            timestamp: ts,
-          });
-          continue;
-        }
-
-        if (m.read && typeof m.read.watermark === 'number') {
-          events.push({
-            platform,
-            kind: 'read',
-            providerAccountId: entryId,
-            providerEventId: `read:${senderId}:${m.read.watermark}`,
-            senderExternalId: senderId || undefined,
-            recipientExternalId: recipientId || undefined,
-            watermark: m.read.watermark,
-            timestamp: ts,
-          });
-          continue;
-        }
-
-        if (m.postback && (m.postback.title || m.postback.payload)) {
-          const pid = m.postback.mid || `${entryId}:${senderId}:${m.timestamp || Date.now()}`;
-          events.push({
-            platform,
-            kind: 'postback',
-            providerAccountId: entryId,
-            providerEventId: `postback:${pid}`,
-            senderExternalId: senderId || undefined,
-            recipientExternalId: recipientId || undefined,
-            text: m.postback.title || m.postback.payload || '',
-            timestamp: ts,
-          });
-          continue;
-        }
-
-        if (!m.message) continue;
-        const mid = m.message.mid || `${entryId}:${senderId}:${m.timestamp || Date.now()}`;
-        const firstAtt = m.message.attachments?.[0];
-        let mediaType: ParsedMetaWebhookEvent['mediaType'];
-        let mimeType: string | undefined;
-        if (firstAtt?.type === 'image') {
-          mediaType = 'image';
-          mimeType = 'image/jpeg';
-        } else if (firstAtt?.type === 'video') {
-          mediaType = 'video';
-          mimeType = 'video/mp4';
-        } else if (firstAtt?.type === 'audio') {
-          mediaType = 'audio';
-          mimeType = 'audio/mpeg';
-        } else if (firstAtt?.type === 'file') {
-          mediaType = 'document';
-          mimeType = 'application/octet-stream';
-        }
-
-        events.push({
-          platform,
-          kind: 'message',
-          providerAccountId: entryId,
-          providerEventId: `msg:${mid}`,
-          senderExternalId: senderId || undefined,
-          recipientExternalId: recipientId || undefined,
-          text: m.message.text || (firstAtt ? '' : ''),
-          mediaUrl: firstAtt?.payload?.url,
-          mediaType,
-          mimeType,
-          fileName: firstAtt?.payload?.title || undefined,
-          timestamp: ts,
-          isEcho: Boolean(m.message.is_echo),
-        });
+    if (Array.isArray(entry.standby)) {
+      for (const m of entry.standby) {
+        const parsed = parseMetaMessagingItem(platform, entryId, m, 'standby');
+        if (parsed) events.push(parsed);
       }
     }
 
     if (Array.isArray(entry.changes)) {
       for (const ch of entry.changes) {
-        const val = ch.value || {};
-        const field = ch.field || 'change';
-        const isComment = field === 'comments' || val.item === 'comment';
+        const val = (ch.value || {}) as Record<string, unknown>;
+        const field = String(ch.field || 'change');
+
+        // Instagram / Meta Messenger webhooks delivered inside entry[].changes[] (field: "messages", "messaging_postbacks", "messaging_seen", etc.)
+        if (
+          field === 'messages' ||
+          field === 'messaging_postbacks' ||
+          field === 'messaging_seen' ||
+          field === 'messaging_handover' ||
+          field === 'standby'
+        ) {
+          if (Array.isArray((val as { messaging?: unknown }).messaging)) {
+            for (const nested of (val as { messaging: RawMetaMessagingItem[] }).messaging) {
+              const parsed = parseMetaMessagingItem(platform, entryId, nested, field);
+              if (parsed) events.push(parsed);
+            }
+            continue;
+          }
+          const singleItem = val as unknown as RawMetaMessagingItem;
+          const parsed = parseMetaMessagingItem(platform, entryId, singleItem, field);
+          if (parsed) {
+            events.push(parsed);
+            continue;
+          }
+        }
+
+        const typedVal = val as {
+          item?: string;
+          comment_id?: string;
+          post_id?: string;
+          media_id?: string;
+          media?: { id?: string };
+          id?: string;
+          message?: string;
+          text?: string;
+          from?: { id?: string; name?: string; username?: string };
+          created_time?: number | string;
+        };
+        const isComment = field === 'comments' || typedVal.item === 'comment';
+        const commentId = typedVal.comment_id || (isComment ? typedVal.id : undefined);
+        const postId =
+          typedVal.post_id || typedVal.media_id || typedVal.media?.id || (!isComment ? typedVal.id : undefined);
         const evId =
-          val.comment_id ||
-          val.id ||
-          val.post_id ||
-          val.media_id ||
+          typedVal.comment_id ||
+          typedVal.id ||
+          typedVal.post_id ||
+          typedVal.media_id ||
           crypto
             .createHash('sha256')
             .update(`${entryId}:${field}:${JSON.stringify(val)}`)
@@ -1110,11 +1530,14 @@ export function parseMetaWebhookPayload(payload: unknown): ParsedMetaWebhookEven
           kind: isComment ? 'comment' : 'change',
           providerAccountId: entryId,
           providerEventId: `${field}:${evId}`,
-          senderExternalId: val.from?.id,
-          senderName: val.from?.name || val.from?.username,
-          text: val.message || val.text,
-          timestamp: val.created_time ? new Date(val.created_time * 1000).toISOString() : new Date().toISOString(),
+          senderExternalId: typedVal.from?.id,
+          senderName: typedVal.from?.name || typedVal.from?.username,
+          text: typedVal.message || typedVal.text,
+          timestamp: normalizeWebhookTimestamp(typedVal.created_time ?? entry.time),
           rawField: field,
+          item: typedVal.item,
+          commentId: commentId ? String(commentId) : undefined,
+          postId: postId ? String(postId) : undefined,
         });
       }
     }

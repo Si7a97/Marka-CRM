@@ -1,5 +1,37 @@
 [
   {
+    "id": "bkp_2026-12-29T15-43-38-228Z_a1632a",
+    "fileName": "bkp_2026-12-29T15-43-38-228Z_a1632a.json",
+    "createdAt": "2026-12-29T15:43:38.228Z",
+    "reason": "auto_boot",
+    "schemaVersion": 2,
+    "sizeBytes": 62883,
+    "sha256": "4e068adced56b7df19d9250b59634fbdb0edd5fd80ffdd7f49a8b40b7fe13272",
+    "recordCounts": {
+      "tenants": 3,
+      "accountAdmins": 2,
+      "authUsers": 1,
+      "authSessions": 0,
+      "teamUsers": 6,
+      "whatsappSessions": 3,
+      "tags": 9,
+      "customFields": 5,
+      "contacts": 8,
+      "conversations": 9,
+      "messages": 17,
+      "outgoingQueue": 0,
+      "snippets": 0,
+      "mediaAssets": 0,
+      "pipelines": 3,
+      "opportunities": 7,
+      "tasks": 3,
+      "workflows": 4,
+      "aiProviders": 2,
+      "aiAgents": 4,
+      "knowledgeDocs": 4
+    }
+  },
+  {
     "id": "bkp_2026-12-28T21-03-35-434Z_3509d4",
     "fileName": "bkp_2026-12-28T21-03-35-434Z_3509d4.json",
     "createdAt": "2026-12-28T21:03:35.434Z",

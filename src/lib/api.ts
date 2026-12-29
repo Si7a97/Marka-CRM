@@ -1106,17 +1106,22 @@ export const api = {
     request<{ logs: WebhookDeliveryLog[] }>(`/automation/webhooks/${id}/logs`, tenantId),
 
   // GHL-Class Workflow Graph Builder & Action Engine (v2)
+  getWorkflowV2Accounts: (tenantId: string) =>
+    request<{ accounts: import('../types.ts').WorkflowConnectedAccountSummary[] }>('/workflows/v2/accounts', tenantId),
   getWorkflowV2Actions: (tenantId: string, params?: { category?: string; search?: string }) => {
     const qs = new URLSearchParams();
     if (params?.category) qs.set('category', params.category);
     if (params?.search) qs.set('search', params.search);
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
-    return request<{ actions: WorkflowActionDefinitionPublic[] }>(`/workflows/v2/actions${suffix}`, tenantId);
+    return request<{
+      actions: WorkflowActionDefinitionPublic[];
+      connectedAccounts?: import('../types.ts').WorkflowConnectedAccountSummary[];
+    }>(`/workflows/v2/actions${suffix}`, tenantId);
   },
   testWorkflowV2Action: (
     tenantId: string,
     actionId: string,
-    body: { params?: Record<string, unknown>; contactId?: string; conversationId?: string; testMode?: boolean }
+    body: { params?: Record<string, unknown>; contactId?: string; conversationId?: string; testMode?: boolean; variables?: Record<string, unknown> }
   ) =>
     request<{ result: { ok: boolean; output?: Record<string, unknown>; error?: string; simulated?: boolean } }>(
       `/workflows/v2/actions/${encodeURIComponent(actionId)}/test`,

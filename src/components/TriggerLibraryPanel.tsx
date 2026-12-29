@@ -251,8 +251,21 @@ export function TriggerLibraryPanel({
                       </div>
                       <div className="shrink-0 flex flex-col items-end gap-1">
                         {!ev.available && (
-                          <span className="inline-flex items-center gap-0.5 text-[10px] text-[var(--ar-warning)] font-medium">
-                            <Lock className="h-3 w-3" /> Connector off
+                          <span
+                            className="inline-flex items-center gap-0.5 text-[10px] font-medium"
+                            style={{
+                              color:
+                                ev.availabilityStatus === 'unsupported'
+                                  ? 'var(--ar-danger)'
+                                  : 'var(--ar-warning)',
+                            }}
+                          >
+                            <Lock className="h-3 w-3" />
+                            {ev.requiresApproval || ev.availabilityStatus === 'requires_approval'
+                              ? 'Needs Approval'
+                              : ev.availabilityStatus === 'unsupported'
+                                ? 'Unsupported'
+                                : 'Not Connected'}
                           </span>
                         )}
                         <span className="text-[10px] font-mono text-[var(--ar-text-muted)]">

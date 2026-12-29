@@ -19,6 +19,13 @@ import { executeChatCompletion } from '../ai/providerAdapters.ts';
 import { isLiveSocketConnected } from '../whatsapp.ts';
 import { getByJsonPath } from '../conditionEngine.ts';
 import { resolveTemplateValue, redactSensitiveData } from './variableEngine.ts';
+import {
+  buildOmnichannelWorkflowActions,
+  enrichWorkflowActionsForTenant,
+  listWorkflowConnectedAccounts,
+} from './omnichannelActions.ts';
+
+export { enrichWorkflowActionsForTenant, listWorkflowConnectedAccounts };
 
 export interface WorkflowActionExecContext {
   store: AppStoreData;
@@ -35,6 +42,7 @@ export interface WorkflowActionExecContext {
   outgoingDispatcher?: OutgoingDispatcher;
   onAddToWorkflow?: (targetWorkflowId: string, contactId?: string, vars?: Record<string, unknown>) => Promise<Record<string, unknown>>;
   onRemoveFromWorkflow?: (targetWorkflowId?: string, contactId?: string) => Record<string, unknown>;
+  onTriggerAIResponse?: (conversationId: string, promptOverride?: string) => Promise<WorkflowActionResult>;
   httpFetchOverride?: typeof fetch;
 }
 
@@ -1194,12 +1202,6 @@ reg({
 });
 
 for (const [id, label, desc] of [
-  ['whatsapp.send_image', 'WhatsApp: Send Image', 'Send an image via Baileys media pipeline.'],
-  ['whatsapp.send_video', 'WhatsApp: Send Video', 'Send a video via Baileys media pipeline.'],
-  ['whatsapp.send_document', 'WhatsApp: Send Document', 'Send a document attachment via Baileys.'],
-  ['whatsapp.send_audio', 'WhatsApp: Send Audio', 'Send an audio file via Baileys.'],
-  ['whatsapp.send_voice_note', 'WhatsApp: Send Voice Note', 'Send a voice note (PTT) via Baileys.'],
-  ['whatsapp.send_sticker', 'WhatsApp: Send Sticker', 'Send a sticker message via Baileys.'],
   ['whatsapp.get_group_info', 'WhatsApp: Get Group Info', 'Retrieve group metadata from Baileys socket.'],
   ['whatsapp.get_group_participants', 'WhatsApp: Get Group Participants', 'List participants in a WhatsApp group.'],
   ['whatsapp.add_participant', 'WhatsApp: Add Group Participant', 'Add member to group (requires admin privileges).'],
@@ -1775,15 +1777,54 @@ for (const [id, label] of [
   );
 }
 
+// =========================================================================
+// M. OMNICHANNEL PLATFORM ACTIONS (WHATSAPP, FACEBOOK, INSTAGRAM, TIKTOK, CRM)
+// =========================================================================
+for (const omniAction of buildOmnichannelWorkflowActions()) {
+  registerWorkflowAction(omniAction);
+}
+
+// Per-tenant/per-platform sliding-window rate limiter (prevents accidental API floods)
+const platformActionBuckets = new Map<string, number[]>();
+const PLATFORM_LIMIT_PER_MIN: Record<string, number> = {
+  whatsapp: 60,
+  facebook: 60,
+  instagram: 60,
+  tiktok: 30,
+};
+
+function checkPlatformActionRateLimit(tenantId: string, accountPlatform?: string): string | null {
+  if (!accountPlatform) return null;
+  const max = PLATFORM_LIMIT_PER_MIN[accountPlatform] ?? 60;
+  const key = `${tenantId}:${accountPlatform}`;
+  const now = Date.now();
+  const recent = (platformActionBuckets.get(key) || []).filter((ts) => now - ts < 60_000);
+  if (recent.length >= max) {
+    return `Rate limit exceeded for ${accountPlatform} automation actions (${max}/min). Wait a moment before retrying.`;
+  }
+  recent.push(now);
+  platformActionBuckets.set(key, recent);
+  return null;
+}
+
+export function resetActionRuntimeGuards(): void {
+  platformActionBuckets.clear();
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 /**
  * Executes a registered Workflow Action with strict RBAC, availability check,
- * forbidden-key blocking, variable interpolation, and bounded retry policy.
+ * forbidden-key blocking, variable interpolation, rate-limit protection,
+ * and bounded exponential retry backoff.
  */
 export async function executeWorkflowAction(
   actionId: string,
   rawParams: Record<string, unknown>,
   ctx: WorkflowActionExecContext,
-  options?: { maxRetriesOverride?: number }
+  options?: { maxRetriesOverride?: number; backoffOverrideMs?: number }
 ): Promise<WorkflowActionResult> {
   const def = registry.get(actionId);
   if (!def) {
@@ -1814,20 +1855,35 @@ export async function executeWorkflowAction(
   // Resolve dynamic {{variable}} tokens safely
   const resolved = resolveTemplateValue(safeInput, ctx.variables) as Record<string, unknown>;
 
+  if (!ctx.testMode) {
+    const rateErr = checkPlatformActionRateLimit(ctx.tenantId, def.accountPlatform);
+    if (rateErr) return { ok: false, error: rateErr };
+  }
+
   const maxRetries = Math.min(3, Math.max(0, options?.maxRetriesOverride ?? def.retryPolicy.maxRetries ?? 0));
+  const baseBackoffMs =
+    options?.backoffOverrideMs !== undefined
+      ? Math.max(0, Math.min(10_000, options.backoffOverrideMs))
+      : ctx.testMode
+        ? 0
+        : Math.max(100, Math.min(5_000, Number(def.retryPolicy.backoffSeconds || 1) * 1000));
+
   let lastError = '';
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (attempt > 0 && baseBackoffMs > 0) {
+      await sleepMs(Math.min(10_000, baseBackoffMs * Math.pow(2, attempt - 1)));
+    }
     try {
       const res = await def.execute(resolved, ctx);
       if (res.ok) return res;
       lastError = res.error || 'Action failed.';
-      // Do not retry validation / permission rejections
-      if (/required|not found|forbidden|denied|invalid|confirmation/i.test(lastError)) {
+      // Do not retry validation / permission / approval / window rejections
+      if (/required|not found|forbidden|denied|invalid|confirmation|blocked|missing required|24-hour|unsupported/i.test(lastError)) {
         return res;
       }
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err);
-      if (/SSRF|forbidden|invalid URL|unsupported protocol/i.test(lastError)) {
+      if (/SSRF|forbidden|invalid URL|unsupported protocol|blocked/i.test(lastError)) {
         return { ok: false, error: lastError };
       }
     }

@@ -382,21 +382,35 @@ export function findSocialAccountsByProvider(
 
 /**
  * Matches webhook entry IDs strictly within the same platform against
- * providerAccountId, igUserId, or appScopedId (for Instagram Login accounts).
+ * providerAccountId, igUserId, appScopedId, pageId, or linkedPageId,
+ * with optional secondary candidate IDs (e.g. recipient/sender account IDs).
  */
 export function findSocialAccountsForWebhook(
   platform: SocialPlatform,
-  entryId: string
+  entryId: string,
+  secondaryIds: string[] = []
 ): SocialAccountRecord[] {
-  return Object.values(state.accounts).filter(
-    (a) =>
-      a.platform === platform &&
-      a.status !== 'disconnected' &&
-      a.enabled !== false &&
-      (a.providerAccountId === entryId ||
-        a.providerIdentifiers?.igUserId === entryId ||
-        a.providerIdentifiers?.appScopedId === entryId)
+  const matchesId = (a: SocialAccountRecord, candidate: string): boolean => {
+    const id = candidate.trim();
+    if (!id) return false;
+    return (
+      a.providerAccountId === id ||
+      a.providerIdentifiers?.igUserId === id ||
+      a.providerIdentifiers?.appScopedId === id ||
+      a.providerIdentifiers?.pageId === id ||
+      a.providerIdentifiers?.linkedPageId === id
+    );
+  };
+
+  const active = Object.values(state.accounts).filter(
+    (a) => a.platform === platform && a.status !== 'disconnected' && a.enabled !== false
   );
+  const primaryMatches = active.filter((a) => matchesId(a, entryId));
+  if (primaryMatches.length > 0) return primaryMatches;
+
+  const cleanSecondary = secondaryIds.map((s) => String(s || '').trim()).filter(Boolean);
+  if (cleanSecondary.length === 0) return [];
+  return active.filter((a) => cleanSecondary.some((sec) => matchesId(a, sec)));
 }
 
 export function toPublicSocialAccount(record: SocialAccountRecord): SocialAccountPublic {

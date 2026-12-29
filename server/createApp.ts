@@ -170,8 +170,10 @@ import {
   recordTenantAIEventReceived,
 } from './ai/aiPersistenceQueue.ts';
 import {
+  enrichWorkflowActionsForTenant,
   executeWorkflowAction,
   listWorkflowActions,
+  listWorkflowConnectedAccounts,
 } from './workflows/actionRegistry.ts';
 import { getContextualVariables } from './workflows/variableEngine.ts';
 import {
@@ -388,6 +390,27 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
 
   wa.registerMessageUpdateHandler((tenantId, updates) => {
     outgoingDispatcher.applyMessageStatusUpdates(tenantId, updates);
+    const store = storeGetter();
+    for (const u of updates || []) {
+      const extId = u?.key?.id;
+      const statusCode = u?.update?.status;
+      if (!extId || (statusCode !== 3 && statusCode !== 4)) continue;
+      const msg = store.messages.find((m) => m.tenantId === tenantId && m.externalMessageId === extId);
+      const conv = msg ? store.conversations.find((c) => c.id === msg.conversationId && c.tenantId === tenantId) : undefined;
+      publishEvent(store, {
+        eventName: statusCode === 4 ? 'whatsapp.message_read' : 'whatsapp.message_delivered',
+        tenantId,
+        idempotencyKey: `wa_rcpt:${extId}:${statusCode}`,
+        source: 'whatsapp',
+        origin: 'customer',
+        payload: {
+          messageId: msg?.id || extId,
+          conversationId: conv?.id || '',
+          channel: conv?.type === 'group' ? 'whatsapp_group' : 'whatsapp_private',
+          deliveryStatus: statusCode === 4 ? 'read' : 'delivered',
+        },
+      });
+    }
   });
 
   wa.registerSessionOpenHandler((tenantId) => {
@@ -1866,8 +1889,14 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
             publishEvent(store, { eventName: `message.type.${msgType}`, tenantId, idempotencyKey: `wa:${extMsgId}:type`, source: 'whatsapp', origin: 'customer', payload: eventPayload }, emitOpts);
             if (chatType === 'group') {
               publishEvent(store, { eventName: 'group.message_received', tenantId, idempotencyKey: `wa:${extMsgId}:grp`, source: 'whatsapp', origin: 'customer', payload: eventPayload }, emitOpts);
+              if (msgType !== 'text') {
+                publishEvent(store, { eventName: 'whatsapp.group_media_received', tenantId, idempotencyKey: `wa:${extMsgId}:grpmed`, source: 'whatsapp', origin: 'customer', payload: eventPayload }, emitOpts);
+              }
             } else {
               publishEvent(store, { eventName: 'whatsapp.private_message', tenantId, idempotencyKey: `wa:${extMsgId}:priv`, source: 'whatsapp', origin: 'customer', payload: eventPayload }, emitOpts);
+            }
+            if (msgType !== 'text') {
+              publishEvent(store, { eventName: 'whatsapp.media_received', tenantId, idempotencyKey: `wa:${extMsgId}:med`, source: 'whatsapp', origin: 'customer', payload: eventPayload }, emitOpts);
             }
             if (msgSignals.hasUrl) publishEvent(store, { eventName: 'message.content.contains_url', tenantId, idempotencyKey: `wa:${extMsgId}:url`, source: 'whatsapp', origin: 'customer', payload: eventPayload }, emitOpts);
             if (msgSignals.hasPhone) publishEvent(store, { eventName: 'message.content.contains_phone', tenantId, idempotencyKey: `wa:${extMsgId}:phone`, source: 'whatsapp', origin: 'customer', payload: eventPayload }, emitOpts);
@@ -2287,8 +2316,8 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
 
   app.get('/api/v1/platform/backups', requireAuth, requirePermission('platform:backups'), async (req, res) => {
     const auth = req.auth!;
-    if (auth.hierarchyRole !== 'root_owner') {
-      return res.status(403).json({ error: 'Forbidden: only the Root Owner can view backups.' });
+    if (auth.hierarchyRole !== 'root_owner' && auth.hierarchyRole !== 'owner_admin') {
+      return res.status(403).json({ error: 'Forbidden: only the Owner or Owner Admin can view backups.' });
     }
     try {
       const backups = isUsingPostgres() ? await listPostgresBackups() : listStoreBackups();
@@ -2300,8 +2329,8 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
 
   app.post('/api/v1/platform/backups', requireAuth, requirePermission('platform:backups'), async (req, res) => {
     const auth = req.auth!;
-    if (auth.hierarchyRole !== 'root_owner') {
-      return res.status(403).json({ error: 'Forbidden: only the Root Owner can trigger backups.' });
+    if (auth.hierarchyRole !== 'root_owner' && auth.hierarchyRole !== 'owner_admin') {
+      return res.status(403).json({ error: 'Forbidden: only the Owner or Owner Admin can trigger backups.' });
     }
     try {
       const store = storeGetter();
@@ -2319,8 +2348,8 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
 
   app.post('/api/v1/platform/backups/:id/verify', requireAuth, requirePermission('platform:backups'), async (req, res) => {
     const auth = req.auth!;
-    if (auth.hierarchyRole !== 'root_owner') {
-      return res.status(403).json({ error: 'Forbidden: only the Root Owner can verify backups.' });
+    if (auth.hierarchyRole !== 'root_owner' && auth.hierarchyRole !== 'owner_admin') {
+      return res.status(403).json({ error: 'Forbidden: only the Owner or Owner Admin can verify backups.' });
     }
     try {
       const result = isUsingPostgres()
@@ -3520,9 +3549,13 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       return res.status(403).json({ error: 'Business Admin can only create Editor accounts within this business.' });
     }
 
-    // Non-root owners/admins cannot create or assign an Owner role
-    if (requestedRole === 'Owner' && auth.role !== 'Owner') {
-      return res.status(403).json({ error: 'Only an Owner can assign the Owner role.' });
+    // Non-owner-tier actors cannot create or assign an Owner role
+    const isOwnerTier =
+      (auth.platformScope === 'platform' &&
+        (auth.hierarchyRole === 'root_owner' || auth.hierarchyRole === 'owner_admin')) ||
+      auth.role === 'Owner';
+    if (requestedRole === 'Owner' && !isOwnerTier) {
+      return res.status(403).json({ error: 'Only an Owner or Owner Admin can assign the Owner role.' });
     }
 
     if (store.users.some((u) => u.tenantId === auth.tenantId && u.email.toLowerCase() === emailNorm)) {
@@ -3673,11 +3706,15 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       }
     }
 
-    if (role === 'Owner' && auth.role !== 'Owner') {
-      return res.status(403).json({ error: 'Only an Owner can promote a user to Owner.' });
+    const isOwnerTier =
+      (auth.platformScope === 'platform' &&
+        (auth.hierarchyRole === 'root_owner' || auth.hierarchyRole === 'owner_admin')) ||
+      auth.role === 'Owner';
+    if (role === 'Owner' && !isOwnerTier) {
+      return res.status(403).json({ error: 'Only an Owner or Owner Admin can promote a user to Owner.' });
     }
-    if (target.role === 'Owner' && auth.role !== 'Owner') {
-      return res.status(403).json({ error: 'Only an Owner can modify another Owner.' });
+    if (target.role === 'Owner' && !isOwnerTier) {
+      return res.status(403).json({ error: 'Only an Owner or Owner Admin can modify another Owner.' });
     }
 
     if (name?.trim()) target.name = name.trim();
@@ -3850,9 +3887,9 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
 
   const requireRootOwner = (req: express.Request, res: express.Response, next: express.NextFunction) => {
     const auth = req.auth;
-    if (!auth || auth.platformScope !== 'platform' || auth.actorRole !== 'owner') {
+    if (!auth || auth.platformScope !== 'platform' || (auth.actorRole !== 'owner' && auth.actorRole !== 'owner_admin')) {
       return res.status(403).json({
-        error: 'Only the Root Owner can archive or delete business profiles.',
+        error: 'Only the Owner or Owner Admin can archive or delete business profiles.',
       });
     }
     return next();
@@ -4414,8 +4451,12 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     }
 
     const wantsOwnerRole = scopeType === 'business' && body.role === 'Owner';
-    if (wantsOwnerRole && auth.role !== 'Owner') {
-      return res.status(403).json({ error: 'Only an Owner can assign the Owner role.' });
+    const isOwnerTier =
+      (auth.platformScope === 'platform' &&
+        (auth.hierarchyRole === 'root_owner' || auth.hierarchyRole === 'owner_admin')) ||
+      auth.role === 'Owner';
+    if (wantsOwnerRole && !isOwnerTier) {
+      return res.status(403).json({ error: 'Only an Owner or Owner Admin can assign the Owner role.' });
     }
 
     const wantsBusinessAdmin =
@@ -4546,13 +4587,30 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
 
   app.patch('/api/v1/admins/:id', requireAuth, requirePermission('users:manage'), (req, res) => {
     const auth = req.auth!;
+    const store = storeGetter();
     const { accountAdmins } = ensureHierarchyData();
     const admin = accountAdmins.find((a) => a.id === req.params.id);
     if (!admin) return res.status(404).json({ error: 'Admin not found.' });
     if (!canManageAdminTarget(auth, admin.scopeType, admin.scopeId)) {
       return res.status(403).json({ error: 'Forbidden: cannot modify user outside your authorized scope.' });
     }
+    const targetEmailLower = admin.email.toLowerCase();
+    const linkedAuth = (store.authUsers || []).find((u) => u.email.toLowerCase() === targetEmailLower);
+    const isTargetRootOwner = Boolean(linkedAuth && authService.isRootOwnerUserId(linkedAuth.id));
+    if (isTargetRootOwner && auth.hierarchyRole !== 'root_owner') {
+      return res.status(403).json({ error: 'Only the Root Owner can modify the Root Owner entry.' });
+    }
     const body = req.body as Partial<AccountAdmin>;
+    if (body.status === 'suspended' && isTargetRootOwner) {
+      return res.status(403).json({ error: 'Root Owner account cannot be suspended.' });
+    }
+    if (body.status === 'suspended' && linkedAuth && linkedAuth.id !== auth.id && auth.hierarchyRole !== 'root_owner') {
+      const actorRank = getHierarchyRank(auth.hierarchyRole);
+      const targetRank = getAccountAdminEffectiveRank(admin.scopeType, linkedAuth, false);
+      if (actorRank <= targetRank) {
+        return res.status(403).json({ error: 'Forbidden: you can only suspend users with a lower role than yours.' });
+      }
+    }
     if (body.name?.trim()) admin.name = body.name.trim();
     if (body.title?.trim()) admin.title = body.title.trim();
     if (body.phone !== undefined) admin.phone = body.phone.trim() || undefined;
@@ -5382,6 +5440,28 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       contact.customFields = { ...contact.customFields, ...body.customFields };
     }
     contact.lastActivityAt = new Date().toISOString();
+    publishEvent(
+      store,
+      {
+        eventName: 'contact.updated',
+        tenantId,
+        idempotencyKey: `ct_upd:${contact.id}:${contact.lastActivityAt}`,
+        source: 'crm',
+        origin: 'employee',
+        payload: {
+          contactId: contact.id,
+          contactName: contact.name,
+          contactPhone: contact.phone,
+          contactEmail: contact.email,
+          company: contact.company,
+          tags: contact.tags,
+          leadStatus: contact.leadStatus,
+          assignedUser: contact.assignedUserId,
+          customFields: contact.customFields,
+        },
+      },
+      { saveStore: storeSaver }
+    );
     storeSaver();
     res.json({ contact });
   });
@@ -6599,6 +6679,27 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     };
     store.opportunities.unshift(opp);
     auditLogger(tenantId, auth.name, `Created opportunity ${opp.title}`, 'opportunity', opp.id);
+    publishEvent(
+      store,
+      {
+        eventName: 'opportunity.created',
+        tenantId,
+        idempotencyKey: `opp_create:${opp.id}`,
+        source: 'crm',
+        origin: 'employee',
+        payload: {
+          opportunityId: opp.id,
+          title: opp.title,
+          opportunityValue: opp.value,
+          pipelineId: opp.pipelineId,
+          stageId: opp.stageId,
+          status: opp.status,
+          contactId: opp.contactId,
+          assignedUser: opp.assignedUserId,
+        },
+      },
+      { saveStore: storeSaver }
+    );
     storeSaver();
     res.status(201).json({ opportunity: opp });
   });
@@ -7057,21 +7158,35 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
 
   // ==================== GHL-CLASS WORKFLOW GRAPH ENGINE v2 ====================
 
+  app.get('/api/v1/workflows/v2/accounts', requireAuth, requirePermission('workflows:read'), (req, res) => {
+    const auth = req.auth!;
+    res.json({ accounts: listWorkflowConnectedAccounts(storeGetter(), auth.tenantId) });
+  });
+
   app.get('/api/v1/workflows/v2/actions', requireAuth, requirePermission('workflows:read'), (req, res) => {
+    const auth = req.auth!;
+    const store = storeGetter();
     const category = typeof req.query.category === 'string' && req.query.category ? (req.query.category as any) : undefined;
     const search = typeof req.query.search === 'string' ? req.query.search : undefined;
     const availability = typeof req.query.availability === 'string' && req.query.availability ? (req.query.availability as any) : undefined;
-    res.json({ actions: listWorkflowActions({ category, search, availability }) });
+    const baseActions = listWorkflowActions({ category, search });
+    const enriched = enrichWorkflowActionsForTenant(baseActions, auth.tenantId, store);
+    const filtered = availability ? enriched.filter((a) => a.availability === availability) : enriched;
+    res.json({
+      actions: filtered,
+      connectedAccounts: listWorkflowConnectedAccounts(store, auth.tenantId),
+    });
   });
 
   app.post('/api/v1/workflows/v2/actions/:actionId/test', requireAuth, requirePermission('workflows:manage'), async (req, res) => {
     const auth = req.auth!;
     const store = storeGetter();
-    const { params, contactId, conversationId, testMode } = (req.body || {}) as {
+    const { params, contactId, conversationId, testMode, variables } = (req.body || {}) as {
       params?: Record<string, unknown>;
       contactId?: string;
       conversationId?: string;
       testMode?: boolean;
+      variables?: Record<string, unknown>;
     };
     try {
       const result = await executeWorkflowAction(req.params.actionId, params || {}, {
@@ -7082,11 +7197,31 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
         contactId,
         conversationId,
         userPermissions: auth.permissions,
-        variables: {},
+        variables: variables || {},
         testMode: testMode !== false,
         saveStore: storeSaver,
         auditLogger,
         outgoingDispatcher,
+        onTriggerAIResponse: async (convId, promptOverride) => {
+          const conv = store.conversations.find((c) => c.id === convId && c.tenantId === auth.tenantId);
+          if (!conv) return { ok: false, error: 'Conversation not found.' };
+          const aiRes = await runConversationAIPipeline({
+            store,
+            tenantId: auth.tenantId,
+            conversation: conv,
+            userMessageOverride: promptOverride,
+            dispatchReply: false,
+            userPermissions: auth.permissions,
+            outgoingDispatcher,
+            saveStore: storeSaver,
+            auditLogger,
+          });
+          return {
+            ok: aiRes.log.status !== 'failed',
+            error: aiRes.log.errorMessage,
+            output: { reply: aiRes.reply || '', status: aiRes.log.status },
+          };
+        },
       });
       res.json({ result });
     } catch (err) {

@@ -13,6 +13,7 @@ import type {
 } from '../../src/types.ts';
 import { setConversationAIStatus, type OutgoingDispatcher } from '../outgoingDispatcher.ts';
 import { publishRealtimeEvent } from '../realtime.ts';
+import { publishEvent } from '../eventRegistry.ts';
 import {
   getAgentRuntimeConfig,
   getTenantActionOverride,
@@ -474,6 +475,27 @@ const REGISTRY: InternalAIAction[] = [
           at: now,
         },
       });
+      try {
+        publishEvent(
+          ctx.store,
+          {
+            eventName: 'conversation.human_handover',
+            tenantId: ctx.tenantId,
+            idempotencyKey: `handover:${ctx.conversation.id}:${now}`,
+            source: 'ai',
+            origin: 'automation',
+            payload: {
+              conversationId: ctx.conversation.id,
+              contactId: ctx.contact?.id || ctx.conversation.contactId || '',
+              platform: ctx.conversation.platform || 'whatsapp',
+              reason,
+            },
+          },
+          { saveStore: ctx.saveStore }
+        );
+      } catch {
+        // non-blocking
+      }
       return { ok: true, data: { conversationId: ctx.conversation.id, aiStatus: 'human_handover', tag: 'human_handover', reason } };
     },
   },

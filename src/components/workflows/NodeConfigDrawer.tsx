@@ -1,5 +1,17 @@
-import { useMemo, useState } from 'react';
-import { Braces, Plus, Trash2, X } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
+  Braces,
+  CheckCircle2,
+  Copy,
+  FlaskConical,
+  Loader2,
+  Plus,
+  Trash2,
+  X,
+} from 'lucide-react';
 import type {
   DurableNodeExecutionTrace,
   EventFieldSchema,
@@ -11,6 +23,7 @@ import type {
   Workflow,
   WorkflowActionDefinitionPublic,
   WorkflowActionFieldSpec,
+  WorkflowConnectedAccountSummary,
   WorkflowNode,
   WorkflowVariableField,
 } from '../../types.ts';
@@ -25,8 +38,15 @@ interface NodeConfigDrawerProps {
   users: TeamUser[];
   pipelines: Pipeline[];
   workflows: Workflow[];
+  connectedAccounts?: WorkflowConnectedAccountSummary[];
   trace?: DurableNodeExecutionTrace;
   onUpdateNode: (nodeId: string, patch: Partial<WorkflowNode>) => void;
+  onDuplicateNode?: (nodeId: string) => void;
+  onReorderNode?: (nodeId: string, direction: 'up' | 'down') => void;
+  onTestAction?: (
+    actionId: string,
+    params: Record<string, unknown>
+  ) => Promise<{ ok: boolean; output?: Record<string, unknown>; error?: string; simulated?: boolean }>;
   onClose: () => void;
 }
 
@@ -39,17 +59,44 @@ export function NodeConfigDrawer({
   users,
   pipelines,
   workflows,
+  connectedAccounts = [],
   trace,
   onUpdateNode,
+  onDuplicateNode,
+  onReorderNode,
+  onTestAction,
   onClose,
 }: NodeConfigDrawerProps) {
   const [varPickerFieldKey, setVarPickerFieldKey] = useState<string | null>(null);
+  const [testingAction, setTestingAction] = useState(false);
+  const [actionTestResult, setActionTestResult] = useState<{
+    ok: boolean;
+    output?: Record<string, unknown>;
+    error?: string;
+    simulated?: boolean;
+  } | null>(null);
   const cfg = node.config || {};
+
+  useEffect(() => {
+    setActionTestResult(null);
+    setVarPickerFieldKey(null);
+  }, [node.id]);
 
   const actionDef = useMemo(
     () => (node.actionId ? actions.find((a) => a.id === node.actionId) : undefined),
     [actions, node.actionId]
   );
+
+  const groupedVariables = useMemo(() => {
+    const groups = new Map<string, WorkflowVariableField[]>();
+    for (const v of variables) {
+      const key = v.group || 'Other';
+      const arr = groups.get(key) || [];
+      arr.push(v);
+      groups.set(key, arr);
+    }
+    return Array.from(groups.entries());
+  }, [variables]);
 
   const conditionFields: EventFieldSchema[] = useMemo(() => {
     const base: EventFieldSchema[] = [
@@ -97,8 +144,35 @@ export function NodeConfigDrawer({
   const renderFieldInput = (field: WorkflowActionFieldSpec) => {
     const rawVal = cfg.params?.[field.key] ?? cfg[field.key] ?? field.defaultValue ?? '';
 
+    const matchingAccounts = (() => {
+      if (field.dynamicSource !== 'social_accounts') return [];
+      return connectedAccounts.filter((acc) => {
+        if (!field.accountPlatform) return true;
+        if (field.accountPlatform === 'instagram') {
+          return acc.platform === 'instagram' || acc.accountType === 'instagram_login';
+        }
+        return acc.platform === field.accountPlatform;
+      });
+    })();
+
+    const selectedAccount =
+      field.dynamicSource === 'social_accounts' && rawVal
+        ? matchingAccounts.find((a) => a.id === String(rawVal))
+        : undefined;
+
+    const missingSelectedScopes =
+      selectedAccount && actionDef?.requiredScopes?.length
+        ? actionDef.requiredScopes.filter((s) => !(selectedAccount.grantedScopes || []).includes(s))
+        : [];
+
     const dynamicOptions = (() => {
       if (field.options) return field.options;
+      if (field.dynamicSource === 'social_accounts') {
+        return matchingAccounts.map((a) => ({
+          value: a.id,
+          label: `${a.accountName}${a.accountType === 'instagram_login' ? ' (IG Login)' : ''} — ${a.status}`,
+        }));
+      }
       if (field.dynamicSource === 'tags') return tags.map((t) => ({ value: t.name, label: t.name }));
       if (field.dynamicSource === 'users') return users.map((u) => ({ value: u.id, label: u.name }));
       if (field.dynamicSource === 'pipelines') return pipelines.map((p) => ({ value: p.id, label: p.name }));
@@ -173,22 +247,47 @@ export function NodeConfigDrawer({
           />
         )}
 
+        {field.dynamicSource === 'social_accounts' && matchingAccounts.length === 0 && (
+          <div className="text-[10px] flex items-center gap-1" style={{ color: 'var(--ar-danger)' }}>
+            <AlertTriangle className="w-3 h-3 shrink-0" />
+            No connected {field.accountPlatform || 'social'} accounts found for this workspace.
+          </div>
+        )}
+        {selectedAccount && selectedAccount.status !== 'connected' && (
+          <div className="text-[10px] flex items-center gap-1" style={{ color: 'var(--ar-danger)' }}>
+            <AlertTriangle className="w-3 h-3 shrink-0" />
+            Selected account status: {selectedAccount.status}. Reconnect before publishing.
+          </div>
+        )}
+        {missingSelectedScopes.length > 0 && (
+          <div className="text-[10px] rounded border px-2 py-1" style={{ borderColor: 'var(--ar-warning, #A86A00)', color: 'var(--ar-warning, #A86A00)' }}>
+            Missing granted scopes: <span className="font-mono">{missingSelectedScopes.join(', ')}</span>
+          </div>
+        )}
+
         {varPickerFieldKey === field.key && (
           <div
-            className="max-h-[160px] overflow-y-auto rounded-lg border p-1.5 space-y-1"
+            className="max-h-[200px] overflow-y-auto rounded-lg border p-1.5 space-y-2"
             style={{ backgroundColor: 'var(--ar-surface-muted)', borderColor: 'var(--ar-border)' }}
           >
-            {variables.map((v) => (
-              <button
-                key={v.path}
-                type="button"
-                onClick={() => insertVariable(field.key, v.token)}
-                className="w-full text-start px-2 py-1 rounded text-[10px] hover:opacity-80 flex items-center justify-between gap-2 cursor-pointer"
-                style={{ backgroundColor: 'var(--ar-surface)', color: 'var(--ar-text)' }}
-              >
-                <span className="truncate">{v.group}: {v.label}</span>
-                <span className="font-mono shrink-0" style={{ color: 'var(--ar-primary-ink)' }}>{v.token}</span>
-              </button>
+            {groupedVariables.map(([groupName, groupVars]) => (
+              <div key={groupName} className="space-y-1">
+                <div className="px-1 text-[9px] font-mono uppercase tracking-wide" style={{ color: 'var(--ar-text-muted)' }}>
+                  {groupName}
+                </div>
+                {groupVars.map((v) => (
+                  <button
+                    key={v.path}
+                    type="button"
+                    onClick={() => insertVariable(field.key, v.token)}
+                    className="w-full text-start px-2 py-1 rounded text-[10px] hover:opacity-80 flex items-center justify-between gap-2 cursor-pointer"
+                    style={{ backgroundColor: 'var(--ar-surface)', color: 'var(--ar-text)' }}
+                  >
+                    <span className="truncate">{v.label}</span>
+                    <span className="font-mono shrink-0" style={{ color: 'var(--ar-primary-ink)' }}>{v.token}</span>
+                  </button>
+                ))}
+              </div>
             ))}
           </div>
         )}
@@ -210,9 +309,44 @@ export function NodeConfigDrawer({
             {node.label}
           </div>
         </div>
-        <button type="button" onClick={onClose} className="p-1 rounded cursor-pointer" style={{ color: 'var(--ar-text-muted)' }}>
-          <X className="w-4 h-4" />
-        </button>
+        <div className="flex items-center gap-0.5 shrink-0">
+          {node.kind !== 'trigger' && onReorderNode && (
+            <>
+              <button
+                type="button"
+                onClick={() => onReorderNode(node.id, 'up')}
+                className="p-1 rounded hover:opacity-80 cursor-pointer"
+                style={{ color: 'var(--ar-text-muted)' }}
+                title="Move step up"
+              >
+                <ArrowUp className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => onReorderNode(node.id, 'down')}
+                className="p-1 rounded hover:opacity-80 cursor-pointer"
+                style={{ color: 'var(--ar-text-muted)' }}
+                title="Move step down"
+              >
+                <ArrowDown className="w-3.5 h-3.5" />
+              </button>
+            </>
+          )}
+          {node.kind !== 'trigger' && onDuplicateNode && (
+            <button
+              type="button"
+              onClick={() => onDuplicateNode(node.id)}
+              className="p-1 rounded hover:opacity-80 cursor-pointer"
+              style={{ color: 'var(--ar-text-muted)' }}
+              title="Duplicate step"
+            >
+              <Copy className="w-3.5 h-3.5" />
+            </button>
+          )}
+          <button type="button" onClick={onClose} className="p-1 rounded cursor-pointer" style={{ color: 'var(--ar-text-muted)' }}>
+            <X className="w-4 h-4" />
+          </button>
+        </div>
       </div>
 
       <div className="flex-1 overflow-y-auto p-3.5 space-y-4">
@@ -487,11 +621,78 @@ export function NodeConfigDrawer({
         {(node.kind === 'action' || node.kind === 'http_request') && actionDef && (
           <div className="space-y-3 border-t pt-3" style={{ borderColor: 'var(--ar-border-subtle)' }}>
             {actionDef.availability !== 'implemented' && (
-              <div className="p-2.5 rounded-lg border text-[11px]" style={{ borderColor: 'var(--ar-danger)', color: 'var(--ar-danger)' }}>
-                {actionDef.unavailableReason || `Status: ${actionDef.availability}`}
+              <div
+                className="p-2.5 rounded-lg border text-[11px] space-y-1"
+                style={{
+                  borderColor: actionDef.availability === 'requires_approval' ? '#A86A00' : 'var(--ar-danger)',
+                  color: actionDef.availability === 'requires_approval' ? '#A86A00' : 'var(--ar-danger)',
+                }}
+              >
+                <div className="font-mono text-[10px] uppercase">
+                  {actionDef.availability.replace(/_/g, ' ')}
+                </div>
+                <div>{actionDef.approvalNote || actionDef.unavailableReason || `Status: ${actionDef.availability}`}</div>
+              </div>
+            )}
+            {actionDef.requiredScopes && actionDef.requiredScopes.length > 0 && (
+              <div className="text-[10px] font-mono" style={{ color: 'var(--ar-text-muted)' }}>
+                Required scopes: {actionDef.requiredScopes.join(', ')}
               </div>
             )}
             {actionDef.inputFields.map((field) => renderFieldInput(field))}
+            {onTestAction && (
+              <div className="pt-2 border-t space-y-2" style={{ borderColor: 'var(--ar-border-subtle)' }}>
+                <button
+                  type="button"
+                  disabled={testingAction}
+                  onClick={async () => {
+                    setTestingAction(true);
+                    try {
+                      const params = (cfg.params && typeof cfg.params === 'object' ? cfg.params : {}) as Record<string, unknown>;
+                      const res = await onTestAction(actionDef.id, params);
+                      setActionTestResult(res);
+                    } catch (err) {
+                      setActionTestResult({
+                        ok: false,
+                        error: err instanceof Error ? err.message : 'Action test failed.',
+                      });
+                    } finally {
+                      setTestingAction(false);
+                    }
+                  }}
+                  className="w-full px-3 py-1.5 rounded-lg border text-xs font-medium inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-primary-ink)', backgroundColor: 'var(--ar-bg)' }}
+                >
+                  {testingAction ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FlaskConical className="w-3.5 h-3.5" />}
+                  Test This Action (Dry-Run)
+                </button>
+                {actionTestResult && (
+                  <div
+                    className="rounded-lg border p-2 text-[10px] space-y-1"
+                    style={{
+                      borderColor: actionTestResult.ok ? 'var(--ar-success)' : 'var(--ar-danger)',
+                      backgroundColor: 'var(--ar-bg)',
+                    }}
+                  >
+                    <div
+                      className="flex items-center gap-1 font-medium"
+                      style={{ color: actionTestResult.ok ? 'var(--ar-success)' : 'var(--ar-danger)' }}
+                    >
+                      {actionTestResult.ok ? <CheckCircle2 className="w-3 h-3" /> : <AlertTriangle className="w-3 h-3" />}
+                      {actionTestResult.ok ? (actionTestResult.simulated ? 'OK (Dry-Run Simulated)' : 'OK') : 'Failed'}
+                    </div>
+                    {actionTestResult.error && (
+                      <div style={{ color: 'var(--ar-danger)' }}>{actionTestResult.error}</div>
+                    )}
+                    {actionTestResult.output && (
+                      <pre className="font-mono max-h-[120px] overflow-auto" style={{ color: 'var(--ar-text-secondary)' }}>
+                        {JSON.stringify(actionTestResult.output, null, 2)}
+                      </pre>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
 

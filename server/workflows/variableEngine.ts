@@ -197,6 +197,22 @@ export function getContextualVariables(params: {
     { path: 'opportunity.pipeline_id', token: '{{opportunity.pipeline_id}}', label: 'Pipeline ID', group: 'Opportunity', type: 'string' },
     { path: 'opportunity.status', token: '{{opportunity.status}}', label: 'Status', group: 'Opportunity', type: 'string' },
 
+    // Assigned User
+    { path: 'assigned_user.id', token: '{{assigned_user.id}}', label: 'Assigned User ID', group: 'Assigned User', type: 'string' },
+    { path: 'assigned_user.name', token: '{{assigned_user.name}}', label: 'Assigned User Name', group: 'Assigned User', type: 'string' },
+    { path: 'assigned_user.email', token: '{{assigned_user.email}}', label: 'Assigned User Email', group: 'Assigned User', type: 'string' },
+    { path: 'assigned_user.role', token: '{{assigned_user.role}}', label: 'Assigned User Role', group: 'Assigned User', type: 'string' },
+
+    // Social / Trigger Event Details
+    { path: 'social.platform', token: '{{social.platform}}', label: 'Platform', group: 'Trigger Event', type: 'string' },
+    { path: 'social.account_id', token: '{{social.account_id}}', label: 'Connected Account ID', group: 'Trigger Event', type: 'string' },
+    { path: 'social.account_name', token: '{{social.account_name}}', label: 'Connected Account Name', group: 'Trigger Event', type: 'string' },
+    { path: 'social.comment_id', token: '{{social.comment_id}}', label: 'Comment ID', group: 'Trigger Event', type: 'string' },
+    { path: 'social.post_id', token: '{{social.post_id}}', label: 'Post / Media ID', group: 'Trigger Event', type: 'string' },
+    { path: 'social.video_id', token: '{{social.video_id}}', label: 'Video ID', group: 'Trigger Event', type: 'string' },
+    { path: 'social.story_id', token: '{{social.story_id}}', label: 'Story ID', group: 'Trigger Event', type: 'string' },
+    { path: 'social.event_field', token: '{{social.event_field}}', label: 'Webhook Event Field', group: 'Trigger Event', type: 'string' },
+
     // Workflow / Trigger metadata
     { path: 'workflow.id', token: '{{workflow.id}}', label: 'Workflow ID', group: 'Workflow', type: 'string' },
     { path: 'workflow.name', token: '{{workflow.name}}', label: 'Workflow Name', group: 'Workflow', type: 'string' },
@@ -318,6 +334,18 @@ export function buildRuntimeVariableContext(params: {
     ? params.store.opportunities.find((o) => o.tenantId === params.tenantId && o.contactId === contact.id)
     : undefined;
 
+  const assignedUserId = String(
+    conversation?.assignedUserId ||
+      contact?.assignedUserId ||
+      latestOpp?.assignedUserId ||
+      params.triggerPayload.assignedUser ||
+      params.triggerPayload.assignedUserId ||
+      ''
+  );
+  const assignedUser = assignedUserId
+    ? params.store.users.find((u) => u.id === assignedUserId && u.tenantId === params.tenantId)
+    : undefined;
+
   const fullName = String(contact?.name || params.triggerPayload.contactName || '');
   const firstName = fullName.split(/\s+/)[0] || '';
 
@@ -341,6 +369,23 @@ export function buildRuntimeVariableContext(params: {
       type: conversation?.type || params.triggerPayload.channel || '',
       ai_status: conversation?.aiStatus || '',
       assigned_user_id: conversation?.assignedUserId || '',
+      platform: conversation?.platform || params.triggerPayload.platform || 'whatsapp',
+    },
+    assigned_user: {
+      id: assignedUser?.id || assignedUserId || '',
+      name: assignedUser?.name || '',
+      email: assignedUser?.email || '',
+      role: assignedUser?.role || '',
+    },
+    social: {
+      platform: String(params.triggerPayload.platform || conversation?.platform || ''),
+      account_id: String(params.triggerPayload.accountId || conversation?.providerAccountId || ''),
+      account_name: String(params.triggerPayload.accountName || ''),
+      comment_id: String(params.triggerPayload.commentId || ''),
+      post_id: String(params.triggerPayload.postId || params.triggerPayload.mediaId || ''),
+      video_id: String(params.triggerPayload.videoId || ''),
+      story_id: String(params.triggerPayload.storyId || ''),
+      event_field: String(params.triggerPayload.rawField || ''),
     },
     message: {
       id: params.triggerPayload.messageId || '',
@@ -360,8 +405,8 @@ export function buildRuntimeVariableContext(params: {
       status: latestOpp?.status || params.triggerPayload.opportunityStatus || '',
     },
     workflow: {
-      id: params.workflow.id,
-      name: params.workflow.name,
+      id: params.workflow?.id || '',
+      name: params.workflow?.name || '',
       execution_id: params.executionId,
       now: new Date().toISOString(),
       trigger: {
@@ -373,6 +418,7 @@ export function buildRuntimeVariableContext(params: {
     trigger: params.triggerPayload,
     action: params.actionOutputs || {},
     nodes: params.actionOutputs || {},
+    steps: params.actionOutputs || {},
     vars: params.extraVars || {},
     // Flat aliases so legacy condition rules keep working seamlessly
     ...params.triggerPayload,

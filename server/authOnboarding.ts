@@ -449,8 +449,12 @@ export function registerAuthOnboardingRoutes(app: Express, deps: AuthOnboardingD
         error: 'Business Admin can only invite Manager, Agent, or Viewer accounts within this workspace.',
       });
     }
-    if (requestedRole === 'Owner' && auth.role !== 'Owner') {
-      return res.status(403).json({ error: 'Only an Owner can invite another Owner.' });
+    const isOwnerTierActor =
+      (auth.platformScope === 'platform' &&
+        (auth.hierarchyRole === 'root_owner' || auth.hierarchyRole === 'owner_admin')) ||
+      auth.role === 'Owner';
+    if (requestedRole === 'Owner' && !isOwnerTierActor) {
+      return res.status(403).json({ error: 'Only an Owner or Owner Admin can invite another Owner.' });
     }
 
     if (store.users.some((u) => u.tenantId === auth.tenantId && u.email.toLowerCase() === emailNorm)) {

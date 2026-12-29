@@ -15,7 +15,8 @@ import type {
   UserUXPreferences,
 } from './types.ts';
 import { navLabels, type Lang, type PageKey } from './lib/i18n.ts';
-import { connectRealtime, disconnectRealtime } from './lib/realtime.ts';
+import { connectRealtime, disconnectRealtime, subscribeRealtimeEvents } from './lib/realtime.ts';
+import { socialApi } from './lib/socialApi.ts';
 import { Sidebar } from './components/Sidebar.tsx';
 import { TopBar } from './components/TopBar.tsx';
 import { MarkaLogo } from './components/MarkaLogo.tsx';
@@ -233,6 +234,29 @@ export default function App() {
     loadData(tenantId);
   }, [authUser, tenantId, loadData]);
 
+  useEffect(() => {
+    if (!authUser) return;
+    return subscribeRealtimeEvents((event) => {
+      if (event.tenantId !== tenantId) return;
+      if (event.type === 'conversation.updated') {
+        const conv = (event.payload as { conversation?: Conversation } | undefined)?.conversation;
+        if (conv && conv.id) {
+          setWorkspace((prev) => {
+            if (!prev) return prev;
+            const exists = prev.conversations.some((c) => c.id === conv.id);
+            const list = exists
+              ? prev.conversations.map((c) => (c.id === conv.id ? conv : c))
+              : [conv, ...prev.conversations];
+            list.sort((a, b) => new Date(b.lastMessageAt).getTime() - new Date(a.lastMessageAt).getTime());
+            return { ...prev, conversations: list };
+          });
+        }
+      } else if (event.type === 'resync') {
+        void loadData(tenantId);
+      }
+    });
+  }, [authUser, tenantId, loadData]);
+
   // Coalesce dashboard refreshes: chat bursts (incoming messages, sends, status
   // updates) must not trigger a dashboard scan per event.
   const dashboardRefreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -394,13 +418,15 @@ export default function App() {
       };
 
   const isPlatformScope = Boolean(authUser && authUser.platformScope === 'platform');
-  const isRootOwner = Boolean(isPlatformScope && authUser?.actorRole === 'owner');
+  const isOwnerTier = Boolean(
+    isPlatformScope && (authUser?.actorRole === 'owner' || authUser?.actorRole === 'owner_admin')
+  );
   const isBusinessAdmin = Boolean(authUser && authUser.hierarchyRole === 'business_admin');
   const isRestrictedEditor = Boolean(authUser) && !isPlatformScope && !isBusinessAdmin;
   const canManageActiveBusiness = Boolean(
     typeof workspace?.tenant?.canManageBusiness === 'boolean'
       ? workspace.tenant.canManageBusiness
-      : isBusinessAdmin || (isRootOwner && Boolean(workspace?.tenant?.isOwnerCompany))
+      : isBusinessAdmin || (isOwnerTier && Boolean(workspace?.tenant?.isOwnerCompany))
   );
 
   const isPageAllowedForRole = useCallback(
@@ -678,14 +704,59 @@ export default function App() {
               onConversationsChange={handleConversationUpdated}
               onContactSynced={handleContactSynced}
               onSyncHistory={async () => {
-                const res = await api.syncWhatsAppHistory(tenantId);
+                let waRes: Awaited<ReturnType<typeof api.syncWhatsAppHistory>> | null = null;
+                let waErr: unknown = null;
+                try {
+                  waRes = await api.syncWhatsAppHistory(tenantId);
+                } catch (err) {
+                  waErr = err;
+                }
+
+                let socialRes: Awaited<ReturnType<typeof socialApi.syncInbox>> | null = null;
+                let socialErr: unknown = null;
+                try {
+                  socialRes = await socialApi.syncInbox();
+                } catch (err) {
+                  socialErr = err;
+                }
+
                 await loadData(tenantId);
-                const s = res.historySync;
-                showToast(
-                  lang === 'ar'
-                    ? `تم سحب ${s.privateChatsSynced} شات خاص و${s.groupChatsSynced} جروب (${s.messagesSynced} رسالة).`
-                    : `Synced ${s.privateChatsSynced} private chats & ${s.groupChatsSynced} groups (${s.messagesSynced} messages).`
-                );
+
+                if (!waRes && !socialRes) {
+                  throw (waErr || socialErr || new Error('Failed to sync inbox channels.'));
+                }
+
+                const waS = waRes?.historySync;
+                const socConvs = socialRes?.conversationsSynced ?? 0;
+                const socMsgs = socialRes?.messagesSynced ?? 0;
+                const socAccounts = socialRes?.accountsSynced ?? 0;
+
+                if (waS && socAccounts > 0) {
+                  showToast(
+                    lang === 'ar'
+                      ? `تمت مزامنة واتساب (${waS.messagesSynced} رسالة) والسوشيال (${socConvs} محادثة، ${socMsgs} رسالة).`
+                      : `Synced WhatsApp (${waS.messagesSynced} msgs) & Social (${socConvs} chats, ${socMsgs} msgs).`
+                  );
+                } else if (socAccounts > 0 && !waS) {
+                  showToast(
+                    lang === 'ar'
+                      ? `تم سحب ${socConvs} محادثة و${socMsgs} رسالة من فيسبوك وإنستغرام.`
+                      : `Synced ${socConvs} conversations & ${socMsgs} messages from Facebook & Instagram.`
+                  );
+                } else if (waS) {
+                  showToast(
+                    lang === 'ar'
+                      ? `تم سحب ${waS.privateChatsSynced} شات خاص و${waS.groupChatsSynced} جروب (${waS.messagesSynced} رسالة).`
+                      : `Synced ${waS.privateChatsSynced} private chats & ${waS.groupChatsSynced} groups (${waS.messagesSynced} messages).`
+                  );
+                } else {
+                  showToast(
+                    lang === 'ar'
+                      ? 'لا توجد حسابات فيسبوك أو إنستغرام مفعّلة للمزامنة.'
+                      : 'No active WhatsApp or Facebook/Instagram accounts available to sync.',
+                    'err'
+                  );
+                }
               }}
               onUpdateContact={async (id, body) => {
                 const res = await api.updateContact(tenantId, id, body);

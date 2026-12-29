@@ -11,6 +11,8 @@ import {
 } from '../auth.ts';
 import { createMediaStorage } from '../mediaStorage.ts';
 import { publishRealtimeEvent } from '../realtime.ts';
+import { publishEvent } from '../eventRegistry.ts';
+import { notifyWaitingWorkflowsOfEvent } from '../workflows/graphEngine.ts';
 import type {
   AppStoreData,
   CommunicationPlatform,
@@ -72,6 +74,7 @@ import {
   type SocialOAuthFlow,
 } from './socialOAuth.ts';
 import {
+  fetchInstagramLoginConversations,
   fetchInstagramLoginSenderProfile,
   formatInstagramLoginError,
   getInstagramLoginInsights,
@@ -87,6 +90,7 @@ import {
   deleteFacebookPagePost,
   discoverFacebookPages,
   fetchGrantedMetaPermissions,
+  fetchMetaConversations,
   fetchMetaSenderProfile,
   formatMetaMessagingError,
   getMetaInsightsWithFallback,
@@ -107,6 +111,8 @@ import {
   verifyMetaTokenInfo,
   verifyMetaWebhookSignature,
   type MetaAttachmentType,
+  type MetaPulledConversation,
+  type ParsedMetaWebhookEvent,
 } from './metaAdapter.ts';
 import {
   formatTikTokError,
@@ -648,22 +654,36 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
 
     const { tenantId, userId, userName } = verified.payload;
 
-    // Enforce Business Admin (or Root Owner inside Owner's own company) at callback completion
+    // Enforce Business Admin (or Root Owner / Owner Admin in authorized company) at callback completion
     const currentStore = storeGetter();
     const initiatorAuthUser = (currentStore.authUsers || []).find((u) => u.id === userId);
-    const initiatorHierarchyRole = initiatorAuthUser
-      ? resolveHierarchyRole(
-          initiatorAuthUser.role,
-          initiatorAuthUser.platformScope,
-          initiatorAuthUser.actorRole
-        )
+    const initiatorAllowedTenants = initiatorAuthUser
+      ? authService.resolveAllowedTenants(currentStore, initiatorAuthUser)
+      : [];
+    const initiatorCtx = initiatorAuthUser
+      ? {
+          id: initiatorAuthUser.id,
+          sessionId: 'oauth_callback',
+          email: initiatorAuthUser.email,
+          name: initiatorAuthUser.name,
+          role: initiatorAuthUser.role,
+          actorRole: initiatorAuthUser.actorRole,
+          hierarchyRole: resolveHierarchyRole(
+            initiatorAuthUser.role,
+            initiatorAuthUser.platformScope,
+            initiatorAuthUser.actorRole
+          ),
+          tenantId,
+          allowedTenantIds: initiatorAllowedTenants,
+          platformScope: initiatorAuthUser.platformScope,
+          status: initiatorAuthUser.status,
+          permissions: [],
+        }
       : undefined;
-    const ownerCompanyId = getOwnerCompanyTenantId(currentStore);
     const isAllowedInitiator = Boolean(
       initiatorAuthUser &&
         initiatorAuthUser.status === 'active' &&
-        (initiatorHierarchyRole === 'business_admin' ||
-          (initiatorHierarchyRole === 'root_owner' && tenantId === ownerCompanyId))
+        canManageBusinessWorkspace(initiatorCtx, currentStore, tenantId)
     );
     if (!isAllowedInitiator) {
       return res.status(403).type('html').send(
@@ -671,7 +691,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
           ok: false,
           platform,
           error:
-            'Forbidden: only the Business Admin of this business (or the Owner inside the Owner company) can connect or modify Social Media pages and accounts.',
+            'Forbidden: only the Business Admin of this business (or the Owner / Owner Admin inside the Owner company) can connect or modify Social Media pages and accounts.',
         })
       );
     }
@@ -1038,39 +1058,37 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         };
         saveSocialAccount(record);
 
-        if (cand.hasManageMetadata) {
-          try {
-            const pageToken = decryptSocialToken(cand.accessTokenEnc);
-            const subscribed = await subscribePageWebhooks(
-              cand.providerAccountId,
-              pageToken,
-              ['messages', 'messaging_postbacks', 'message_deliveries', 'message_reads', 'feed'],
-              fetchFn
-            )
-              .then((r) => Boolean(r.success))
-              .catch((err) => {
-                pushSyncLog({
-                  tenantId: selection.tenantId,
-                  accountId: id,
-                  platform: 'facebook',
-                  action: 'webhook_subscribe',
-                  status: 'failed',
-                  message: err instanceof Error ? err.message : 'Failed to subscribe Page webhook.',
-                });
-                return false;
+        try {
+          const pageToken = decryptSocialToken(cand.accessTokenEnc);
+          const subscribed = await subscribePageWebhooks(
+            cand.providerAccountId,
+            pageToken,
+            ['messages', 'messaging_postbacks', 'message_deliveries', 'message_reads', 'feed'],
+            fetchFn
+          )
+            .then((r) => Boolean(r.success))
+            .catch((err) => {
+              pushSyncLog({
+                tenantId: selection.tenantId,
+                accountId: id,
+                platform: 'facebook',
+                action: 'webhook_subscribe',
+                status: 'failed',
+                message: err instanceof Error ? err.message : 'Failed to subscribe Page webhook.',
               });
-            if (subscribed) {
-              updateSocialAccountTokens(id, {
-                providerIdentifiers: {
-                  ...record.providerIdentifiers,
-                  webhookSubscribed: 'true',
-                  webhookSubscribedAt: new Date().toISOString(),
-                },
-              });
-            }
-          } catch {
-            // Keep connected even if webhook subscribe cannot be confirmed
+              return false;
+            });
+          if (subscribed) {
+            updateSocialAccountTokens(id, {
+              providerIdentifiers: {
+                ...record.providerIdentifiers,
+                webhookSubscribed: 'true',
+                webhookSubscribedAt: new Date().toISOString(),
+              },
+            });
           }
+        } catch {
+          // Keep connected even if webhook subscribe cannot be confirmed
         }
         savedAccounts.push(findSocialAccountById(id) || record);
       } else {
@@ -1112,7 +1130,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         };
         saveSocialAccount(record);
 
-        if (cand.hasManageMetadata && cand.linkedPageId) {
+        if (cand.linkedPageId) {
           try {
             const pageToken = decryptSocialToken(cand.accessTokenEnc);
             const subscribed = await subscribePageWebhooks(
@@ -1122,7 +1140,17 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
               fetchFn
             )
               .then((r) => Boolean(r.success))
-              .catch(() => false);
+              .catch((err) => {
+                pushSyncLog({
+                  tenantId: selection.tenantId,
+                  accountId: id,
+                  platform: 'instagram',
+                  action: 'webhook_subscribe',
+                  status: 'failed',
+                  message: err instanceof Error ? err.message : 'Failed to subscribe Instagram Page webhook.',
+                });
+                return false;
+              });
             if (subscribed) {
               updateSocialAccountTokens(id, {
                 providerIdentifiers: {
@@ -1391,9 +1419,15 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         const profile = await getInstagramLoginProfile(token, fetchFn);
         let webhookSubscribed = account.providerIdentifiers.webhookSubscribed;
         let webhookSubscribedAt = account.providerIdentifiers.webhookSubscribedAt;
-        if (hasGrantedScope(account, 'instagram_business_manage_messages') || hasGrantedScope(account, 'instagram_business_manage_comments')) {
+        if (
+          hasGrantedScope(account, 'instagram_business_manage_messages') ||
+          hasGrantedScope(account, 'instagram_business_manage_comments') ||
+          account.permissions.length === 0
+        ) {
           const fields = [
-            ...(hasGrantedScope(account, 'instagram_business_manage_messages') ? ['messages', 'messaging_postbacks', 'messaging_seen'] : []),
+            ...(hasGrantedScope(account, 'instagram_business_manage_messages') || account.permissions.length === 0
+              ? ['messages', 'messaging_postbacks', 'messaging_seen']
+              : []),
             ...(hasGrantedScope(account, 'instagram_business_manage_comments') ? ['comments'] : []),
           ];
           const subOk = await subscribeInstagramLoginWebhooks(token, fields, fetchFn)
@@ -1426,27 +1460,35 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
             ...(webhookSubscribedAt ? { webhookSubscribedAt } : {}),
           },
         });
+        const inboxSync = await syncAccountConversations(updated || account).catch((syncErr) => ({
+          conversationsSynced: 0,
+          messagesSynced: 0,
+          error: syncErr instanceof Error ? syncErr.message : 'Conversation sync skipped',
+        }));
         pushSyncLog({
           tenantId: account.tenantId,
           accountId: account.id,
           platform: 'instagram',
           action: 'sync_instagram_login',
           status: 'ok',
-          message: `Synced Instagram Login account @${profile.username || profile.userId}.`,
+          message: `Synced Instagram Login account @${profile.username || profile.userId} (${inboxSync.messagesSynced} messages pulled).`,
         });
-        return res.json({ account: toFreshPublicAccount(updated!) });
+        return res.json({ account: toFreshPublicAccount(updated!), inboxSync });
       }
 
       const info = await verifyMetaTokenInfo(token, account.providerAccountId, 'id,name,username', fetchFn);
       let webhookSubscribed = account.providerIdentifiers.webhookSubscribed;
       let webhookSubscribedAt = account.providerIdentifiers.webhookSubscribedAt;
-      if (account.platform === 'facebook' && hasGrantedScope(account, 'pages_manage_metadata')) {
-        const subOk = await subscribePageWebhooks(
-          account.providerAccountId,
-          token,
-          ['messages', 'messaging_postbacks', 'message_deliveries', 'message_reads', 'feed'],
-          fetchFn
-        )
+      const subPageId =
+        account.platform === 'instagram'
+          ? account.providerIdentifiers.linkedPageId
+          : account.providerAccountId;
+      if (subPageId) {
+        const subFields =
+          account.platform === 'instagram'
+            ? ['messages', 'messaging_postbacks', 'message_deliveries', 'message_reads']
+            : ['messages', 'messaging_postbacks', 'message_deliveries', 'message_reads', 'feed'];
+        const subOk = await subscribePageWebhooks(subPageId, token, subFields, fetchFn)
           .then((r) => Boolean(r.success))
           .catch(() => false);
         if (subOk) {
@@ -1466,15 +1508,20 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
           ...(webhookSubscribedAt ? { webhookSubscribedAt } : {}),
         },
       });
+      const inboxSync = await syncAccountConversations(updated || account).catch((syncErr) => ({
+        conversationsSynced: 0,
+        messagesSynced: 0,
+        error: syncErr instanceof Error ? syncErr.message : 'Conversation sync skipped',
+      }));
       pushSyncLog({
         tenantId: account.tenantId,
         accountId: account.id,
         platform: account.platform,
         action: 'sync',
         status: 'ok',
-        message: `Synced ${PLATFORM_LABELS[account.platform]} account ${info.name || account.accountName}.`,
+        message: `Synced ${PLATFORM_LABELS[account.platform]} account ${info.name || account.accountName} (${inboxSync.messagesSynced} messages pulled).`,
       });
-      return res.json({ account: toFreshPublicAccount(updated!) });
+      return res.json({ account: toFreshPublicAccount(updated!), inboxSync });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Account sync failed.';
       setSocialAccountStatus(account.id, isTokenExpiredError(err) ? 'needs_reauth' : 'error', msg);
@@ -3224,6 +3271,606 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     }
   });
 
+  // ==================== INBOX CONVERSATION INGESTION & GRAPH SYNC ====================
+
+  async function ingestSocialMessageRecord(params: {
+    store: AppStoreData;
+    account: SocialAccountRecord;
+    platform: 'facebook' | 'instagram';
+    partnerExt: string;
+    partnerName?: string;
+    partnerUsername?: string;
+    rawMid: string;
+    providerEventId: string;
+    kind: 'message' | 'postback';
+    isEcho: boolean;
+    text?: string;
+    mediaUrl?: string;
+    mediaType?: 'image' | 'video' | 'audio' | 'document';
+    mimeType?: string;
+    fileName?: string;
+    timestamp: string;
+    storyId?: string;
+    isStoryReply?: boolean;
+    isStoryMention?: boolean;
+    isHistoricalSync?: boolean;
+  }): Promise<{
+    duplicate: boolean;
+    dirty: boolean;
+    createdNewConversation: boolean;
+    conversation?: Conversation;
+    message?: Message;
+    isOutbound: boolean;
+  }> {
+    const {
+      store,
+      account,
+      platform,
+      partnerExt,
+      partnerName,
+      partnerUsername,
+      rawMid,
+      providerEventId,
+      kind,
+      isEcho,
+      timestamp,
+      isHistoricalSync = false,
+    } = params;
+    const tenantId = account.tenantId;
+    const cleanRawMid = rawMid.startsWith('msg:') ? rawMid.slice(4) : rawMid;
+    const msgExternalId = cleanRawMid || providerEventId;
+
+    const alreadySaved = store.messages.some(
+      (m) =>
+        m.tenantId === tenantId &&
+        m.platform === platform &&
+        (m.externalMessageId === msgExternalId ||
+          m.externalMessageId === providerEventId ||
+          m.externalMessageId === `msg:${msgExternalId}`)
+    );
+    if (alreadySaved) {
+      return { duplicate: true, dirty: false, createdNewConversation: false, isOutbound: isEcho };
+    }
+
+    let dirty = false;
+    let identity = findContactIdentityByExternal(tenantId, platform, partnerExt);
+    let contact = identity
+      ? store.contacts.find((c) => c.id === identity!.contactId && c.tenantId === tenantId)
+      : undefined;
+
+    const fallbackLabel = `${PLATFORM_LABELS[platform]} ${partnerExt.slice(-6)}`;
+    const needsProfileFetch =
+      !isEcho &&
+      !partnerName &&
+      (!contact ||
+        contact.name === fallbackLabel ||
+        (!contact.avatarUrl && !identity?.username)) &&
+      Boolean(account.accessTokenEnc);
+
+    let fetchedProfile: { name?: string; username?: string; avatarUrl?: string } | null = null;
+    if (needsProfileFetch && account.accessTokenEnc) {
+      try {
+        const token = decryptSocialToken(account.accessTokenEnc);
+        fetchedProfile = isInstagramLoginAccount(account)
+          ? await fetchInstagramLoginSenderProfile(partnerExt, token, fetchFn)
+          : await fetchMetaSenderProfile(platform, partnerExt, token, fetchFn);
+      } catch {
+        fetchedProfile = null;
+      }
+    }
+
+    const resolvedName = partnerName || fetchedProfile?.name || undefined;
+    const resolvedUsername = partnerUsername || fetchedProfile?.username || undefined;
+
+    if (!contact) {
+      const nowIso = timestamp || new Date().toISOString();
+      contact = {
+        id: `ct_${crypto.randomBytes(6).toString('hex')}`,
+        tenantId,
+        name: resolvedName || fallbackLabel,
+        phone: '',
+        whatsappId: '',
+        source: platform,
+        tags: [platform],
+        customFields: {},
+        leadStatus: 'new',
+        primaryPlatform: platform,
+        avatarUrl: fetchedProfile?.avatarUrl,
+        createdAt: nowIso,
+        lastActivityAt: nowIso,
+      };
+      store.contacts.unshift(contact);
+      dirty = true;
+    } else {
+      if (resolvedName && (contact.name === fallbackLabel || contact.name.startsWith(`${PLATFORM_LABELS[platform]} `))) {
+        contact.name = resolvedName;
+        dirty = true;
+      }
+      if (fetchedProfile?.avatarUrl && !contact.avatarUrl) {
+        contact.avatarUrl = fetchedProfile.avatarUrl;
+        dirty = true;
+      }
+    }
+
+    identity = upsertContactIdentity({
+      tenantId,
+      contactId: contact.id,
+      platform,
+      externalId: partnerExt,
+      displayName: resolvedName || contact.name,
+      username: resolvedUsername,
+      avatarUrl: fetchedProfile?.avatarUrl || contact.avatarUrl,
+      sourceAccountId: account.id,
+      sourceAccountName: account.accountName,
+      linkedBy: isHistoricalSync ? 'sync' : 'webhook',
+    });
+
+    const providerConvId = `${platform}:${account.providerAccountId}:${partnerExt}`;
+    let conv = store.conversations.find(
+      (c) =>
+        c.tenantId === tenantId &&
+        ((c.platform === platform && c.providerConversationId === providerConvId) ||
+          c.externalChatId === providerConvId)
+    );
+    let createdNewConversation = false;
+    if (!conv) {
+      conv = {
+        id: `cv_${crypto.randomBytes(6).toString('hex')}`,
+        tenantId,
+        externalChatId: providerConvId,
+        type: 'private',
+        contactId: contact.id,
+        subject: contact.name,
+        status: 'open',
+        tags: [platform],
+        unreadCount: 0,
+        aiEnabled: false,
+        aiPausedByHuman: false,
+        lastMessagePreview: '',
+        lastMessageAt: timestamp,
+        platform,
+        providerAccountId: account.id,
+        providerConversationId: providerConvId,
+      };
+      store.conversations.unshift(conv);
+      createdNewConversation = true;
+    } else {
+      if (!conv.platform) conv.platform = platform;
+      if (!conv.providerAccountId) conv.providerAccountId = account.id;
+      if (!conv.providerConversationId) conv.providerConversationId = providerConvId;
+      if (conv.subject === fallbackLabel && contact.name !== fallbackLabel) {
+        conv.subject = contact.name;
+      }
+    }
+
+    const msgId = `m_${crypto.randomBytes(6).toString('hex')}`;
+    const safeMediaUrl = params.mediaUrl && isValidPublicHttpsUrl(params.mediaUrl) ? params.mediaUrl : undefined;
+    const msgType = safeMediaUrl && params.mediaType ? params.mediaType : 'text';
+    const content = params.text || (safeMediaUrl ? '' : params.mediaType ? `[${params.mediaType}]` : '');
+    const previewText = content || (params.mediaType ? `[${params.mediaType}]` : '');
+
+    const message: Message = {
+      id: msgId,
+      tenantId,
+      conversationId: conv.id,
+      externalMessageId: msgExternalId,
+      senderName: isEcho ? account.accountName : contact.name,
+      senderType: isEcho ? 'agent' : 'contact',
+      messageType: msgType,
+      content,
+      media: safeMediaUrl
+        ? {
+            id: `smed_${msgId}`,
+            url: safeMediaUrl,
+            mimeType: params.mimeType || 'application/octet-stream',
+            fileName: params.fileName || `${params.mediaType || 'attachment'}`,
+            status: 'available',
+          }
+        : undefined,
+      status: isEcho ? 'sent' : 'delivered',
+      sentAt: isEcho ? timestamp : undefined,
+      createdAt: timestamp,
+      platform,
+    };
+    store.messages.push(message);
+
+    if (!isEcho && !isHistoricalSync) {
+      conv.unreadCount = (conv.unreadCount || 0) + 1;
+    }
+    const existingLastMs = conv.lastMessageAt ? new Date(conv.lastMessageAt).getTime() : 0;
+    const msgMs = new Date(timestamp).getTime();
+    if (!conv.lastMessagePreview || !Number.isFinite(existingLastMs) || msgMs >= existingLastMs) {
+      conv.lastMessagePreview = previewText.slice(0, 140);
+      conv.lastMessageAt = timestamp;
+    }
+    const contactLastMs = contact.lastActivityAt ? new Date(contact.lastActivityAt).getTime() : 0;
+    if (!Number.isFinite(contactLastMs) || msgMs >= contactLastMs) {
+      contact.lastActivityAt = timestamp;
+    }
+    dirty = true;
+
+    const sourceMeta: MessageSourceMetadata = {
+      tenantId,
+      messageId: msgId,
+      conversationId: conv.id,
+      platform,
+      providerAccountId: account.providerAccountId,
+      providerConversationId: providerConvId,
+      providerMessageId: msgExternalId,
+      senderExternalId: isEcho ? account.providerAccountId : partnerExt,
+      senderName: isEcho ? account.accountName : contact.name,
+      sentAt: timestamp,
+      messageType: msgType,
+      direction: isEcho ? 'outbound' : 'inbound',
+      mediaMetadata: safeMediaUrl ? { mediaUrl: safeMediaUrl, mediaType: params.mediaType || null } : undefined,
+    };
+    setMessageSource(sourceMeta);
+
+    publishRealtimeEvent({
+      tenantId,
+      type: 'message.created',
+      payload: {
+        conversationId: conv.id,
+        conversationType: conv.type,
+        messageId: msgId,
+        platform,
+        message,
+        conversation: conv,
+        messageSource: sourceMeta,
+      },
+    });
+    publishRealtimeEvent({
+      tenantId,
+      type: 'conversation.updated',
+      payload: { conversationId: conv.id, platform, conversation: conv },
+    });
+
+    // Only live inbound webhooks trigger omnichannel workflows and AI auto-replies
+    if (!isEcho && !isHistoricalSync) {
+      const wfPayload: Record<string, unknown> = {
+        platform,
+        channel: platform === 'facebook' ? 'facebook_messenger' : 'instagram',
+        accountId: account.id,
+        accountName: account.accountName,
+        contactId: contact.id,
+        contactName: contact.name,
+        conversationId: conv.id,
+        messageId: msgId,
+        messageText: content,
+        messageType: msgType,
+        senderExternalId: partnerExt,
+        senderName: contact.name,
+        storyId: params.storyId,
+        direction: 'inbound',
+        timestamp,
+      };
+      const emitOpts = { saveStore: storeSaver };
+      const baseKey = `${platform}:${account.providerAccountId}:${providerEventId}`;
+      publishEvent(
+        store,
+        {
+          eventName: 'message.incoming.received',
+          tenantId,
+          idempotencyKey: `${baseKey}:in`,
+          source: platform,
+          origin: 'customer',
+          payload: wfPayload,
+        },
+        emitOpts
+      );
+      if (platform === 'facebook') {
+        publishEvent(
+          store,
+          {
+            eventName: kind === 'postback' ? 'facebook.messenger_postback' : 'facebook.messenger_message_received',
+            tenantId,
+            idempotencyKey: `${baseKey}:fb`,
+            source: 'facebook',
+            origin: 'customer',
+            payload: wfPayload,
+          },
+          emitOpts
+        );
+      } else {
+        publishEvent(
+          store,
+          {
+            eventName: 'instagram.dm_received',
+            tenantId,
+            idempotencyKey: `${baseKey}:ig`,
+            source: 'instagram',
+            origin: 'customer',
+            payload: wfPayload,
+          },
+          emitOpts
+        );
+        if (params.isStoryReply) {
+          publishEvent(
+            store,
+            {
+              eventName: 'instagram.story_reply_received',
+              tenantId,
+              idempotencyKey: `${baseKey}:strep`,
+              source: 'instagram',
+              origin: 'customer',
+              payload: wfPayload,
+            },
+            emitOpts
+          );
+        }
+        if (params.isStoryMention) {
+          publishEvent(
+            store,
+            {
+              eventName: 'instagram.story_mention_received',
+              tenantId,
+              idempotencyKey: `${baseKey}:stmen`,
+              source: 'instagram',
+              origin: 'customer',
+              payload: wfPayload,
+            },
+            emitOpts
+          );
+        }
+      }
+      void notifyWaitingWorkflowsOfEvent({
+        tenantId,
+        eventName: 'message.incoming.received',
+        contactId: contact.id,
+        conversationId: conv.id,
+        payload: wfPayload,
+        deps: {
+          store,
+          userPermissions: ['*'],
+          saveStore: storeSaver,
+          auditLogger,
+        },
+      }).catch(() => {});
+
+      if (content.trim() && deps.onSocialInboundMessage) {
+        const targetPlatform = platform;
+        const targetAccount = account;
+        const targetConv = conv;
+        const targetContact = contact;
+        const targetPartnerExt = partnerExt;
+        const targetProviderConvId = providerConvId;
+        const inboundMessage = message;
+        const sendReply = async (replyText: string) => {
+          const cleanReply = replyText.trim();
+          if (!cleanReply) return {};
+          if (targetAccount.enabled === false || targetAccount.status !== 'connected' || !targetAccount.accessTokenEnc) {
+            throw new Error(`${PLATFORM_LABELS[targetPlatform]} account is not connected for AI replies.`);
+          }
+          const token = decryptSocialToken(targetAccount.accessTokenEnc);
+          const sent =
+            targetPlatform === 'facebook'
+              ? await sendFacebookMessage(token, targetPartnerExt, cleanReply, fetchFn)
+              : isInstagramLoginAccount(targetAccount)
+                ? await sendInstagramLoginMessage(token, targetPartnerExt, cleanReply, fetchFn)
+                : await sendInstagramMessage(token, targetAccount.providerAccountId, targetPartnerExt, cleanReply, fetchFn);
+
+          const replyAt = new Date().toISOString();
+          const outMsgId = `m_${crypto.randomBytes(6).toString('hex')}`;
+          const outExtId = sent.messageId || `${targetPlatform}_ai_${outMsgId}`;
+          const outMessage: Message = {
+            id: outMsgId,
+            tenantId,
+            conversationId: targetConv.id,
+            externalMessageId: outExtId,
+            senderName: 'AI Agent',
+            senderType: 'ai',
+            messageType: 'text',
+            content: cleanReply,
+            status: 'sent',
+            sentAt: replyAt,
+            createdAt: replyAt,
+            platform: targetPlatform,
+          };
+          store.messages.push(outMessage);
+          targetConv.lastMessagePreview = cleanReply.slice(0, 140);
+          targetConv.lastMessageAt = replyAt;
+          targetContact.lastActivityAt = replyAt;
+          storeSaver();
+
+          const outSourceMeta: MessageSourceMetadata = {
+            tenantId,
+            messageId: outMsgId,
+            conversationId: targetConv.id,
+            platform: targetPlatform,
+            providerAccountId: targetAccount.providerAccountId,
+            providerConversationId: targetProviderConvId,
+            providerMessageId: outExtId,
+            senderExternalId: targetAccount.providerAccountId,
+            senderName: 'AI Agent',
+            sentAt: replyAt,
+            messageType: 'text',
+            direction: 'outbound',
+          };
+          setMessageSource(outSourceMeta);
+
+          publishRealtimeEvent({
+            tenantId,
+            type: 'message.created',
+            payload: {
+              conversationId: targetConv.id,
+              conversationType: targetConv.type,
+              messageId: outMsgId,
+              platform: targetPlatform,
+              message: outMessage,
+              conversation: targetConv,
+              messageSource: outSourceMeta,
+            },
+          });
+          publishRealtimeEvent({
+            tenantId,
+            type: 'conversation.updated',
+            payload: { conversationId: targetConv.id, platform: targetPlatform, conversation: targetConv },
+          });
+          return { messageId: outMsgId, externalMessageId: outExtId };
+        };
+
+        void deps
+          .onSocialInboundMessage({
+            tenantId,
+            platform: targetPlatform,
+            conversation: targetConv,
+            message: inboundMessage,
+            sendReply,
+          })
+          .catch((err) => {
+            console.warn(`[SocialAI] ${targetPlatform} auto-reply skipped/failed:`, err instanceof Error ? err.message : err);
+          });
+      }
+    }
+
+    return {
+      duplicate: false,
+      dirty,
+      createdNewConversation,
+      conversation: conv,
+      message,
+      isOutbound: isEcho,
+    };
+  }
+
+  async function syncAccountConversations(
+    account: SocialAccountRecord
+  ): Promise<{ conversationsSynced: number; messagesSynced: number }> {
+    if (
+      account.platform === 'tiktok' ||
+      account.enabled === false ||
+      account.status !== 'connected' ||
+      !account.accessTokenEnc
+    ) {
+      return { conversationsSynced: 0, messagesSynced: 0 };
+    }
+
+    const token = decryptSocialToken(account.accessTokenEnc);
+    let pulled: MetaPulledConversation[] = [];
+    const ownIds = [
+      account.providerAccountId,
+      account.providerIdentifiers?.igUserId || '',
+      account.providerIdentifiers?.appScopedId || '',
+      account.providerIdentifiers?.pageId || '',
+      account.providerIdentifiers?.linkedPageId || '',
+    ].filter(Boolean);
+
+    if (account.platform === 'facebook') {
+      pulled = await fetchMetaConversations(account.providerAccountId, token, 'facebook', 20, fetchFn, ownIds);
+    } else if (isInstagramLoginAccount(account)) {
+      pulled = await fetchInstagramLoginConversations(token, ownIds, 20, fetchFn);
+    } else {
+      const nodeId = account.providerIdentifiers?.linkedPageId || account.providerAccountId;
+      pulled = await fetchMetaConversations(nodeId, token, 'instagram', 20, fetchFn, ownIds);
+    }
+
+    const store = storeGetter();
+    let conversationsSynced = 0;
+    let messagesSynced = 0;
+    let anyDirty = false;
+
+    for (const thread of pulled) {
+      const partnerId = thread.partnerId?.trim();
+      if (!partnerId || thread.messages.length === 0) continue;
+
+      let threadHadNew = false;
+      let threadConv: Conversation | undefined;
+      for (const m of thread.messages) {
+        const res = await ingestSocialMessageRecord({
+          store,
+          account,
+          platform: account.platform,
+          partnerExt: partnerId,
+          partnerName: thread.partnerName,
+          partnerUsername: thread.partnerUsername,
+          rawMid: m.id,
+          providerEventId: `msg:${m.id}`,
+          kind: 'message',
+          isEcho: m.isOutbound,
+          text: m.text,
+          mediaUrl: m.mediaUrl,
+          mediaType: m.mediaType,
+          mimeType: m.mimeType,
+          fileName: m.fileName,
+          timestamp: m.createdAt,
+          isHistoricalSync: true,
+        });
+        if (!res.duplicate) {
+          messagesSynced += 1;
+          threadHadNew = true;
+        }
+        if (res.conversation) threadConv = res.conversation;
+        if (res.dirty) anyDirty = true;
+      }
+
+      if (threadHadNew) {
+        conversationsSynced += 1;
+        const latestMsg = thread.messages[thread.messages.length - 1];
+        if (threadConv && latestMsg && !latestMsg.isOutbound && threadConv.unreadCount === 0) {
+          threadConv.unreadCount = 1;
+          anyDirty = true;
+          publishRealtimeEvent({
+            tenantId: account.tenantId,
+            type: 'conversation.updated',
+            payload: { conversationId: threadConv.id, platform: account.platform, conversation: threadConv },
+          });
+        }
+      }
+    }
+
+    if (anyDirty) {
+      storeSaver();
+    }
+    return { conversationsSynced, messagesSynced };
+  }
+
+  app.post('/api/v1/social/sync-inbox', requireAuth, async (req, res) => {
+    if (!hasPermission(req.auth, 'conversations:private_read') && !hasPermission(req.auth, 'settings:view')) {
+      return res.status(403).json({ error: 'Forbidden: inbox access required.' });
+    }
+    const tenantId = req.auth!.tenantId;
+    const accounts = listSocialAccounts(tenantId).filter(
+      (a) =>
+        (a.platform === 'facebook' || a.platform === 'instagram') &&
+        a.status === 'connected' &&
+        a.enabled !== false &&
+        Boolean(a.accessTokenEnc)
+    );
+
+    let accountsSynced = 0;
+    let conversationsSynced = 0;
+    let messagesSynced = 0;
+    const errors: Array<{ accountId: string; accountName: string; platform: string; error: string }> = [];
+
+    for (const acc of accounts) {
+      try {
+        const result = await syncAccountConversations(acc);
+        accountsSynced += 1;
+        conversationsSynced += result.conversationsSynced;
+        messagesSynced += result.messagesSynced;
+        touchSocialAccountSync(acc.id);
+      } catch (err) {
+        const msg = isInstagramLoginAccount(acc)
+          ? formatInstagramLoginError(err)
+          : formatMetaMessagingError(err, acc.platform as 'facebook' | 'instagram');
+        errors.push({
+          accountId: acc.id,
+          accountName: acc.accountName,
+          platform: acc.platform,
+          error: msg,
+        });
+      }
+    }
+
+    return res.json({
+      ok: true,
+      accountsSynced,
+      conversationsSynced,
+      messagesSynced,
+      errors,
+    });
+  });
+
   // ==================== LOGS ====================
 
   app.get('/api/v1/social/logs', requireAuth, requireSettingsView, (req, res) => {
@@ -3238,448 +3885,248 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
 
   // ==================== PUBLIC SIGNED WEBHOOKS ====================
 
-  app.get('/api/v1/webhooks/social/meta', (req, res) => {
+  const handleMetaWebhookVerify = (req: Request, res: Response) => {
     const mode = String(req.query['hub.mode'] || '');
     const token = String(req.query['hub.verify_token'] || '');
     const challenge = String(req.query['hub.challenge'] || '');
-    const expected = getMetaConfig().webhookVerifyToken;
+    const expectedTokens = [
+      getMetaConfig().webhookVerifyToken,
+      getInstagramLoginConfig().webhookVerifyToken,
+    ].filter((v): v is string => Boolean(v && v.trim()));
 
-    if (!expected) {
+    if (expectedTokens.length === 0) {
       return res.status(503).send('Meta webhook verify token is not configured.');
     }
     if (mode !== 'subscribe' || !token) {
       return res.status(403).send('Invalid verification request.');
     }
     const a = Buffer.from(token, 'utf8');
-    const b = Buffer.from(expected, 'utf8');
-    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    const matched = expectedTokens.some((expected) => {
+      const b = Buffer.from(expected, 'utf8');
+      return a.length === b.length && crypto.timingSafeEqual(a, b);
+    });
+    if (!matched) {
       return res.status(403).send('Invalid verify token.');
     }
     return res.status(200).type('text/plain').send(challenge);
-  });
+  };
 
-  app.post(
-    '/api/v1/webhooks/social/meta',
-    express.raw({ type: '*/*', limit: '5mb' }),
-    async (req, res) => {
-      const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from(typeof req.body === 'string' ? req.body : JSON.stringify(req.body || {}));
-      const sig = req.header('X-Hub-Signature-256');
-      const metaSecret = getMetaConfig().appSecret;
-      const igLoginSecret = getInstagramLoginConfig().appSecret;
-      const validMetaSig = Boolean(metaSecret && verifyMetaWebhookSignature(rawBody, sig, metaSecret));
-      const validIgSig = Boolean(igLoginSecret && verifyMetaWebhookSignature(rawBody, sig, igLoginSecret));
+  app.get('/api/v1/webhooks/social/meta', handleMetaWebhookVerify);
+  app.get('/api/v1/webhooks/social/meta/', handleMetaWebhookVerify);
+  app.get('/api/v1/webhooks/social/instagram', handleMetaWebhookVerify);
+  app.get('/api/v1/webhooks/social/instagram/', handleMetaWebhookVerify);
 
-      if (!validMetaSig && !validIgSig) {
-        return res.status(401).json({ error: 'Invalid Meta/Instagram webhook signature.' });
+  const handleMetaWebhookReceive = async (req: Request, res: Response) => {
+    const rawBody = Buffer.isBuffer(req.body)
+      ? req.body
+      : Buffer.from(typeof req.body === 'string' ? req.body : JSON.stringify(req.body || {}));
+    const sig = req.header('X-Hub-Signature-256');
+    const metaSecret = getMetaConfig().appSecret;
+    const igLoginSecret = getInstagramLoginConfig().appSecret;
+    const validMetaSig = Boolean(metaSecret && verifyMetaWebhookSignature(rawBody, sig, metaSecret));
+    const validIgSig = Boolean(igLoginSecret && verifyMetaWebhookSignature(rawBody, sig, igLoginSecret));
+
+    if (!validMetaSig && !validIgSig) {
+      return res.status(401).json({ error: 'Invalid Meta/Instagram webhook signature.' });
+    }
+
+    let payload: unknown;
+    try {
+      payload = JSON.parse(rawBody.toString('utf8'));
+    } catch {
+      return res.status(400).json({ error: 'Malformed JSON payload.' });
+    }
+
+    const events: ParsedMetaWebhookEvent[] = parseMetaWebhookPayload(payload);
+    const store = storeGetter();
+    let processed = 0;
+    let duplicates = 0;
+    let ignored = 0;
+    let storeDirty = false;
+
+    for (const ev of events) {
+      const dedupeKey = `${ev.platform}:${ev.providerAccountId}:${ev.providerEventId}`;
+      if (isWebhookEventProcessed(dedupeKey)) {
+        duplicates += 1;
+        recordWebhookEvent({
+          platform: ev.platform,
+          eventType: ev.kind,
+          providerEventId: ev.providerEventId,
+          status: 'duplicate',
+        });
+        continue;
+      }
+      markWebhookEventProcessed(dedupeKey);
+
+      const secondaryIds = [
+        ev.isEcho ? ev.senderExternalId : ev.recipientExternalId,
+      ].filter((v): v is string => Boolean(v && v.trim()));
+      const accounts = findSocialAccountsForWebhook(ev.platform, ev.providerAccountId, secondaryIds);
+      if (accounts.length === 0) {
+        ignored += 1;
+        recordWebhookEvent({
+          platform: ev.platform,
+          eventType: ev.kind,
+          providerEventId: ev.providerEventId,
+          status: 'ignored',
+          detail: `No connected tenant account matches provider id ${ev.providerAccountId}.`,
+        });
+        continue;
       }
 
-      let payload: unknown;
-      try {
-        payload = JSON.parse(rawBody.toString('utf8'));
-      } catch {
-        return res.status(400).json({ error: 'Malformed JSON payload.' });
-      }
+      for (const account of accounts) {
+        const tenantId = account.tenantId;
 
-      const events = parseMetaWebhookPayload(payload);
-      const store = storeGetter();
-      let processed = 0;
-      let duplicates = 0;
-      let ignored = 0;
-      let storeDirty = false;
-
-      for (const ev of events) {
-        const dedupeKey = `${ev.platform}:${ev.providerAccountId}:${ev.providerEventId}`;
-        if (isWebhookEventProcessed(dedupeKey)) {
-          duplicates += 1;
-          recordWebhookEvent({
-            platform: ev.platform,
-            eventType: ev.kind,
-            providerEventId: ev.providerEventId,
-            status: 'duplicate',
-          });
-          continue;
-        }
-        markWebhookEventProcessed(dedupeKey);
-
-        const accounts = findSocialAccountsForWebhook(ev.platform, ev.providerAccountId);
-        if (accounts.length === 0) {
-          ignored += 1;
-          recordWebhookEvent({
-            platform: ev.platform,
-            eventType: ev.kind,
-            providerEventId: ev.providerEventId,
-            status: 'ignored',
-            detail: `No connected tenant account matches provider id ${ev.providerAccountId}.`,
-          });
-          continue;
-        }
-
-        for (const account of accounts) {
-          const tenantId = account.tenantId;
-
-          // Handle delivery & read receipts for outbound messages
-          if (ev.kind === 'delivery' || ev.kind === 'read') {
-            const partnerId = ev.senderExternalId || '';
-            const providerConvId = partnerId ? `${ev.platform}:${account.providerAccountId}:${partnerId}` : '';
-            const conv = providerConvId
-              ? store.conversations.find(
-                  (c) =>
-                    c.tenantId === tenantId &&
-                    (c.providerConversationId === providerConvId || c.externalChatId === providerConvId)
-                )
-              : undefined;
-            const nextStatus = ev.kind === 'read' ? 'read' : 'delivered';
-            const rank: Record<string, number> = { queued: 0, processing: 1, sent: 2, delivered: 3, read: 4 };
-            const targetMids = new Set((ev.mids || []).map((m) => `msg:${m}`));
-            const rawMids = new Set(ev.mids || []);
-            for (const msg of store.messages) {
-              if (msg.tenantId !== tenantId || msg.senderType !== 'agent') continue;
-              if (msg.platform !== ev.platform) continue;
-              if (conv && msg.conversationId !== conv.id) continue;
-              const matchesMid =
-                (msg.externalMessageId && (targetMids.has(msg.externalMessageId) || rawMids.has(msg.externalMessageId)));
-              const msgTime = new Date(msg.sentAt || msg.createdAt).getTime();
-              const matchesWatermark =
-                typeof ev.watermark === 'number' && Number.isFinite(msgTime) && msgTime <= ev.watermark;
-              if (!matchesMid && !matchesWatermark) continue;
-              if ((rank[msg.status] ?? -1) < rank[nextStatus]) {
-                msg.status = nextStatus;
-                if (nextStatus === 'delivered') msg.deliveredAt = ev.timestamp;
-                if (nextStatus === 'read') {
-                  msg.deliveredAt = msg.deliveredAt || ev.timestamp;
-                  msg.readAt = ev.timestamp;
-                }
-                storeDirty = true;
-                publishRealtimeEvent({
-                  tenantId,
-                  type: 'message.status',
-                  payload: {
-                    conversationId: msg.conversationId,
-                    messageId: msg.id,
-                    status: nextStatus,
-                    deliveredAt: msg.deliveredAt,
-                    readAt: msg.readAt,
-                  },
-                });
+        // Handle delivery & read receipts for outbound messages
+        if (ev.kind === 'delivery' || ev.kind === 'read') {
+          const partnerId = ev.senderExternalId || '';
+          const providerConvId = partnerId ? `${ev.platform}:${account.providerAccountId}:${partnerId}` : '';
+          const conv = providerConvId
+            ? store.conversations.find(
+                (c) =>
+                  c.tenantId === tenantId &&
+                  (c.providerConversationId === providerConvId || c.externalChatId === providerConvId)
+              )
+            : undefined;
+          const nextStatus = ev.kind === 'read' ? 'read' : 'delivered';
+          const rank: Record<string, number> = { queued: 0, processing: 1, sent: 2, delivered: 3, read: 4 };
+          const targetMids = new Set((ev.mids || []).map((m) => `msg:${m}`));
+          const rawMids = new Set(ev.mids || []);
+          for (const msg of store.messages) {
+            if (msg.tenantId !== tenantId || msg.senderType !== 'agent') continue;
+            if (msg.platform !== ev.platform) continue;
+            if (conv && msg.conversationId !== conv.id) continue;
+            const matchesMid =
+              Boolean(msg.externalMessageId) && (targetMids.has(msg.externalMessageId!) || rawMids.has(msg.externalMessageId!));
+            const msgTime = new Date(msg.sentAt || msg.createdAt).getTime();
+            const matchesWatermark =
+              typeof ev.watermark === 'number' && Number.isFinite(msgTime) && msgTime <= ev.watermark;
+            if (!matchesMid && !matchesWatermark) continue;
+            if ((rank[msg.status] ?? -1) < rank[nextStatus]) {
+              msg.status = nextStatus;
+              if (nextStatus === 'delivered') msg.deliveredAt = ev.timestamp;
+              if (nextStatus === 'read') {
+                msg.deliveredAt = msg.deliveredAt || ev.timestamp;
+                msg.readAt = ev.timestamp;
               }
-            }
-          } else if (
-            (ev.kind === 'message' || ev.kind === 'postback') &&
-            (ev.isEcho ? ev.recipientExternalId : ev.senderExternalId)
-          ) {
-            const isEcho = Boolean(ev.isEcho);
-            // Skip duplicate echo if this outbound message was already recorded by MARKA CRM
-            const rawMid = ev.providerEventId.startsWith('msg:') ? ev.providerEventId.slice(4) : ev.providerEventId;
-            if (isEcho) {
-              const alreadySaved = store.messages.some(
-                (m) =>
-                  m.tenantId === tenantId &&
-                  (m.externalMessageId === rawMid || m.externalMessageId === ev.providerEventId)
-              );
-              if (alreadySaved) {
-                processed += 1;
-                continue;
-              }
-            }
-
-            const partnerExt = (isEcho ? ev.recipientExternalId : ev.senderExternalId)!;
-            let identity = findContactIdentityByExternal(tenantId, ev.platform, partnerExt);
-            let contact = identity
-              ? store.contacts.find((c) => c.id === identity!.contactId && c.tenantId === tenantId)
-              : undefined;
-
-            const fallbackLabel = `${PLATFORM_LABELS[ev.platform]} ${partnerExt.slice(-6)}`;
-            const needsProfileFetch =
-              !isEcho &&
-              (!contact ||
-                contact.name === fallbackLabel ||
-                (!contact.avatarUrl && !identity?.username)) &&
-              Boolean(account.accessTokenEnc);
-
-            let fetchedProfile: { name?: string; username?: string; avatarUrl?: string } | null = null;
-            if (needsProfileFetch && account.accessTokenEnc) {
-              try {
-                const token = decryptSocialToken(account.accessTokenEnc);
-                fetchedProfile = isInstagramLoginAccount(account)
-                  ? await fetchInstagramLoginSenderProfile(partnerExt, token, fetchFn)
-                  : await fetchMetaSenderProfile(ev.platform, partnerExt, token, fetchFn);
-              } catch {
-                fetchedProfile = null;
-              }
-            }
-
-            const resolvedName = ev.senderName || fetchedProfile?.name || undefined;
-
-            if (!contact) {
-              const nowIso = ev.timestamp || new Date().toISOString();
-              contact = {
-                id: `ct_${crypto.randomBytes(6).toString('hex')}`,
-                tenantId,
-                name: resolvedName || fallbackLabel,
-                phone: '',
-                whatsappId: '',
-                source: ev.platform,
-                tags: [ev.platform],
-                customFields: {},
-                leadStatus: 'new',
-                primaryPlatform: ev.platform,
-                avatarUrl: fetchedProfile?.avatarUrl,
-                createdAt: nowIso,
-                lastActivityAt: nowIso,
-              };
-              store.contacts.unshift(contact);
               storeDirty = true;
-            } else {
-              if (resolvedName && contact.name === fallbackLabel) {
-                contact.name = resolvedName;
-                storeDirty = true;
-              }
-              if (fetchedProfile?.avatarUrl && !contact.avatarUrl) {
-                contact.avatarUrl = fetchedProfile.avatarUrl;
-                storeDirty = true;
-              }
-            }
-
-            identity = upsertContactIdentity({
-              tenantId,
-              contactId: contact.id,
-              platform: ev.platform,
-              externalId: partnerExt,
-              displayName: resolvedName || contact.name,
-              username: fetchedProfile?.username,
-              avatarUrl: fetchedProfile?.avatarUrl || contact.avatarUrl,
-              sourceAccountId: account.id,
-              sourceAccountName: account.accountName,
-              linkedBy: 'webhook',
-            });
-
-            const providerConvId = `${ev.platform}:${account.providerAccountId}:${partnerExt}`;
-            let conv = store.conversations.find(
-              (c) =>
-                c.tenantId === tenantId &&
-                ((c.platform === ev.platform && c.providerConversationId === providerConvId) ||
-                  c.externalChatId === providerConvId)
-            );
-            if (!conv) {
-              conv = {
-                id: `cv_${crypto.randomBytes(6).toString('hex')}`,
+              publishRealtimeEvent({
                 tenantId,
-                externalChatId: providerConvId,
-                type: 'private',
-                contactId: contact.id,
-                subject: contact.name,
-                status: 'open',
-                tags: [ev.platform],
-                unreadCount: 0,
-                aiEnabled: false,
-                aiPausedByHuman: false,
-                lastMessagePreview: '',
-                lastMessageAt: ev.timestamp,
-                platform: ev.platform,
-                providerAccountId: account.id,
-                providerConversationId: providerConvId,
-              };
-              store.conversations.unshift(conv);
-            } else {
-              if (!conv.platform) conv.platform = ev.platform;
-              if (!conv.providerAccountId) conv.providerAccountId = account.id;
-              if (!conv.providerConversationId) conv.providerConversationId = providerConvId;
-              if (conv.subject === fallbackLabel && contact.name !== fallbackLabel) {
-                conv.subject = contact.name;
-              }
-            }
-
-            const msgId = `m_${crypto.randomBytes(6).toString('hex')}`;
-            const safeMediaUrl = ev.mediaUrl && isValidPublicHttpsUrl(ev.mediaUrl) ? ev.mediaUrl : undefined;
-            const msgType = safeMediaUrl && ev.mediaType ? ev.mediaType : 'text';
-            const content = ev.text || (safeMediaUrl ? '' : ev.mediaType ? `[${ev.mediaType}]` : '');
-            const previewText = content || (ev.mediaType ? `[${ev.mediaType}]` : '');
-
-            const message: Message = {
-              id: msgId,
-              tenantId,
-              conversationId: conv.id,
-              externalMessageId: rawMid || ev.providerEventId,
-              senderName: isEcho ? account.accountName : contact.name,
-              senderType: isEcho ? 'agent' : 'contact',
-              messageType: msgType,
-              content,
-              media: safeMediaUrl
-                ? {
-                    id: `smed_${msgId}`,
-                    url: safeMediaUrl,
-                    mimeType: ev.mimeType || 'application/octet-stream',
-                    fileName: ev.fileName || `${ev.mediaType || 'attachment'}`,
-                    status: 'available',
-                  }
-                : undefined,
-              status: isEcho ? 'sent' : 'delivered',
-              sentAt: isEcho ? ev.timestamp : undefined,
-              createdAt: ev.timestamp,
-              platform: ev.platform,
-            };
-            store.messages.push(message);
-            if (!isEcho) {
-              conv.unreadCount = (conv.unreadCount || 0) + 1;
-            }
-            conv.lastMessagePreview = previewText.slice(0, 140);
-            conv.lastMessageAt = ev.timestamp;
-            contact.lastActivityAt = ev.timestamp;
-            storeDirty = true;
-
-            const sourceMeta: MessageSourceMetadata = {
-              tenantId,
-              messageId: msgId,
-              conversationId: conv.id,
-              platform: ev.platform,
-              providerAccountId: account.providerAccountId,
-              providerConversationId: providerConvId,
-              providerMessageId: rawMid || ev.providerEventId,
-              senderExternalId: isEcho ? account.providerAccountId : partnerExt,
-              senderName: isEcho ? account.accountName : contact.name,
-              sentAt: ev.timestamp,
-              messageType: msgType,
-              direction: isEcho ? 'outbound' : 'inbound',
-              mediaMetadata: safeMediaUrl ? { mediaUrl: safeMediaUrl, mediaType: ev.mediaType || null } : undefined,
-            };
-            setMessageSource(sourceMeta);
-
-            publishRealtimeEvent({
-              tenantId,
-              type: 'message.created',
-              payload: {
-                conversationId: conv.id,
-                conversationType: conv.type,
-                messageId: msgId,
-                platform: ev.platform,
-                message,
-                conversation: conv,
-                messageSource: sourceMeta,
-              },
-            });
-            publishRealtimeEvent({
-              tenantId,
-              type: 'conversation.updated',
-              payload: { conversationId: conv.id, platform: ev.platform, conversation: conv },
-            });
-
-            if (
-              !isEcho &&
-              content.trim() &&
-              deps.onSocialInboundMessage &&
-              (ev.platform === 'facebook' || ev.platform === 'instagram')
-            ) {
-              const targetPlatform = ev.platform;
-              const targetAccount = account;
-              const targetConv = conv;
-              const targetContact = contact;
-              const targetPartnerExt = partnerExt;
-              const targetProviderConvId = providerConvId;
-              const inboundMessage = message;
-              const sendReply = async (replyText: string) => {
-                const cleanReply = replyText.trim();
-                if (!cleanReply) return {};
-                if (targetAccount.enabled === false || targetAccount.status !== 'connected' || !targetAccount.accessTokenEnc) {
-                  throw new Error(`${PLATFORM_LABELS[targetPlatform]} account is not connected for AI replies.`);
-                }
-                const token = decryptSocialToken(targetAccount.accessTokenEnc);
-                const sent =
-                  targetPlatform === 'facebook'
-                    ? await sendFacebookMessage(token, targetPartnerExt, cleanReply, fetchFn)
-                    : isInstagramLoginAccount(targetAccount)
-                      ? await sendInstagramLoginMessage(token, targetPartnerExt, cleanReply, fetchFn)
-                      : await sendInstagramMessage(token, targetAccount.providerAccountId, targetPartnerExt, cleanReply, fetchFn);
-
-                const replyAt = new Date().toISOString();
-                const outMsgId = `m_${crypto.randomBytes(6).toString('hex')}`;
-                const outExtId = sent.messageId || `${targetPlatform}_ai_${outMsgId}`;
-                const outMessage: Message = {
-                  id: outMsgId,
-                  tenantId,
-                  conversationId: targetConv.id,
-                  externalMessageId: outExtId,
-                  senderName: 'AI Agent',
-                  senderType: 'ai',
-                  messageType: 'text',
-                  content: cleanReply,
-                  status: 'sent',
-                  sentAt: replyAt,
-                  createdAt: replyAt,
-                  platform: targetPlatform,
-                };
-                store.messages.push(outMessage);
-                targetConv.lastMessagePreview = cleanReply.slice(0, 140);
-                targetConv.lastMessageAt = replyAt;
-                targetContact.lastActivityAt = replyAt;
-                storeSaver();
-
-                const outSourceMeta: MessageSourceMetadata = {
-                  tenantId,
-                  messageId: outMsgId,
-                  conversationId: targetConv.id,
-                  platform: targetPlatform,
-                  providerAccountId: targetAccount.providerAccountId,
-                  providerConversationId: targetProviderConvId,
-                  providerMessageId: outExtId,
-                  senderExternalId: targetAccount.providerAccountId,
-                  senderName: 'AI Agent',
-                  sentAt: replyAt,
-                  messageType: 'text',
-                  direction: 'outbound',
-                };
-                setMessageSource(outSourceMeta);
-
-                publishRealtimeEvent({
-                  tenantId,
-                  type: 'message.created',
-                  payload: {
-                    conversationId: targetConv.id,
-                    conversationType: targetConv.type,
-                    messageId: outMsgId,
-                    platform: targetPlatform,
-                    message: outMessage,
-                    conversation: targetConv,
-                    messageSource: outSourceMeta,
-                  },
-                });
-                publishRealtimeEvent({
-                  tenantId,
-                  type: 'conversation.updated',
-                  payload: { conversationId: targetConv.id, platform: targetPlatform, conversation: targetConv },
-                });
-                return { messageId: outMsgId, externalMessageId: outExtId };
-              };
-
-              void deps
-                .onSocialInboundMessage({
-                  tenantId,
-                  platform: targetPlatform,
-                  conversation: targetConv,
-                  message: inboundMessage,
-                  sendReply,
-                })
-                .catch((err) => {
-                  console.warn(`[SocialAI] ${targetPlatform} auto-reply skipped/failed:`, err instanceof Error ? err.message : err);
-                });
+                type: 'message.status',
+                payload: {
+                  conversationId: msg.conversationId,
+                  messageId: msg.id,
+                  status: nextStatus,
+                  deliveredAt: msg.deliveredAt,
+                  readAt: msg.readAt,
+                },
+              });
             }
           }
-
-          processed += 1;
-          recordWebhookEvent({
-            tenantId: account.tenantId,
+        } else if (
+          (ev.kind === 'message' || ev.kind === 'postback') &&
+          (ev.isEcho ? ev.recipientExternalId : ev.senderExternalId)
+        ) {
+          const isEcho = Boolean(ev.isEcho);
+          const rawMid = ev.providerEventId.startsWith('msg:') ? ev.providerEventId.slice(4) : ev.providerEventId;
+          const partnerExt = (isEcho ? ev.recipientExternalId : ev.senderExternalId)!;
+          const ingestResult = await ingestSocialMessageRecord({
+            store,
+            account,
             platform: ev.platform,
-            eventType: ev.kind,
+            partnerExt,
+            partnerName: isEcho ? undefined : ev.senderName,
+            rawMid,
             providerEventId: ev.providerEventId,
-            status: 'processed',
-            detail: ev.rawField || ev.kind,
+            kind: ev.kind,
+            isEcho,
+            text: ev.text,
+            mediaUrl: ev.mediaUrl,
+            mediaType: ev.mediaType,
+            mimeType: ev.mimeType,
+            fileName: ev.fileName,
+            timestamp: ev.timestamp,
+            storyId: ev.storyId,
+            isStoryReply: ev.isStoryReply,
+            isStoryMention: ev.isStoryMention,
+            isHistoricalSync: false,
           });
+          if (ingestResult.dirty) {
+            storeDirty = true;
+          }
+        } else if (ev.kind === 'comment') {
+          const cPayload: Record<string, unknown> = {
+            platform: ev.platform,
+            channel: ev.platform,
+            accountId: account.id,
+            accountName: account.accountName,
+            commentId: ev.commentId || ev.providerEventId,
+            postId: ev.postId,
+            senderExternalId: ev.senderExternalId,
+            senderName: ev.senderName || '',
+            messageText: ev.text || '',
+            rawField: ev.rawField,
+            timestamp: ev.timestamp,
+          };
+          const baseKey = `${ev.platform}:${account.providerAccountId}:${ev.providerEventId}`;
+          const emitOpts = { saveStore: storeSaver };
+          if (ev.platform === 'facebook') {
+            publishEvent(store, { eventName: 'facebook.page_comment_created', tenantId, idempotencyKey: `${baseKey}:cmt`, source: 'facebook', origin: 'customer', payload: cPayload }, emitOpts);
+            if (ev.text?.trim()) {
+              publishEvent(store, { eventName: 'facebook.comment_keyword_matched', tenantId, idempotencyKey: `${baseKey}:cmtkw`, source: 'facebook', origin: 'customer', payload: cPayload }, emitOpts);
+            }
+          } else {
+            publishEvent(store, { eventName: 'instagram.comment_created', tenantId, idempotencyKey: `${baseKey}:cmt`, source: 'instagram', origin: 'customer', payload: cPayload }, emitOpts);
+            if (ev.text?.trim()) {
+              publishEvent(store, { eventName: 'instagram.comment_keyword_matched', tenantId, idempotencyKey: `${baseKey}:cmtkw`, source: 'instagram', origin: 'customer', payload: cPayload }, emitOpts);
+            }
+          }
+        } else if (ev.kind === 'change') {
+          const chPayload: Record<string, unknown> = {
+            platform: ev.platform,
+            channel: ev.platform,
+            accountId: account.id,
+            accountName: account.accountName,
+            postId: ev.postId,
+            commentId: ev.commentId,
+            senderExternalId: ev.senderExternalId,
+            senderName: ev.senderName || '',
+            messageText: ev.text || '',
+            rawField: ev.rawField,
+            item: ev.item,
+            timestamp: ev.timestamp,
+          };
+          const baseKey = `${ev.platform}:${account.providerAccountId}:${ev.providerEventId}`;
+          const emitOpts = { saveStore: storeSaver };
+          if (ev.platform === 'facebook' && ev.item === 'reaction') {
+            publishEvent(store, { eventName: 'facebook.page_reaction_received', tenantId, idempotencyKey: `${baseKey}:rx`, source: 'facebook', origin: 'customer', payload: chPayload }, emitOpts);
+          } else if (ev.platform === 'facebook' && (ev.item === 'post' || ev.item === 'status' || ev.item === 'photo' || ev.item === 'video')) {
+            publishEvent(store, { eventName: 'facebook.page_post_published', tenantId, idempotencyKey: `${baseKey}:post`, source: 'facebook', origin: 'customer', payload: chPayload }, emitOpts);
+          } else if (ev.platform === 'instagram' && ev.rawField === 'mentions') {
+            publishEvent(store, { eventName: 'instagram.media_mention_received', tenantId, idempotencyKey: `${baseKey}:men`, source: 'instagram', origin: 'customer', payload: chPayload }, emitOpts);
+          }
         }
-      }
 
-      if (storeDirty) storeSaver();
-      return res.status(200).json({ received: true, processed, duplicates, ignored });
+        processed += 1;
+        recordWebhookEvent({
+          tenantId: account.tenantId,
+          platform: ev.platform,
+          eventType: ev.kind,
+          providerEventId: ev.providerEventId,
+          status: 'processed',
+          detail: ev.rawField || ev.kind,
+        });
+      }
     }
-  );
+
+    if (storeDirty) storeSaver();
+    return res.status(200).json({ received: true, processed, duplicates, ignored });
+  };
+
+  app.post('/api/v1/webhooks/social/meta', express.raw({ type: '*/*', limit: '5mb' }), handleMetaWebhookReceive);
+  app.post('/api/v1/webhooks/social/meta/', express.raw({ type: '*/*', limit: '5mb' }), handleMetaWebhookReceive);
+  app.post('/api/v1/webhooks/social/instagram', express.raw({ type: '*/*', limit: '5mb' }), handleMetaWebhookReceive);
+  app.post('/api/v1/webhooks/social/instagram/', express.raw({ type: '*/*', limit: '5mb' }), handleMetaWebhookReceive);
 
   app.post(
     '/api/v1/webhooks/social/tiktok',
@@ -3719,6 +4166,31 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       markWebhookEventProcessed(dedupeKey);
 
       const accounts = openId ? findSocialAccountsByProvider('tiktok', openId) : [];
+      if (accounts.length > 0 && /publish\.complete/i.test(eventType)) {
+        const store = storeGetter();
+        for (const acc of accounts) {
+          publishEvent(
+            store,
+            {
+              eventName: 'tiktok.video_published',
+              tenantId: acc.tenantId,
+              idempotencyKey: `tt:${openId}:${eventId}`,
+              source: 'tiktok',
+              origin: 'customer',
+              payload: {
+                platform: 'tiktok',
+                channel: 'tiktok',
+                accountId: acc.id,
+                accountName: acc.accountName,
+                rawField: eventType,
+                videoId: String(payload.publish_id || payload.video_id || ''),
+                data: payload,
+              },
+            },
+            { saveStore: storeSaver }
+          );
+        }
+      }
       recordWebhookEvent({
         tenantId: accounts[0]?.tenantId,
         platform: 'tiktok',

@@ -874,13 +874,38 @@ export interface Workflow {
   updatedAt?: string;
 }
 
-export type WorkflowActionAvailability = 'implemented' | 'configurable_not_connected' | 'unsupported';
+export type WorkflowActionAvailability =
+  | 'implemented'
+  | 'requires_approval'
+  | 'disconnected'
+  | 'temporarily_unavailable'
+  | 'configurable_not_connected'
+  | 'unsupported';
+
+export type WorkflowPlatformKey =
+  | 'whatsapp_private'
+  | 'whatsapp_group'
+  | 'facebook'
+  | 'facebook_messenger'
+  | 'instagram'
+  | 'tiktok'
+  | 'crm'
+  | 'ai'
+  | 'webhook'
+  | 'external';
 
 export type WorkflowActionCategory =
+  | 'WhatsApp Private'
+  | 'WhatsApp Groups'
+  | 'WhatsApp'
+  | 'Facebook Pages'
+  | 'Facebook Messenger'
+  | 'Instagram'
+  | 'TikTok'
+  | 'CRM'
   | 'Contacts'
   | 'Conversations & Inbox'
   | 'Messages & Communication'
-  | 'WhatsApp'
   | 'Opportunities & Pipelines'
   | 'Tasks'
   | 'Appointments & Calendar'
@@ -898,7 +923,18 @@ export interface WorkflowActionFieldSpec {
   required?: boolean;
   defaultValue?: unknown;
   options?: Array<{ value: string; label: string }>;
-  dynamicSource?: 'tags' | 'users' | 'pipelines' | 'stages' | 'workflows' | 'snippets' | 'custom_fields' | 'ai_agents' | 'knowledge_docs';
+  dynamicSource?:
+    | 'tags'
+    | 'users'
+    | 'pipelines'
+    | 'stages'
+    | 'workflows'
+    | 'snippets'
+    | 'custom_fields'
+    | 'ai_agents'
+    | 'knowledge_docs'
+    | 'social_accounts';
+  accountPlatform?: 'whatsapp' | 'facebook' | 'instagram' | 'tiktok';
   supportsVariables?: boolean;
   secret?: boolean;
 }
@@ -907,18 +943,38 @@ export interface WorkflowActionDefinitionPublic {
   id: string;
   displayName: string;
   category: WorkflowActionCategory;
+  platform?: WorkflowPlatformKey;
+  accountPlatform?: 'whatsapp' | 'facebook' | 'instagram' | 'tiktok';
   description: string;
   inputFields: WorkflowActionFieldSpec[];
   outputSchema: Array<{ key: string; label: string; type: string }>;
   requiredPermissions: string[];
+  requiredScopes?: string[];
   tenantScope: 'global' | 'tenant';
   retryPolicy: { maxRetries: number; backoffSeconds: number };
   idempotencyPolicy: 'required' | 'optional' | 'none';
   errorHandling: 'fail' | 'skip_continue' | 'error_branch';
   availability: WorkflowActionAvailability;
+  baseAvailability?: WorkflowActionAvailability;
   unavailableReason?: string;
+  requiresApproval?: boolean;
+  approvalNote?: string;
+  connectedAccountCount?: number;
+  eligibleAccountCount?: number;
   sensitive?: boolean;
   requiresConfirmation?: boolean;
+}
+
+export interface WorkflowConnectedAccountSummary {
+  id: string;
+  platform: 'whatsapp' | 'facebook' | 'instagram' | 'tiktok';
+  accountName: string;
+  username?: string;
+  accountType: string;
+  status: string;
+  enabled: boolean;
+  grantedScopes: string[];
+  avatarUrl?: string;
 }
 
 export interface WorkflowVariableField {
@@ -1227,6 +1283,13 @@ export type EventConditionOperator =
 
 export type TriggerLibraryCategory =
   | 'All Events'
+  | 'WhatsApp Private'
+  | 'WhatsApp Groups'
+  | 'Facebook Pages'
+  | 'Facebook Messenger'
+  | 'Instagram'
+  | 'TikTok'
+  | 'CRM'
   | 'Messages'
   | 'Conversations'
   | 'Contacts'
@@ -1239,7 +1302,6 @@ export type TriggerLibraryCategory =
   | 'Google Workspace'
   | 'GoHighLevel'
   | 'Meta'
-  | 'TikTok'
   | 'Custom Events'
   | 'Webhooks'
   | 'Scheduled Events';
@@ -1248,6 +1310,9 @@ export type SupportedChannel =
   | 'whatsapp'
   | 'whatsapp_private'
   | 'whatsapp_group'
+  | 'facebook'
+  | 'facebook_messenger'
+  | 'instagram'
   | 'crm'
   | 'google'
   | 'ghl'
@@ -1272,13 +1337,19 @@ export interface RegisteredEventDefinition {
   eventId: string;
   category: Exclude<TriggerLibraryCategory, 'All Events'>;
   subcategory?: string;
+  platform?: WorkflowPlatformKey;
+  accountPlatform?: 'whatsapp' | 'facebook' | 'instagram' | 'tiktok';
   displayName: string;
   description: string;
   payloadFields: EventFieldSchema[];
   supportedOperators: EventConditionOperator[];
   supportedChannels: SupportedChannel[];
   available: boolean;
+  availabilityStatus?: WorkflowActionAvailability;
   unavailableReason?: string;
+  requiredScopes?: string[];
+  requiresApproval?: boolean;
+  approvalNote?: string;
   source: string;
   tenantScope: 'global' | 'tenant';
   tenantId?: string;

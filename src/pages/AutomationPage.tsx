@@ -30,6 +30,7 @@ import type {
   WebhookTriggerPublic,
   Workflow,
   WorkflowActionDefinitionPublic,
+  WorkflowConnectedAccountSummary,
   WorkflowExecution,
   WorkflowGraphDefinition,
   WorkflowNode,
@@ -88,6 +89,7 @@ export function AutomationPage({
 
   // Registry & metadata
   const [actions, setActions] = useState<WorkflowActionDefinitionPublic[]>([]);
+  const [connectedAccounts, setConnectedAccounts] = useState<WorkflowConnectedAccountSummary[]>([]);
   const [events, setEvents] = useState<RegisteredEventDefinition[]>([]);
   const [triggerCategories, setTriggerCategories] = useState<TriggerLibraryCategory[]>([]);
   const [webhooks, setWebhooks] = useState<WebhookTriggerPublic[]>([]);
@@ -141,13 +143,14 @@ export function AutomationPage({
   // Load dynamic Actions, Events, Webhooks, Executions, Contacts
   const loadRegistries = useCallback(async () => {
     const [actRes, evRes, whRes, exRes, ctRes] = await Promise.all([
-      api.getWorkflowV2Actions(tenantId).catch(() => ({ actions: [] })),
+      api.getWorkflowV2Actions(tenantId).catch(() => ({ actions: [], connectedAccounts: [] })),
       api.getAutomationEvents(tenantId).catch(() => ({ events: [], categories: [] })),
       api.getWebhookTriggers(tenantId).catch(() => ({ webhooks: [] })),
       api.getWorkflowV2Executions(tenantId).catch(() => ({ executions: [], migrationBackups: [] })),
       api.getWorkspace(tenantId).catch(() => null),
     ]);
     setActions(actRes.actions || []);
+    setConnectedAccounts(actRes.connectedAccounts || []);
     setEvents(evRes.events || []);
     setTriggerCategories(evRes.categories || []);
     setWebhooks(whRes.webhooks || []);
@@ -331,6 +334,53 @@ export function AutomationPage({
       edges: prev.edges.filter((e) => e.sourceNodeId !== nodeId && e.targetNodeId !== nodeId),
     }));
     if (selectedNodeId === nodeId) setSelectedNodeId(null);
+  };
+
+  const handleDuplicateNode = (nodeId: string) => {
+    const source = graph.nodes.find((n) => n.id === nodeId);
+    if (!source || source.kind === 'trigger') return;
+    const newId = `${source.kind}_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
+    const clone: WorkflowNode = JSON.parse(JSON.stringify(source));
+    clone.id = newId;
+    clone.label = `${source.label} (Copy)`;
+    clone.position = {
+      x: (source.position?.x ?? 260) + 30,
+      y: (source.position?.y ?? 120) + 90,
+    };
+    mutateGraph((prev) => ({
+      ...prev,
+      nodes: [...prev.nodes, clone],
+    }));
+    setSelectedNodeId(newId);
+    toast(isAr ? 'تم نسخ الخطوة.' : 'Duplicated step.');
+  };
+
+  const handleReorderNode = (nodeId: string, direction: 'up' | 'down') => {
+    mutateGraph((prev) => {
+      const sorted = [...prev.nodes].sort((a, b) => (a.position?.y ?? 0) - (b.position?.y ?? 0));
+      const idx = sorted.findIndex((n) => n.id === nodeId);
+      if (idx === -1) return prev;
+      const swapIdx = direction === 'up' ? idx - 1 : idx + 1;
+      if (swapIdx < 0 || swapIdx >= sorted.length) return prev;
+      const current = sorted[idx];
+      const neighbor = sorted[swapIdx];
+      if (current.kind === 'trigger' || neighbor.kind === 'trigger') return prev;
+      const curY = current.position?.y ?? 0;
+      const nbrY = neighbor.position?.y ?? 0;
+      return {
+        ...prev,
+        nodes: prev.nodes.map((n) => {
+          if (n.id === current.id) return { ...n, position: { x: n.position?.x ?? 260, y: nbrY } };
+          if (n.id === neighbor.id) return { ...n, position: { x: n.position?.x ?? 260, y: curY } };
+          return n;
+        }),
+      };
+    });
+  };
+
+  const handleTestAction = async (actionId: string, params: Record<string, unknown>) => {
+    const res = await api.testWorkflowV2Action(tenantId, actionId, { params, testMode: true });
+    return res.result;
   };
 
   const handleConnect = (sourceNodeId: string, sourceHandle: string, targetNodeId: string, label?: string) => {
@@ -548,6 +598,7 @@ export function AutomationPage({
                   onConnect={handleConnect}
                   onDeleteEdge={handleDeleteEdge}
                   onDeleteNode={handleDeleteNode}
+                  onDuplicateNode={handleDuplicateNode}
                 />
                 {selectedNode && (
                   <NodeConfigDrawer
@@ -559,8 +610,12 @@ export function AutomationPage({
                     users={users}
                     pipelines={pipelines}
                     workflows={workflows}
+                    connectedAccounts={connectedAccounts}
                     trace={traceByNodeId.get(selectedNode.id)}
                     onUpdateNode={handleUpdateNode}
+                    onDuplicateNode={handleDuplicateNode}
+                    onReorderNode={handleReorderNode}
+                    onTestAction={handleTestAction}
                     onClose={() => setSelectedNodeId(null)}
                   />
                 )}

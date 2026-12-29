@@ -248,7 +248,11 @@ export function getPermissionsForUser(
   ) {
     base.push('platform:hierarchy');
   }
-  if (platformScope === 'platform' && actorRole === 'owner' && role === 'Owner') {
+  if (
+    platformScope === 'platform' &&
+    (actorRole === 'owner' || actorRole === 'owner_admin') &&
+    (role === 'Owner' || role === 'Admin')
+  ) {
     base.push('platform:backups');
   }
   return Array.from(new Set(base));
@@ -294,11 +298,9 @@ export function canManageBusinessWorkspace(
   }
 
   if (auth.hierarchyRole === 'root_owner' || auth.hierarchyRole === 'owner_admin') {
-    if (auth.hierarchyRole === 'root_owner') {
-      const ownerCompanyId = getOwnerCompanyTenantId(store);
-      if (ownerCompanyId && effectiveTenantId === ownerCompanyId) {
-        return true;
-      }
+    const ownerCompanyId = getOwnerCompanyTenantId(store);
+    if (ownerCompanyId && effectiveTenantId === ownerCompanyId) {
+      return true;
     }
     const assignedInAdmins = (store.accountAdmins || []).some(
       (a) =>
