@@ -163,17 +163,6 @@
     color: var(--marka-ink);
   }
 
-  /* Lalezar ships a single 400 weight; keep headings un-synthesized. */
-  h1,
-  h2,
-  h3,
-  h4,
-  .font-display {
-    font-family: var(--ar-font-display);
-    font-weight: 400;
-    letter-spacing: 0;
-  }
-
   .font-mono,
   .tabular-nums {
     font-variant-numeric: tabular-nums;
@@ -189,6 +178,57 @@
   .divide-x > :not(:last-child) {
     border-color: var(--ar-border-subtle);
   }
+}
+
+/*
+ * Headings & .font-display use Lalezar (single 400 weight display font).
+ * Kept unlayered so Tailwind font-semibold / font-bold / font-extrabold /
+ * tracking-tight utilities never apply synthetic faux-bold or cramped tracking
+ * that makes Arabic and Latin titles look smeared. Hierarchy comes from larger,
+ * crisper sizing instead of bold weight.
+ */
+:is(h1, h2, h3, h4, h5, h6, .font-display) {
+  font-family: var(--ar-font-display);
+  font-weight: 400;
+  font-synthesis: none;
+  font-synthesis-weight: none;
+  letter-spacing: 0;
+}
+
+:is(h1, h2, h3, h4, h5, h6, .font-display).text-xs {
+  font-size: 0.9375rem;
+  line-height: 1.45;
+}
+
+:is(h1, h2, h3, h4, h5, h6, .font-display).text-\[13px\] {
+  font-size: 1rem;
+  line-height: 1.45;
+}
+
+:is(h1, h2, h3, h4, h5, h6, .font-display).text-sm {
+  font-size: 1.125rem;
+  line-height: 1.4;
+}
+
+:is(h1, h2, h3, h4, h5, h6, .font-display).text-\[15px\],
+:is(h1, h2, h3, h4, h5, h6, .font-display).text-base {
+  font-size: 1.25rem;
+  line-height: 1.35;
+}
+
+:is(h1, h2, h3, h4, h5, h6, .font-display).text-lg {
+  font-size: 1.375rem;
+  line-height: 1.3;
+}
+
+:is(h1, h2, h3, h4, h5, h6, .font-display).text-xl {
+  font-size: 1.5rem;
+  line-height: 1.28;
+}
+
+:is(h1, h2, h3, h4, h5, h6, .font-display).text-2xl {
+  font-size: 1.75rem;
+  line-height: 1.25;
 }
 
 .ar-surface {
