@@ -1942,7 +1942,7 @@ export function createWhatsAppManager(deps: WhatsAppManagerDeps = {}) {
           version,
           auth: state,
           logger: pino({ level: 'silent' }),
-          browser: ['AutoRebh CRM', 'Chrome', '128.0.0'],
+          browser: ['Marka CRM', 'Chrome', '128.0.0'],
           syncFullHistory: true,
           shouldSyncHistoryMessage: () => true,
           markOnlineOnConnect: false,

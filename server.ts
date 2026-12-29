@@ -80,7 +80,7 @@ async function startServer() {
 
   // Bind immediately to 0.0.0.0:PORT so Cloud Run health checks respond while DB hydration runs.
   const server = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`AutoRebh CRM running on http://0.0.0.0:${PORT}`);
+    console.log(`Marka CRM running on http://0.0.0.0:${PORT}`);
 
     // Hydrate from Cloud SQL PostgreSQL (non-blocking for listener; API routes gate until ready)
     initStoreAsync()

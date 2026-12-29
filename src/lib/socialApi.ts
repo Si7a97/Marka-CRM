@@ -16,7 +16,7 @@ import type {
 async function socialRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    'X-Requested-With': 'AutoRebh-SPA',
+    'X-Requested-With': 'Marka-SPA',
     ...((options.headers as Record<string, string> | undefined) || {}),
   };
   const token = getAuthToken();
@@ -116,6 +116,12 @@ export const socialApi = {
       { method: 'POST' }
     ),
 
+  subscribeAccountWebhooks: (id: string) =>
+    socialRequest<{ account: SocialAccountPublic; subscribed: boolean }>(
+      `/social/accounts/${encodeURIComponent(id)}/webhook-subscribe`,
+      { method: 'POST' }
+    ),
+
   getPosts: (id: string, limit = 12) =>
     socialRequest<{ platform: SocialPlatform; posts: SocialPostItem[] }>(
       `/social/accounts/${encodeURIComponent(id)}/posts?limit=${limit}`
@@ -208,7 +214,13 @@ export const socialApi = {
 
   sendSocialMessage: (
     conversationId: string,
-    body: { platform: 'facebook' | 'instagram'; accountId?: string; content: string }
+    body: {
+      platform: 'facebook' | 'instagram';
+      accountId?: string;
+      content?: string;
+      attachmentUrl?: string;
+      attachmentType?: 'image' | 'video' | 'audio' | 'file';
+    }
   ) =>
     socialRequest<{ message: Message; conversation: Conversation; messageSource: MessageSourceMetadata }>(
       `/conversations/${encodeURIComponent(conversationId)}/social-messages`,

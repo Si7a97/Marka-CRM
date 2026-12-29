@@ -2185,7 +2185,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     const statusCode = backend === 'postgres' && dbConnected === false ? 503 : 200;
     res.status(statusCode).json({
       ok: statusCode === 200,
-      service: 'autorebh-crm',
+      service: 'marka-crm',
       backend,
       storageOk,
       ...(dbConnected !== undefined ? { dbConnected } : {}),
@@ -5401,6 +5401,12 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     const store = storeGetter();
     const conv = store.conversations.find((c) => c.id === req.params.id && c.tenantId === tenantId);
     if (!conv) return res.status(404).json({ error: 'Conversation not found.' });
+
+    if (conv.platform && conv.platform !== 'whatsapp') {
+      return res.status(400).json({
+        error: `This is a ${conv.platform} conversation. Send replies via /api/v1/conversations/${conv.id}/social-messages instead of WhatsApp.`,
+      });
+    }
 
     const channelPerm = conv.type === 'group' ? 'conversations:group_read' : 'conversations:private_read';
     if (!hasPermission(auth, channelPerm)) {

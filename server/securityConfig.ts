@@ -10,6 +10,7 @@ const WEAK_SECRET_PATTERNS = new Set([
   'production',
   'my_secret',
   'autorebh',
+  'marka',
   '12345678901234567890123456789012',
 ]);
 

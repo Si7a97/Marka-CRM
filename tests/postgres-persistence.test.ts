@@ -56,7 +56,7 @@ async function test(name: string, fn: () => Promise<void>) {
 }
 
 async function main() {
-  console.log('=== AutoRebh CRM — Phase 8 Cloud SQL PostgreSQL Persistence Tests ===');
+  console.log('=== Marka CRM — Phase 8 Cloud SQL PostgreSQL Persistence Tests ===');
 
   const testTenantId = `t_pgtest_${Date.now()}`;
   const testKey = crypto.randomBytes(32).toString('hex');

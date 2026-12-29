@@ -123,7 +123,14 @@ export default function App() {
     const requestedTab = params.get('settingsTab');
     const ghlLocation = params.get('ghlLocation') || undefined;
     const ghlStatus = params.get('ghlStatus');
-    if (requestedTab === 'integrations') {
+    if (requestedTab === 'social') {
+      setSettingsInitialTab('social');
+      setActivePage('settings');
+      params.delete('settingsTab');
+      const nextSearch = params.toString();
+      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+      window.history.replaceState({}, '', nextUrl);
+    } else if (requestedTab === 'integrations') {
       setSettingsInitialTab('integrations');
       setSettingsGhlLocationId(ghlLocation);
       setActivePage('settings');

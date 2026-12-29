@@ -1,6 +1,6 @@
 # Chat Performance & Real-Time Delivery
 
-This document describes the latency fixes applied to the AutoRebh chat path and how
+This document describes the latency fixes applied to the Marka CRM chat path and how
 to verify them.
 
 ## 1. What was slow (root causes)

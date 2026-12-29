@@ -10,7 +10,7 @@ import {
 } from './ghlStore.ts';
 
 /**
- * Adapter layer between AutoRebh messaging and GoHighLevel Conversations.
+ * Adapter layer between Marka CRM messaging and GoHighLevel Conversations.
  *
  * IMPORTANT (verified against the official Marketplace docs):
  * HighLevel Conversation Providers are contact-scoped ("One conversationId is
@@ -32,7 +32,7 @@ export function describeNativeGhlSupport(
     return {
       supported: false,
       reason:
-        'GoHighLevel Conversation Providers are contact-scoped and cannot represent multi-participant WhatsApp groups. Use the embedded AutoRebh Group Inbox.',
+        'GoHighLevel Conversation Providers are contact-scoped and cannot represent multi-participant WhatsApp groups. Use the embedded Marka CRM Group Inbox.',
     };
   }
   return { supported: true };
@@ -69,7 +69,7 @@ function mediaPlaceholder(msg: Message): string {
 }
 
 /**
- * Mirrors a single AutoRebh message into GHL Conversations for a linked
+ * Mirrors a single Marka CRM message into GHL Conversations for a linked
  * location. Only 1:1 conversations with an explicit participant → GHL contact
  * mapping are supported. Idempotent per (tenant, location, message).
  */

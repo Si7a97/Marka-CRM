@@ -1,6 +1,6 @@
 # GoHighLevel Marketplace — Go-Live Checklist
 
-Operational checklist for the **first real AutoRebh ↔ GoHighLevel Marketplace
+Operational checklist for the **first real Marka CRM ↔ GoHighLevel Marketplace
 connection**. It describes the configuration that the code in `server/ghl/` and
 `src/pages/GhlGroupInboxPage.tsx` actually requires and accepts.
 
@@ -175,7 +175,7 @@ cache, so a HighLevel retry after the mapping is fixed will be processed.
       `text/event-stream` (nginx: `proxy_buffering off`). The client falls back
       to polling if the stream fails 4 times.
 - [ ] No CORS headers are configured or needed: the Custom Page is served from
-      the AutoRebh origin and calls same-origin `/api/v1/*` with the HttpOnly
+      the Marka CRM origin and calls same-origin `/api/v1/*` with the HttpOnly
       `ar_session` cookie. Do not open CORS to the HighLevel origin.
 - [ ] Every route calls the HighLevel API over HTTPS (`services.leadconnectorhq.com`,
       `marketplace.gohighlevel.com`) with `Version: 2021-07-28`.
@@ -189,11 +189,11 @@ cache, so a HighLevel retry after the mapping is fixed will be processed.
 ## 6. First-install procedure
 
 There are two supported paths. Both end with the location linked to exactly
-one AutoRebh tenant.
+one Marka CRM tenant.
 
-**A. Recommended — connect from inside AutoRebh (signed `state`)**
+**A. Recommended — connect from inside Marka CRM (signed `state`)**
 
-1. Sign in to AutoRebh as an Owner/Admin (`settings:manage`).
+1. Sign in to Marka CRM as an Owner/Admin (`settings:manage`).
 2. Open the embedded Group Inbox (HighLevel Custom Page at
    `/ghl?location_id={{location.id}}`) or the settings UI and click
    **Connect GoHighLevel**. `GET /api/v1/ghl/oauth/authorize-url` returns a
@@ -212,7 +212,7 @@ one AutoRebh tenant.
 2. HighLevel sends `AppInstall` (`INSTALL`) to `/api/v1/ghl/webhooks/app` and
    redirects the browser to the Redirect URL with `?code=...` but **no
    `state`**.
-3. The callback accepts that only when the browser already holds an AutoRebh
+3. The callback accepts that only when the browser already holds a Marka CRM
    session with `settings:manage`. It exchanges the code and links the location
    to that session's tenant. With no session it returns `401` and stores
    nothing.
@@ -269,7 +269,7 @@ service.
 1. Inside HighLevel, open the app's Custom Page from the sub-account left
    navigation. The iframe must load `/ghl?location_id=<real id>` (check the
    network tab for the exact `location_id`).
-2. Sign in to AutoRebh inside the iframe. Confirm the `ar_session` cookie is
+2. Sign in to Marka CRM inside the iframe. Confirm the `ar_session` cookie is
    sent (HTTPS + `SameSite=None; Secure`).
 3. The header shows WhatsApp Connected and the GHL location name.
 4. A WhatsApp group appears in the list; opening it loads the last 60 messages
@@ -280,11 +280,11 @@ service.
    `GET /api/v1/realtime/stream`.
 6. Toggle AI / human handover in the Group & AI tab
    (`PATCH /api/v1/conversations/:id`).
-7. As a second AutoRebh tenant, verify its `/ghl/groups?locationId=<first id>`
+7. As a second Marka CRM tenant, verify its `/ghl/groups?locationId=<first id>`
    returns `403` and its group list never contains the first tenant's groups.
 8. With `GHL_CONVERSATION_PROVIDER_ID` set and a participant mapped, send a
    message in HighLevel to the mapped contact; the delivery URL must return
-   `202` and the AutoRebh conversation must show the message sent by
+   `202` and the Marka CRM conversation must show the message sent by
    "GoHighLevel".
 
 ---
@@ -307,7 +307,7 @@ service.
   agency-level install does not provide sub-account tokens. Install on the
   sub-account that will use the Group Inbox.
 - **Direct Marketplace installs carry no tenant identity.** They require an
-  existing AutoRebh session (or a manual link by a settings manager) before the
+  existing Marka CRM session (or a manual link by a settings manager) before the
   location is usable.
 - **Signature key rotation.** HighLevel rotated its signing key on December 21,
   2026, 07:30 UTC. Use the current key from the Marketplace docs (the previous

@@ -389,7 +389,7 @@ export function upsertLocationConnection(input: {
 }
 
 /**
- * Links a GHL location to an AutoRebh tenant. A location can belong to exactly
+ * Links a GHL location to a Marka CRM tenant. A location can belong to exactly
  * one tenant; re-linking to the same tenant is idempotent, linking to a
  * different tenant is rejected.
  */

@@ -462,7 +462,7 @@ export async function runConversationAIPipeline(
 
   const systemPrompt = buildPrioritySystemPrompt({
     agent,
-    businessName: tenant?.name || 'AutoRebh CRM',
+    businessName: tenant?.name || 'Marka CRM',
     kbContextText: kbResult.contextText,
     kbStatus: kbResult.status,
     contact: isGroup ? undefined : contact,

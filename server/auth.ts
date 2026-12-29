@@ -725,6 +725,7 @@ export function createAuthService(deps: AuthServiceDeps = {}) {
       method !== 'GET' &&
       method !== 'HEAD' &&
       method !== 'OPTIONS' &&
+      req.headers['x-requested-with'] !== 'Marka-SPA' &&
       req.headers['x-requested-with'] !== 'AutoRebh-SPA'
     ) {
       res.status(403).json({ error: 'Forbidden: missing anti-CSRF request header for cookie session.' });

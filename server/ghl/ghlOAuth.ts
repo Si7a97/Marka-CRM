@@ -18,7 +18,7 @@ import {
  * GoHighLevel OAuth 2.0 (Authorization Code Grant) helpers.
  *
  * - State is HMAC-SHA256 signed and short-lived (15 minutes) so it cannot be
- *   forged or replayed; it binds the flow to the initiating AutoRebh tenant.
+ *   forged or replayed; it binds the flow to the initiating Marka CRM tenant.
  * - Tokens are encrypted at rest by ghlStore (AES-256-GCM) and never returned
  *   to API callers.
  */

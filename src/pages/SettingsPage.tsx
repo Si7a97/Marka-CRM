@@ -56,7 +56,7 @@ import { MyProfileSettingsPanel } from '../components/MyProfileSettingsPanel.tsx
 import { SnippetsSettingsPanel } from '../components/SnippetsSettingsPanel.tsx';
 import { TeamManagementPanel } from '../components/TeamManagementPanel.tsx';
 
-export type SettingsTab = 'profile' | 'snippets' | 'whatsapp' | 'integrations' | 'company' | 'team' | 'schema' | 'ai' | 'platform' | 'audit';
+export type SettingsTab = 'profile' | 'snippets' | 'whatsapp' | 'social' | 'integrations' | 'company' | 'team' | 'schema' | 'ai' | 'platform' | 'audit';
 type QuickAddKind = 'tag' | 'opportunity' | 'stage';
 
 interface SettingsPageProps {
@@ -476,6 +476,7 @@ export function SettingsPage({
     ['profile', isAr ? 'الملف الشخصي' : 'My Profile', true],
     ['snippets', isAr ? 'القوالب السريعة' : 'Snippets', true],
     ['whatsapp', isAr ? 'جلسة واتساب' : 'WhatsApp Session', !isBusinessUser],
+    ['social', isAr ? 'التواصل الاجتماعي' : 'Social Media', !isBusinessUser],
     ['integrations', isAr ? 'التكاملات' : 'Integrations', !isBusinessUser],
     ['company', isAr ? 'الشركة' : 'Company', !isBusinessUser],
     [
@@ -598,6 +599,7 @@ export function SettingsPage({
               >
                 {k === 'profile' && <User className="w-3.5 h-3.5" />}
                 {k === 'snippets' && <MessageSquareQuote className="w-3.5 h-3.5" />}
+                {k === 'social' && <Globe className="w-3.5 h-3.5" />}
                 {k === 'integrations' && <Plug className="w-3.5 h-3.5" />}
                 <span>{label}</span>
               </button>
@@ -1642,6 +1644,14 @@ export function SettingsPage({
             </div>
           </div>
         </div>
+      )}
+
+      {tab === 'social' && (
+        <SocialMediaSettingsPanel
+          tenantId={tenant.id}
+          lang={lang}
+          onToast={onToast}
+        />
       )}
 
       {tab === 'integrations' && (

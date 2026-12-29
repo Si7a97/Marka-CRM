@@ -9,7 +9,7 @@ import type { Conversation, Message } from '../types.ts';
 async function ghlRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    'X-Requested-With': 'AutoRebh-SPA',
+    'X-Requested-With': 'Marka-SPA',
     ...((options.headers as Record<string, string> | undefined) || {}),
   };
   const token = getAuthToken();

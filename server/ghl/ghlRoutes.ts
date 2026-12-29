@@ -84,7 +84,7 @@ export interface GhlRouteDeps {
 }
 
 const NATIVE_GROUP_UNSUPPORTED_REASON =
-  'GoHighLevel Conversation Providers are contact-scoped ("one conversationId per contact") and expose no group id, participant list or group sender fields. WhatsApp groups are served by the embedded AutoRebh Group Inbox instead.';
+  'GoHighLevel Conversation Providers are contact-scoped ("one conversationId per contact") and expose no group id, participant list or group sender fields. WhatsApp groups are served by the embedded Marka CRM Group Inbox instead.';
 
 function whatsappConnectionState(store: AppStoreData, tenantId: string) {
   const session = store.sessions.find((s) => s.tenantId === tenantId);
@@ -147,7 +147,7 @@ export function registerGhlRoutes(app: Express, deps: GhlRouteDeps): void {
     const activeLocation = requestedLocationId
       ? locations.find((l) => l.locationId === requestedLocationId && l.status !== 'unlinked') || null
       : locations.find((l) => l.status !== 'unlinked') || null;
-    // A direct Marketplace install stores the connection before an AutoRebh
+    // A direct Marketplace install stores the connection before a Marka CRM
     // admin links it. Only expose that pending record to authenticated users
     // when it is genuinely unowned (never reveal another tenant's location).
     let pendingLocation: ReturnType<typeof toPublicLocation> | null = null;
@@ -229,11 +229,11 @@ export function registerGhlRoutes(app: Express, deps: GhlRouteDeps): void {
     }
 
     // Two entry paths land on this callback:
-    //  1. Admin-initiated connect from AutoRebh → signed `state` binds the flow
+    //  1. Admin-initiated connect from Marka CRM → signed `state` binds the flow
     //     to the initiating tenant/user.
     //  2. Direct install from the GHL Marketplace → GHL redirects with `code`
     //     only (no `state`). We accept it ONLY when the caller already has a
-    //     valid AutoRebh session with settings:manage, and we immediately
+    //     valid Marka CRM session with settings:manage, and we immediately
     //     exchange the code and link the location to that session's tenant.
     let verifiedPayload: {
       tenantId: string;
@@ -258,8 +258,8 @@ export function registerGhlRoutes(app: Express, deps: GhlRouteDeps): void {
           .type('html')
           .send(
             htmlPage(
-              'GoHighLevel connection requires AutoRebh sign-in',
-              'This install link has no signed state and no active AutoRebh session. Open the Group Inbox, sign in to AutoRebh, then click "Connect GoHighLevel" — or ask an AutoRebh admin to send you a signed connect link.'
+              'GoHighLevel connection requires Marka CRM sign-in',
+              'This install link has no signed state and no active Marka CRM session. Open the Group Inbox, sign in to Marka CRM, then click "Connect GoHighLevel" — or ask a Marka CRM admin to send you a signed connect link.'
             )
           );
         return;
@@ -272,7 +272,7 @@ export function registerGhlRoutes(app: Express, deps: GhlRouteDeps): void {
           .send(
             htmlPage(
               'GoHighLevel connection forbidden',
-              'Your AutoRebh role cannot connect a GoHighLevel location (settings:manage required).'
+              'Your Marka CRM role cannot connect a GoHighLevel location (settings:manage required).'
             )
           );
         return;
@@ -329,7 +329,7 @@ export function registerGhlRoutes(app: Express, deps: GhlRouteDeps): void {
           .send(
             htmlPage(
               'Select a GoHighLevel sub-account',
-              `GoHighLevel returned an agency token with ${result.availableLocations.length} installed sub-accounts. Returning to AutoRebh Settings to choose which location to connect…`,
+              `GoHighLevel returned an agency token with ${result.availableLocations.length} installed sub-accounts. Returning to Marka CRM Settings to choose which location to connect…`,
               redirectTo
             )
           );
@@ -370,8 +370,8 @@ export function registerGhlRoutes(app: Express, deps: GhlRouteDeps): void {
           htmlPage(
             'GoHighLevel connected',
             verifiedPayload.returnTo === 'settings'
-              ? 'The location is now linked to AutoRebh. Returning to Settings…'
-              : 'The location is now linked to AutoRebh. Opening the Group Inbox…',
+              ? 'The location is now linked to Marka CRM. Returning to Settings…'
+              : 'The location is now linked to Marka CRM. Opening the Group Inbox…',
             redirectTo
           )
         );
@@ -858,7 +858,7 @@ export function registerGhlRoutes(app: Express, deps: GhlRouteDeps): void {
 
       const location = getLocation(payload.locationId);
       if (!location || !location.tenantId || location.status === 'unlinked') {
-        return res.status(422).json({ error: 'GoHighLevel location is not linked to an AutoRebh workspace.' });
+        return res.status(422).json({ error: 'GoHighLevel location is not linked to a Marka CRM workspace.' });
       }
       if (payload.type && payload.type.toLowerCase() === 'email') {
         return res.status(422).json({
@@ -929,7 +929,7 @@ export function registerGhlRoutes(app: Express, deps: GhlRouteDeps): void {
     const locationId = String(extras.locationId || data.locationId || parsedPayload.locationId || '').trim();
 
     // Option 1: Per-location action token (for GHL standard Webhook action / GPT workflow bridge)
-    const tokenHeader = req.headers['x-autorebh-action-token'];
+    const tokenHeader = req.headers['x-marka-action-token'] ?? req.headers['x-autorebh-action-token'];
     const authHeader = req.headers.authorization;
     const providedToken =
       typeof tokenHeader === 'string' && tokenHeader.trim()
@@ -939,7 +939,7 @@ export function registerGhlRoutes(app: Express, deps: GhlRouteDeps): void {
           : undefined;
     if (providedToken) {
       if (!locationId || !verifyActionToken(locationId, providedToken)) {
-        return { ok: false, status: 401, error: 'Invalid or missing AutoRebh location action token.' };
+        return { ok: false, status: 401, error: 'Invalid or missing Marka CRM location action token.' };
       }
       return { ok: true, authMode: 'action_token' };
     }
@@ -962,7 +962,7 @@ export function registerGhlRoutes(app: Express, deps: GhlRouteDeps): void {
     return {
       ok: false,
       status: keyNotReady ? 401 : 401,
-      error: 'Provide a valid X-AutoRebh-Action-Token or GoHighLevel webhook signature.',
+      error: 'Provide a valid X-Marka-Action-Token or GoHighLevel webhook signature.',
     };
   }
 
@@ -1159,7 +1159,7 @@ export function registerGhlRoutes(app: Express, deps: GhlRouteDeps): void {
         senderName: 'Test Sender',
         senderJid: '201000000000@s.whatsapp.net',
         messageId: `test_msg_${Date.now()}`,
-        messageText: 'AutoRebh test group workflow event',
+        messageText: 'Marka CRM test group workflow event',
         messageType: 'text',
         aiStatus: eventKey === 'autorebh_group_ai_reply_completed' ? 'completed' : undefined,
         timestamp: new Date().toISOString(),
@@ -1209,7 +1209,7 @@ export function registerGhlRoutes(app: Express, deps: GhlRouteDeps): void {
     }
   );
 
-  // Dedicated GHL AI Reply Bridge (for GHL "GPT Powered by OpenAI" workflow step -> AutoRebh group reply)
+  // Dedicated GHL AI Reply Bridge (for GHL "GPT Powered by OpenAI" workflow step -> Marka CRM group reply)
   app.post(
     '/api/v1/ghl/ai/reply',
     express.raw({ type: '*/*', limit: '1mb' }),
@@ -1266,8 +1266,8 @@ export function registerGhlRoutes(app: Express, deps: GhlRouteDeps): void {
     });
   });
 
-  // Exchange a decrypted GHL Marketplace SSO payload for a real AutoRebh session
-  // ONLY when the GHL user is explicitly bound to an active AutoRebh user in
+  // Exchange a decrypted GHL Marketplace SSO payload for a real Marka CRM session
+  // ONLY when the GHL user is explicitly bound to an active Marka CRM user in
   // the linked tenant. Enforces single-use replay protection, company matching,
   // and strict multi-tenant isolation.
   app.post('/api/v1/ghl/sso/exchange', (req: Request, res: Response) => {
@@ -1309,7 +1309,7 @@ export function registerGhlRoutes(app: Express, deps: GhlRouteDeps): void {
     const location = getLocation(locationId);
     if (!location || location.status === 'unlinked' || !location.tenantId) {
       return res.status(403).json({
-        error: 'This GoHighLevel location is not linked to an AutoRebh workspace.',
+        error: 'This GoHighLevel location is not linked to a Marka CRM workspace.',
         code: 'SSO_LOCATION_UNLINKED',
         locationLinked: false,
       });
@@ -1325,7 +1325,7 @@ export function registerGhlRoutes(app: Express, deps: GhlRouteDeps): void {
     const binding = findSsoUserBinding(locationId, ghlUserId, location.tenantId);
     if (!binding) {
       return res.status(401).json({
-        error: 'Sign in once to link your GoHighLevel user to your AutoRebh workspace.',
+        error: 'Sign in once to link your GoHighLevel user to your Marka CRM workspace.',
         code: 'SSO_BINDING_REQUIRED',
         locationLinked: true,
         activeLocation: locationId,
@@ -1337,7 +1337,7 @@ export function registerGhlRoutes(app: Express, deps: GhlRouteDeps): void {
     const user = authUsers.find((u) => u.id === binding.autoRebhUserId);
     if (!user || user.status !== 'active') {
       return res.status(401).json({
-        error: 'The linked AutoRebh user account is no longer active.',
+        error: 'The linked Marka CRM user account is no longer active.',
         code: 'SSO_BINDING_INVALID',
       });
     }
@@ -1345,7 +1345,7 @@ export function registerGhlRoutes(app: Express, deps: GhlRouteDeps): void {
     const allowedTenants = authService.resolveAllowedTenants(store, user);
     if (!allowedTenants.includes(location.tenantId)) {
       return res.status(403).json({
-        error: 'The linked AutoRebh user is no longer authorized for this workspace.',
+        error: 'The linked Marka CRM user is no longer authorized for this workspace.',
         code: 'SSO_BINDING_INVALID',
       });
     }
@@ -1364,13 +1364,13 @@ export function registerGhlRoutes(app: Express, deps: GhlRouteDeps): void {
       });
     } catch {
       res.status(401).json({
-        error: 'Unable to create an AutoRebh session for this GoHighLevel user.',
+        error: 'Unable to create a Marka CRM session for this GoHighLevel user.',
         code: 'SSO_EXCHANGE_FAILED',
       });
     }
   });
 
-  // Explicitly bind the currently signed-in AutoRebh user to their verified
+  // Explicitly bind the currently signed-in Marka CRM user to their verified
   // GoHighLevel Marketplace identity for the linked location.
   app.post('/api/v1/ghl/sso/bind', requireAuth, (req: Request, res: Response) => {
     const encryptedData = typeof (req.body as { encryptedData?: unknown })?.encryptedData === 'string'

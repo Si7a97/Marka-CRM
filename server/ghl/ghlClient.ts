@@ -281,7 +281,7 @@ export function createGhlClient(deps: GhlClientDeps = {}) {
           lastName: input.lastName || undefined,
           phone: input.phone || undefined,
           email: input.email || undefined,
-          source: input.source || 'AutoRebh WhatsApp',
+          source: input.source || 'Marka WhatsApp',
         },
       });
       if (!data.contact?.id) throw new GhlApiError('GoHighLevel did not return the created contact.', 502);

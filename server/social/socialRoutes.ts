@@ -46,6 +46,8 @@ import {
 import {
   discoverFacebookPages,
   fetchGrantedMetaPermissions,
+  fetchMetaSenderProfile,
+  formatMetaMessagingError,
   getMetaInsights,
   listFacebookPagePosts,
   listInstagramMedia,
@@ -60,6 +62,7 @@ import {
   subscribePageWebhooks,
   verifyMetaTokenInfo,
   verifyMetaWebhookSignature,
+  type MetaAttachmentType,
 } from './metaAdapter.ts';
 import {
   getTikTokUserInfo,
@@ -290,6 +293,20 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     next();
   };
 
+  const toFreshPublicAccount = (account: SocialAccountRecord) => {
+    const pub = toPublicSocialAccount(account);
+    if (pub.status === 'connected' && pub.tokenExpiresAt) {
+      const exp = new Date(pub.tokenExpiresAt).getTime();
+      if (Number.isFinite(exp) && exp <= Date.now()) {
+        pub.status = 'needs_reauth';
+        if (!pub.lastError) {
+          pub.lastError = 'Access token has expired. Reconnect or refresh to continue syncing and messaging.';
+        }
+      }
+    }
+    return pub;
+  };
+
   // ==================== OVERVIEW & CONFIG ====================
 
   app.get('/api/v1/social/overview', requireAuth, requireSettingsView, (req, res) => {
@@ -302,7 +319,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       webhookUrls: { meta?: string; tiktok?: string };
     } = {
       platforms: getPlatformInfoList(),
-      accounts: listSocialAccounts(auth.tenantId).map(toPublicSocialAccount),
+      accounts: listSocialAccounts(auth.tenantId).map(toFreshPublicAccount),
       canManage: hasPermission(auth, 'settings:manage'),
       encryptionConfigured: isSocialEncryptionConfigured(),
       webhookBaseUrl: buildSocialWebhookBaseUrl(),
@@ -479,8 +496,14 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
             connectedCount += 1;
 
             if (grantedScopes.includes('pages_manage_metadata')) {
-              await subscribePageWebhooks(page.id, page.accessToken, ['messages', 'messaging_postbacks', 'feed'], fetchFn).catch(
-                (err) => {
+              const subscribed = await subscribePageWebhooks(
+                page.id,
+                page.accessToken,
+                ['messages', 'messaging_postbacks', 'message_deliveries', 'message_reads', 'feed'],
+                fetchFn
+              )
+                .then((r) => Boolean(r.success))
+                .catch((err) => {
                   pushSyncLog({
                     tenantId,
                     accountId: id,
@@ -489,8 +512,17 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
                     status: 'failed',
                     message: err instanceof Error ? err.message : 'Failed to subscribe Page webhook.',
                   });
-                }
-              );
+                  return false;
+                });
+              if (subscribed) {
+                updateSocialAccountTokens(id, {
+                  providerIdentifiers: {
+                    ...record.providerIdentifiers,
+                    webhookSubscribed: 'true',
+                    webhookSubscribedAt: new Date().toISOString(),
+                  },
+                });
+              }
             }
           } else if (page.instagramBusinessAccount) {
             const ig = page.instagramBusinessAccount;
@@ -527,6 +559,26 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
             };
             saveSocialAccount(record);
             connectedCount += 1;
+
+            if (grantedScopes.includes('pages_manage_metadata')) {
+              const subscribed = await subscribePageWebhooks(
+                page.id,
+                page.accessToken,
+                ['messages', 'messaging_postbacks', 'message_deliveries', 'message_reads'],
+                fetchFn
+              )
+                .then((r) => Boolean(r.success))
+                .catch(() => false);
+              if (subscribed) {
+                updateSocialAccountTokens(id, {
+                  providerIdentifiers: {
+                    ...record.providerIdentifiers,
+                    webhookSubscribed: 'true',
+                    webhookSubscribedAt: new Date().toISOString(),
+                  },
+                });
+              }
+            }
           }
         }
 
@@ -624,7 +676,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
   // ==================== ACCOUNT MANAGEMENT ====================
 
   app.get('/api/v1/social/accounts', requireAuth, requireSettingsView, (req, res) => {
-    res.json({ accounts: listSocialAccounts(req.auth!.tenantId).map(toPublicSocialAccount) });
+    res.json({ accounts: listSocialAccounts(req.auth!.tenantId).map(toFreshPublicAccount) });
   });
 
   function resolveOwnedAccount(req: Request, res: Response): SocialAccountRecord | null {
@@ -751,10 +803,21 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       }
 
       const info = await verifyMetaTokenInfo(token, account.providerAccountId, 'id,name,username', fetchFn);
+      let webhookSubscribed = account.providerIdentifiers.webhookSubscribed;
+      let webhookSubscribedAt = account.providerIdentifiers.webhookSubscribedAt;
       if (account.platform === 'facebook' && hasGrantedScope(account, 'pages_manage_metadata')) {
-        await subscribePageWebhooks(account.providerAccountId, token, ['messages', 'messaging_postbacks', 'feed'], fetchFn).catch(
-          () => undefined
-        );
+        const subOk = await subscribePageWebhooks(
+          account.providerAccountId,
+          token,
+          ['messages', 'messaging_postbacks', 'message_deliveries', 'message_reads', 'feed'],
+          fetchFn
+        )
+          .then((r) => Boolean(r.success))
+          .catch(() => false);
+        if (subOk) {
+          webhookSubscribed = 'true';
+          webhookSubscribedAt = new Date().toISOString();
+        }
       }
       touchSocialAccountSync(account.id);
       const updated = updateSocialAccountTokens(account.id, {
@@ -762,6 +825,11 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         username: info.username || account.username,
         status: 'connected',
         lastError: undefined,
+        providerIdentifiers: {
+          ...account.providerIdentifiers,
+          ...(webhookSubscribed ? { webhookSubscribed } : {}),
+          ...(webhookSubscribedAt ? { webhookSubscribedAt } : {}),
+        },
       });
       pushSyncLog({
         tenantId: account.tenantId,
@@ -771,7 +839,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         status: 'ok',
         message: `Synced ${PLATFORM_LABELS[account.platform]} account ${info.name || account.accountName}.`,
       });
-      return res.json({ account: toPublicSocialAccount(updated!) });
+      return res.json({ account: toFreshPublicAccount(updated!) });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Account sync failed.';
       setSocialAccountStatus(account.id, isTokenExpiredError(err) ? 'needs_reauth' : 'error', msg);
@@ -780,6 +848,59 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         accountId: account.id,
         platform: account.platform,
         action: 'sync',
+        status: 'failed',
+        message: msg,
+      });
+      return res.status(mapProviderErrorStatus(err)).json({ error: msg });
+    }
+  });
+
+  app.post('/api/v1/social/accounts/:id/webhook-subscribe', requireAuth, requireSettingsManage, async (req, res) => {
+    const account = resolveOwnedAccount(req, res);
+    if (!account) return;
+    if (account.platform === 'tiktok') {
+      return res.status(400).json({ error: 'TikTok webhook subscriptions are configured in the TikTok Developer Portal.' });
+    }
+    if (!account.accessTokenEnc || account.status === 'disconnected') {
+      return res.status(400).json({ error: 'Account is disconnected. Connect via OAuth first.' });
+    }
+    const pageId = account.platform === 'instagram' ? account.providerIdentifiers.linkedPageId : account.providerAccountId;
+    if (!pageId) {
+      return res.status(400).json({ error: 'No linked Facebook Page ID found for webhook subscription.' });
+    }
+    try {
+      const token = decryptSocialToken(account.accessTokenEnc);
+      const fields =
+        account.platform === 'instagram'
+          ? ['messages', 'messaging_postbacks', 'message_deliveries', 'message_reads']
+          : ['messages', 'messaging_postbacks', 'message_deliveries', 'message_reads', 'feed'];
+      const result = await subscribePageWebhooks(pageId, token, fields, fetchFn);
+      const updated = updateSocialAccountTokens(account.id, {
+        providerIdentifiers: {
+          ...account.providerIdentifiers,
+          webhookSubscribed: result.success ? 'true' : 'false',
+          webhookSubscribedAt: new Date().toISOString(),
+        },
+      });
+      pushSyncLog({
+        tenantId: account.tenantId,
+        accountId: account.id,
+        platform: account.platform,
+        action: 'webhook_subscribe',
+        status: result.success ? 'ok' : 'failed',
+        message: result.success
+          ? `Subscribed Page ${pageId} to ${fields.join(', ')}.`
+          : `Meta did not confirm subscription for Page ${pageId}.`,
+      });
+      return res.json({ account: toFreshPublicAccount(updated!), subscribed: Boolean(result.success) });
+    } catch (err) {
+      const msg = formatMetaMessagingError(err, account.platform);
+      if (isTokenExpiredError(err)) setSocialAccountStatus(account.id, 'needs_reauth', msg);
+      pushSyncLog({
+        tenantId: account.tenantId,
+        accountId: account.id,
+        platform: account.platform,
+        action: 'webhook_subscribe',
         status: 'failed',
         message: msg,
       });
@@ -1050,7 +1171,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
   app.post(
     '/api/v1/webhooks/social/meta',
     express.raw({ type: '*/*', limit: '5mb' }),
-    (req, res) => {
+    async (req, res) => {
       const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from(typeof req.body === 'string' ? req.body : JSON.stringify(req.body || {}));
       const sig = req.header('X-Hub-Signature-256');
       const appSecret = getMetaConfig().appSecret;
@@ -1103,21 +1224,105 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         }
 
         for (const account of accounts) {
-          if (ev.kind === 'message' && !ev.isEcho && ev.senderExternalId) {
-            const tenantId = account.tenantId;
-            const senderExt = ev.senderExternalId;
-            let identity = findContactIdentityByExternal(tenantId, ev.platform, senderExt);
+          const tenantId = account.tenantId;
+
+          // Handle delivery & read receipts for outbound messages
+          if (ev.kind === 'delivery' || ev.kind === 'read') {
+            const partnerId = ev.senderExternalId || '';
+            const providerConvId = partnerId ? `${ev.platform}:${account.providerAccountId}:${partnerId}` : '';
+            const conv = providerConvId
+              ? store.conversations.find(
+                  (c) =>
+                    c.tenantId === tenantId &&
+                    (c.providerConversationId === providerConvId || c.externalChatId === providerConvId)
+                )
+              : undefined;
+            const nextStatus = ev.kind === 'read' ? 'read' : 'delivered';
+            const rank: Record<string, number> = { queued: 0, processing: 1, sent: 2, delivered: 3, read: 4 };
+            const targetMids = new Set((ev.mids || []).map((m) => `msg:${m}`));
+            const rawMids = new Set(ev.mids || []);
+            for (const msg of store.messages) {
+              if (msg.tenantId !== tenantId || msg.senderType !== 'agent') continue;
+              if (msg.platform !== ev.platform) continue;
+              if (conv && msg.conversationId !== conv.id) continue;
+              const matchesMid =
+                (msg.externalMessageId && (targetMids.has(msg.externalMessageId) || rawMids.has(msg.externalMessageId)));
+              const msgTime = new Date(msg.sentAt || msg.createdAt).getTime();
+              const matchesWatermark =
+                typeof ev.watermark === 'number' && Number.isFinite(msgTime) && msgTime <= ev.watermark;
+              if (!matchesMid && !matchesWatermark) continue;
+              if ((rank[msg.status] ?? -1) < rank[nextStatus]) {
+                msg.status = nextStatus;
+                if (nextStatus === 'delivered') msg.deliveredAt = ev.timestamp;
+                if (nextStatus === 'read') {
+                  msg.deliveredAt = msg.deliveredAt || ev.timestamp;
+                  msg.readAt = ev.timestamp;
+                }
+                storeDirty = true;
+                publishRealtimeEvent({
+                  tenantId,
+                  type: 'message.status',
+                  payload: {
+                    conversationId: msg.conversationId,
+                    messageId: msg.id,
+                    status: nextStatus,
+                    deliveredAt: msg.deliveredAt,
+                    readAt: msg.readAt,
+                  },
+                });
+              }
+            }
+          } else if (
+            (ev.kind === 'message' || ev.kind === 'postback') &&
+            (ev.isEcho ? ev.recipientExternalId : ev.senderExternalId)
+          ) {
+            const isEcho = Boolean(ev.isEcho);
+            // Skip duplicate echo if this outbound message was already recorded by MARKA CRM
+            const rawMid = ev.providerEventId.startsWith('msg:') ? ev.providerEventId.slice(4) : ev.providerEventId;
+            if (isEcho) {
+              const alreadySaved = store.messages.some(
+                (m) =>
+                  m.tenantId === tenantId &&
+                  (m.externalMessageId === rawMid || m.externalMessageId === ev.providerEventId)
+              );
+              if (alreadySaved) {
+                processed += 1;
+                continue;
+              }
+            }
+
+            const partnerExt = (isEcho ? ev.recipientExternalId : ev.senderExternalId)!;
+            let identity = findContactIdentityByExternal(tenantId, ev.platform, partnerExt);
             let contact = identity
               ? store.contacts.find((c) => c.id === identity!.contactId && c.tenantId === tenantId)
               : undefined;
 
+            const fallbackLabel = `${PLATFORM_LABELS[ev.platform]} ${partnerExt.slice(-6)}`;
+            const needsProfileFetch =
+              !isEcho &&
+              (!contact ||
+                contact.name === fallbackLabel ||
+                (!contact.avatarUrl && !identity?.username)) &&
+              Boolean(account.accessTokenEnc);
+
+            let fetchedProfile: { name?: string; username?: string; avatarUrl?: string } | null = null;
+            if (needsProfileFetch && account.accessTokenEnc) {
+              try {
+                const pageToken = decryptSocialToken(account.accessTokenEnc);
+                fetchedProfile = await fetchMetaSenderProfile(ev.platform, partnerExt, pageToken, fetchFn);
+              } catch {
+                fetchedProfile = null;
+              }
+            }
+
+            const resolvedName = ev.senderName || fetchedProfile?.name || undefined;
+
             if (!contact) {
               const nowIso = ev.timestamp || new Date().toISOString();
-              const label = `${PLATFORM_LABELS[ev.platform]} ${senderExt.slice(-6)}`;
               contact = {
                 id: `ct_${crypto.randomBytes(6).toString('hex')}`,
                 tenantId,
-                name: ev.senderName || label,
+                name: resolvedName || fallbackLabel,
                 phone: '',
                 whatsappId: '',
                 source: ev.platform,
@@ -1125,30 +1330,42 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
                 customFields: {},
                 leadStatus: 'new',
                 primaryPlatform: ev.platform,
+                avatarUrl: fetchedProfile?.avatarUrl,
                 createdAt: nowIso,
                 lastActivityAt: nowIso,
               };
               store.contacts.unshift(contact);
               storeDirty = true;
+            } else {
+              if (resolvedName && contact.name === fallbackLabel) {
+                contact.name = resolvedName;
+                storeDirty = true;
+              }
+              if (fetchedProfile?.avatarUrl && !contact.avatarUrl) {
+                contact.avatarUrl = fetchedProfile.avatarUrl;
+                storeDirty = true;
+              }
             }
 
             identity = upsertContactIdentity({
               tenantId,
               contactId: contact.id,
               platform: ev.platform,
-              externalId: senderExt,
-              displayName: ev.senderName || contact.name,
+              externalId: partnerExt,
+              displayName: resolvedName || contact.name,
+              username: fetchedProfile?.username,
+              avatarUrl: fetchedProfile?.avatarUrl || contact.avatarUrl,
               sourceAccountId: account.id,
               sourceAccountName: account.accountName,
               linkedBy: 'webhook',
             });
 
-            const providerConvId = `${ev.platform}:${account.providerAccountId}:${senderExt}`;
+            const providerConvId = `${ev.platform}:${account.providerAccountId}:${partnerExt}`;
             let conv = store.conversations.find(
               (c) =>
                 c.tenantId === tenantId &&
                 ((c.platform === ev.platform && c.providerConversationId === providerConvId) ||
-                  (c.externalChatId === providerConvId))
+                  c.externalChatId === providerConvId)
             );
             if (!conv) {
               conv = {
@@ -1174,56 +1391,83 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
               if (!conv.platform) conv.platform = ev.platform;
               if (!conv.providerAccountId) conv.providerAccountId = account.id;
               if (!conv.providerConversationId) conv.providerConversationId = providerConvId;
+              if (conv.subject === fallbackLabel && contact.name !== fallbackLabel) {
+                conv.subject = contact.name;
+              }
             }
 
             const msgId = `m_${crypto.randomBytes(6).toString('hex')}`;
-            const msgType = ev.mediaType || 'text';
-            const content = ev.text || '';
+            const safeMediaUrl = ev.mediaUrl && isValidPublicHttpsUrl(ev.mediaUrl) ? ev.mediaUrl : undefined;
+            const msgType = safeMediaUrl && ev.mediaType ? ev.mediaType : 'text';
+            const content = ev.text || (safeMediaUrl ? '' : ev.mediaType ? `[${ev.mediaType}]` : '');
+            const previewText = content || (ev.mediaType ? `[${ev.mediaType}]` : '');
+
             const message: Message = {
               id: msgId,
               tenantId,
               conversationId: conv.id,
-              externalMessageId: ev.providerEventId,
-              senderName: contact.name,
-              senderType: 'contact',
+              externalMessageId: rawMid || ev.providerEventId,
+              senderName: isEcho ? account.accountName : contact.name,
+              senderType: isEcho ? 'agent' : 'contact',
               messageType: msgType,
               content,
-              status: 'delivered',
+              media: safeMediaUrl
+                ? {
+                    id: `smed_${msgId}`,
+                    url: safeMediaUrl,
+                    mimeType: ev.mimeType || 'application/octet-stream',
+                    fileName: ev.fileName || `${ev.mediaType || 'attachment'}`,
+                    status: 'available',
+                  }
+                : undefined,
+              status: isEcho ? 'sent' : 'delivered',
+              sentAt: isEcho ? ev.timestamp : undefined,
               createdAt: ev.timestamp,
               platform: ev.platform,
             };
             store.messages.push(message);
-            conv.unreadCount = (conv.unreadCount || 0) + 1;
-            conv.lastMessagePreview = content.slice(0, 140);
+            if (!isEcho) {
+              conv.unreadCount = (conv.unreadCount || 0) + 1;
+            }
+            conv.lastMessagePreview = previewText.slice(0, 140);
             conv.lastMessageAt = ev.timestamp;
             contact.lastActivityAt = ev.timestamp;
             storeDirty = true;
 
-            setMessageSource({
+            const sourceMeta: MessageSourceMetadata = {
               tenantId,
               messageId: msgId,
               conversationId: conv.id,
               platform: ev.platform,
               providerAccountId: account.providerAccountId,
               providerConversationId: providerConvId,
-              providerMessageId: ev.providerEventId,
-              senderExternalId: senderExt,
-              senderName: contact.name,
+              providerMessageId: rawMid || ev.providerEventId,
+              senderExternalId: isEcho ? account.providerAccountId : partnerExt,
+              senderName: isEcho ? account.accountName : contact.name,
               sentAt: ev.timestamp,
               messageType: msgType,
-              direction: 'inbound',
-              mediaMetadata: ev.mediaUrl ? { mediaUrl: ev.mediaUrl, mediaType: ev.mediaType || null } : undefined,
-            });
+              direction: isEcho ? 'outbound' : 'inbound',
+              mediaMetadata: safeMediaUrl ? { mediaUrl: safeMediaUrl, mediaType: ev.mediaType || null } : undefined,
+            };
+            setMessageSource(sourceMeta);
 
             publishRealtimeEvent({
               tenantId,
               type: 'message.created',
-              payload: { conversationId: conv.id, messageId: msgId, platform: ev.platform },
+              payload: {
+                conversationId: conv.id,
+                conversationType: conv.type,
+                messageId: msgId,
+                platform: ev.platform,
+                message,
+                conversation: conv,
+                messageSource: sourceMeta,
+              },
             });
             publishRealtimeEvent({
               tenantId,
               type: 'conversation.updated',
-              payload: { conversationId: conv.id, platform: ev.platform },
+              payload: { conversationId: conv.id, platform: ev.platform, conversation: conv },
             });
           }
 
@@ -1626,15 +1870,25 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     const conv = store.conversations.find((c) => c.id === req.params.id && c.tenantId === tenantId);
     if (!conv) return res.status(404).json({ error: 'Conversation not found.' });
 
-    const { platform, accountId, content } = (req.body || {}) as {
+    const { platform, accountId, content, attachmentUrl, attachmentType } = (req.body || {}) as {
       platform?: string;
       accountId?: string;
       content?: string;
+      attachmentUrl?: string;
+      attachmentType?: MetaAttachmentType;
     };
     const normPlatform = String(platform || '').toLowerCase();
     const cleanContent = String(content || '').trim();
-    if (!cleanContent) {
-      return res.status(400).json({ error: 'Message content is required.' });
+    const cleanAttachmentUrl = String(attachmentUrl || '').trim();
+    const validAttTypes = new Set<MetaAttachmentType>(['image', 'video', 'audio', 'file']);
+    const normAttType: MetaAttachmentType | undefined =
+      attachmentType && validAttTypes.has(attachmentType) ? attachmentType : cleanAttachmentUrl ? 'image' : undefined;
+
+    if (!cleanContent && !cleanAttachmentUrl) {
+      return res.status(400).json({ error: 'Message content or an attachment URL is required.' });
+    }
+    if (cleanAttachmentUrl && !isValidPublicHttpsUrl(cleanAttachmentUrl)) {
+      return res.status(400).json({ error: 'attachmentUrl must be a valid public HTTP/HTTPS URL.' });
     }
     if (normPlatform === 'tiktok') {
       return res.status(400).json({
@@ -1677,14 +1931,23 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
 
     try {
       const token = decryptSocialToken(account.accessTokenEnc);
+      const attachment = cleanAttachmentUrl && normAttType ? { type: normAttType, url: cleanAttachmentUrl } : undefined;
       const sent =
         normPlatform === 'facebook'
-          ? await sendFacebookMessage(token, ident.externalId, cleanContent, fetchFn)
-          : await sendInstagramMessage(token, account.providerAccountId, ident.externalId, cleanContent, fetchFn);
+          ? await sendFacebookMessage(token, ident.externalId, cleanContent, fetchFn, attachment)
+          : await sendInstagramMessage(token, account.providerAccountId, ident.externalId, cleanContent, fetchFn, attachment);
 
       const now = new Date().toISOString();
       const msgId = `m_${crypto.randomBytes(6).toString('hex')}`;
       const externalMessageId = sent.messageId || `${normPlatform}_out_${msgId}`;
+      const msgType: Message['messageType'] =
+        normAttType === 'file' ? 'document' : normAttType || 'text';
+      const mimeMap: Record<MetaAttachmentType, string> = {
+        image: 'image/jpeg',
+        video: 'video/mp4',
+        audio: 'audio/mpeg',
+        file: 'application/octet-stream',
+      };
       const message: Message = {
         id: msgId,
         tenantId,
@@ -1693,15 +1956,24 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         senderId: auth.id,
         senderName: auth.name,
         senderType: 'agent',
-        messageType: 'text',
+        messageType: msgType,
         content: cleanContent,
+        media: attachment
+          ? {
+              id: `smed_${msgId}`,
+              url: attachment.url,
+              mimeType: mimeMap[attachment.type],
+              fileName: attachment.type === 'file' ? 'attachment' : `${attachment.type}`,
+              status: 'available',
+            }
+          : undefined,
         status: 'sent',
         sentAt: now,
         createdAt: now,
         platform: normPlatform,
       };
       store.messages.push(message);
-      conv.lastMessagePreview = cleanContent.slice(0, 140);
+      conv.lastMessagePreview = (cleanContent || `[${attachment?.type || 'attachment'}]`).slice(0, 140);
       conv.lastMessageAt = now;
       contact.lastActivityAt = now;
       storeSaver();
@@ -1717,25 +1989,34 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         senderExternalId: account.providerAccountId,
         senderName: auth.name,
         sentAt: now,
-        messageType: 'text',
+        messageType: msgType,
         direction: 'outbound',
+        mediaMetadata: attachment ? { mediaUrl: attachment.url, mediaType: msgType } : undefined,
       };
       setMessageSource(sourceMeta);
 
       publishRealtimeEvent({
         tenantId,
         type: 'message.created',
-        payload: { conversationId: conv.id, messageId: msgId, platform: normPlatform },
+        payload: {
+          conversationId: conv.id,
+          conversationType: conv.type,
+          messageId: msgId,
+          platform: normPlatform,
+          message,
+          conversation: conv,
+          messageSource: sourceMeta,
+        },
       });
       publishRealtimeEvent({
         tenantId,
         type: 'conversation.updated',
-        payload: { conversationId: conv.id, platform: normPlatform },
+        payload: { conversationId: conv.id, platform: normPlatform, conversation: conv },
       });
 
       res.status(201).json({ message, conversation: conv, messageSource: sourceMeta });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to send social message.';
+      const msg = formatMetaMessagingError(err, normPlatform);
       if (isTokenExpiredError(err)) {
         setSocialAccountStatus(account.id, 'needs_reauth', msg);
       }

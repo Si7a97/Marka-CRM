@@ -145,7 +145,7 @@ export async function verifyMetaTokenInfo(
 export async function subscribePageWebhooks(
   pageId: string,
   pageAccessToken: string,
-  fields: string[] = ['messages', 'messaging_postbacks', 'feed'],
+  fields: string[] = ['messages', 'messaging_postbacks', 'message_deliveries', 'message_reads', 'feed'],
   fetchFn: typeof fetch = fetch
 ): Promise<{ success: boolean }> {
   const url = graphUrl(`/${encodeURIComponent(pageId)}/subscribed_apps`, {
@@ -155,15 +155,95 @@ export async function subscribePageWebhooks(
   return metaFetchJson<{ success: boolean }>(url, { method: 'POST' }, fetchFn);
 }
 
+export interface MetaSenderProfile {
+  name?: string;
+  username?: string;
+  avatarUrl?: string;
+}
+
+/** Best-effort Graph API lookup for Messenger PSID or Instagram IGSID profile metadata. */
+export async function fetchMetaSenderProfile(
+  platform: 'facebook' | 'instagram',
+  senderExternalId: string,
+  pageAccessToken: string,
+  fetchFn: typeof fetch = fetch
+): Promise<MetaSenderProfile | null> {
+  if (!senderExternalId || !pageAccessToken) return null;
+  const fields =
+    platform === 'instagram'
+      ? 'name,username,profile_pic'
+      : 'first_name,last_name,name,profile_pic';
+  const url = graphUrl(`/${encodeURIComponent(senderExternalId)}`, {
+    fields,
+    access_token: pageAccessToken,
+  });
+  try {
+    const data = await metaFetchJson<{
+      name?: string;
+      first_name?: string;
+      last_name?: string;
+      username?: string;
+      profile_pic?: string;
+    }>(url, { method: 'GET' }, fetchFn);
+    const fullName =
+      data.name?.trim() ||
+      [data.first_name, data.last_name].filter(Boolean).join(' ').trim() ||
+      data.username?.trim();
+    if (!fullName && !data.username && !data.profile_pic) return null;
+    return {
+      name: fullName || undefined,
+      username: data.username?.trim() || undefined,
+      avatarUrl: data.profile_pic?.trim() || undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function formatMetaMessagingError(err: unknown, platform: 'facebook' | 'instagram'): string {
+  if (err instanceof MetaApiError) {
+    if (err.code === 190) {
+      return `${platform === 'instagram' ? 'Instagram' : 'Facebook'} authorization expired or was revoked. Reconnect this account in Social Media settings.`;
+    }
+    if (err.code === 10 || err.subcode === 2018278) {
+      return `Cannot send outside Meta's standard 24-hour messaging window until the customer sends a new message.`;
+    }
+    if (err.code === 551) {
+      return `This recipient is currently unavailable or cannot receive messages from this account.`;
+    }
+    if (err.code === 200 || err.code === 230 || err.status === 403) {
+      return `Missing required Meta messaging permission (${platform === 'instagram' ? 'instagram_manage_messages' : 'pages_messaging'}). Ensure App Review is approved and reconnect.`;
+    }
+    return err.message;
+  }
+  return err instanceof Error ? err.message : `Failed to send ${platform} message.`;
+}
+
 // ==================== MESSAGING (24-HOUR WINDOW) ====================
+
+export type MetaAttachmentType = 'image' | 'video' | 'audio' | 'file';
+
+export interface MetaOutboundAttachment {
+  type: MetaAttachmentType;
+  url: string;
+}
 
 export async function sendFacebookMessage(
   pageAccessToken: string,
   recipientPsid: string,
   text: string,
-  fetchFn: typeof fetch = fetch
+  fetchFn: typeof fetch = fetch,
+  attachment?: MetaOutboundAttachment
 ): Promise<{ recipientId?: string; messageId?: string }> {
   const url = graphUrl('/me/messages', { access_token: pageAccessToken });
+  const messagePayload = attachment
+    ? {
+        attachment: {
+          type: attachment.type,
+          payload: { url: attachment.url, is_reusable: true },
+        },
+      }
+    : { text };
   const data = await metaFetchJson<{ recipient_id?: string; message_id?: string }>(
     url,
     {
@@ -172,11 +252,27 @@ export async function sendFacebookMessage(
       body: JSON.stringify({
         recipient: { id: recipientPsid },
         messaging_type: 'RESPONSE',
-        message: { text },
+        message: messagePayload,
       }),
     },
     fetchFn
   );
+  // If both attachment and caption text are provided, follow up with the text message.
+  if (attachment && text.trim()) {
+    await metaFetchJson<{ recipient_id?: string; message_id?: string }>(
+      url,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          recipient: { id: recipientPsid },
+          messaging_type: 'RESPONSE',
+          message: { text: text.trim() },
+        }),
+      },
+      fetchFn
+    ).catch(() => undefined);
+  }
   return { recipientId: data.recipient_id, messageId: data.message_id };
 }
 
@@ -185,9 +281,18 @@ export async function sendInstagramMessage(
   igAccountId: string,
   recipientIgsid: string,
   text: string,
-  fetchFn: typeof fetch = fetch
+  fetchFn: typeof fetch = fetch,
+  attachment?: MetaOutboundAttachment
 ): Promise<{ recipientId?: string; messageId?: string }> {
   const url = graphUrl(`/${encodeURIComponent(igAccountId)}/messages`, { access_token: pageAccessToken });
+  const messagePayload = attachment
+    ? {
+        attachment: {
+          type: attachment.type,
+          payload: { url: attachment.url },
+        },
+      }
+    : { text };
   const data = await metaFetchJson<{ recipient_id?: string; message_id?: string }>(
     url,
     {
@@ -195,11 +300,25 @@ export async function sendInstagramMessage(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         recipient: { id: recipientIgsid },
-        message: { text },
+        message: messagePayload,
       }),
     },
     fetchFn
   );
+  if (attachment && text.trim()) {
+    await metaFetchJson<{ recipient_id?: string; message_id?: string }>(
+      url,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          recipient: { id: recipientIgsid },
+          message: { text: text.trim() },
+        }),
+      },
+      fetchFn
+    ).catch(() => undefined);
+  }
   return { recipientId: data.recipient_id, messageId: data.message_id };
 }
 
@@ -509,7 +628,7 @@ export function verifyMetaWebhookSignature(
 
 export interface ParsedMetaWebhookEvent {
   platform: 'facebook' | 'instagram';
-  kind: 'message' | 'comment' | 'change';
+  kind: 'message' | 'comment' | 'change' | 'delivery' | 'read' | 'postback';
   providerAccountId: string;
   providerEventId: string;
   senderExternalId?: string;
@@ -518,9 +637,13 @@ export interface ParsedMetaWebhookEvent {
   text?: string;
   mediaUrl?: string;
   mediaType?: 'image' | 'video' | 'audio' | 'document';
+  mimeType?: string;
+  fileName?: string;
   timestamp: string;
   isEcho?: boolean;
   rawField?: string;
+  mids?: string[];
+  watermark?: number;
 }
 
 export function parseMetaWebhookPayload(payload: unknown): ParsedMetaWebhookEvent[] {
@@ -538,7 +661,22 @@ export function parseMetaWebhookPayload(payload: unknown): ParsedMetaWebhookEven
           mid?: string;
           text?: string;
           is_echo?: boolean;
-          attachments?: Array<{ type?: string; payload?: { url?: string } }>;
+          attachments?: Array<{
+            type?: string;
+            payload?: { url?: string; title?: string };
+          }>;
+        };
+        postback?: {
+          mid?: string;
+          title?: string;
+          payload?: string;
+        };
+        delivery?: {
+          mids?: string[];
+          watermark?: number;
+        };
+        read?: {
+          watermark?: number;
         };
       }>;
       changes?: Array<{
@@ -570,17 +708,75 @@ export function parseMetaWebhookPayload(payload: unknown): ParsedMetaWebhookEven
 
     if (Array.isArray(entry.messaging)) {
       for (const m of entry.messaging) {
-        if (!m.message) continue;
         const senderId = m.sender?.id || '';
         const recipientId = m.recipient?.id || '';
         const ts = m.timestamp ? new Date(m.timestamp).toISOString() : new Date().toISOString();
+
+        if (m.delivery && (Array.isArray(m.delivery.mids) || typeof m.delivery.watermark === 'number')) {
+          const evKey = m.delivery.mids?.length
+            ? m.delivery.mids.join(',')
+            : String(m.delivery.watermark || m.timestamp || Date.now());
+          events.push({
+            platform,
+            kind: 'delivery',
+            providerAccountId: entryId,
+            providerEventId: `delivery:${senderId}:${evKey}`,
+            senderExternalId: senderId || undefined,
+            recipientExternalId: recipientId || undefined,
+            mids: Array.isArray(m.delivery.mids) ? m.delivery.mids.filter(Boolean) : undefined,
+            watermark: typeof m.delivery.watermark === 'number' ? m.delivery.watermark : undefined,
+            timestamp: ts,
+          });
+          continue;
+        }
+
+        if (m.read && typeof m.read.watermark === 'number') {
+          events.push({
+            platform,
+            kind: 'read',
+            providerAccountId: entryId,
+            providerEventId: `read:${senderId}:${m.read.watermark}`,
+            senderExternalId: senderId || undefined,
+            recipientExternalId: recipientId || undefined,
+            watermark: m.read.watermark,
+            timestamp: ts,
+          });
+          continue;
+        }
+
+        if (m.postback && (m.postback.title || m.postback.payload)) {
+          const pid = m.postback.mid || `${entryId}:${senderId}:${m.timestamp || Date.now()}`;
+          events.push({
+            platform,
+            kind: 'postback',
+            providerAccountId: entryId,
+            providerEventId: `postback:${pid}`,
+            senderExternalId: senderId || undefined,
+            recipientExternalId: recipientId || undefined,
+            text: m.postback.title || m.postback.payload || '',
+            timestamp: ts,
+          });
+          continue;
+        }
+
+        if (!m.message) continue;
         const mid = m.message.mid || `${entryId}:${senderId}:${m.timestamp || Date.now()}`;
         const firstAtt = m.message.attachments?.[0];
         let mediaType: ParsedMetaWebhookEvent['mediaType'];
-        if (firstAtt?.type === 'image') mediaType = 'image';
-        else if (firstAtt?.type === 'video') mediaType = 'video';
-        else if (firstAtt?.type === 'audio') mediaType = 'audio';
-        else if (firstAtt?.type === 'file') mediaType = 'document';
+        let mimeType: string | undefined;
+        if (firstAtt?.type === 'image') {
+          mediaType = 'image';
+          mimeType = 'image/jpeg';
+        } else if (firstAtt?.type === 'video') {
+          mediaType = 'video';
+          mimeType = 'video/mp4';
+        } else if (firstAtt?.type === 'audio') {
+          mediaType = 'audio';
+          mimeType = 'audio/mpeg';
+        } else if (firstAtt?.type === 'file') {
+          mediaType = 'document';
+          mimeType = 'application/octet-stream';
+        }
 
         events.push({
           platform,
@@ -589,9 +785,11 @@ export function parseMetaWebhookPayload(payload: unknown): ParsedMetaWebhookEven
           providerEventId: `msg:${mid}`,
           senderExternalId: senderId || undefined,
           recipientExternalId: recipientId || undefined,
-          text: m.message.text || (firstAtt ? `[${firstAtt.type || 'attachment'}]` : ''),
+          text: m.message.text || (firstAtt ? '' : ''),
           mediaUrl: firstAtt?.payload?.url,
           mediaType,
+          mimeType,
+          fileName: firstAtt?.payload?.title || undefined,
           timestamp: ts,
           isEcho: Boolean(m.message.is_echo),
         });

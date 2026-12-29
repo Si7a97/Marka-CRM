@@ -151,7 +151,7 @@ async function request<T>(
 ): Promise<T> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    'X-Requested-With': 'AutoRebh-SPA',
+    'X-Requested-With': 'Marka-SPA',
     ...((options.headers as Record<string, string> | undefined) || {}),
   };
   if (memoryAuthToken) {

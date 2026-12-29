@@ -79,7 +79,7 @@ function makeAgent(overrides: Partial<AIAgent> = {}): AIAgent {
   return {
     id: 'ai_1',
     tenantId: 't_test',
-    name: 'AutoRebh AI',
+    name: 'Marka AI',
     description: 'Sales bot',
     provider: 'Google Gemini',
     model: 'gemini-2.5-flash',

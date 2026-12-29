@@ -128,6 +128,7 @@ export function InboxPage({
   const [mode, setMode] = useState<ConversationType>(initialMode);
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<'all' | 'unread' | 'unassigned' | 'open'>('all');
+  const [channelFilter, setChannelFilter] = useState<'all' | CommunicationPlatform>('all');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [notes, setNotes] = useState<ConversationNote[]>([]);
@@ -148,6 +149,9 @@ export function InboxPage({
   const [selectedChannel, setSelectedChannel] = useState<{ platform: CommunicationPlatform; accountId?: string }>({
     platform: 'whatsapp',
   });
+  const [socialAttOpen, setSocialAttOpen] = useState(false);
+  const [socialAttUrl, setSocialAttUrl] = useState('');
+  const [socialAttType, setSocialAttType] = useState<'image' | 'video' | 'audio' | 'file'>('image');
   const [summaryData, setSummaryData] = useState<{
     summary: string;
     customerNeed: string;
@@ -214,6 +218,8 @@ export function InboxPage({
     setChannelOptions([]);
     setMessageSources({});
     setPendingMedia(null);
+    setSocialAttOpen(false);
+    setSocialAttUrl('');
     let active = true;
     socialApi
       .getConversationChannels(selectedId)
@@ -312,22 +318,44 @@ export function InboxPage({
     return conversations.filter((c) => c.type === mode);
   }, [conversations, mode]);
 
+  const channelCounts = useMemo(() => {
+    const counts: Record<CommunicationPlatform, number> = {
+      whatsapp: 0,
+      facebook: 0,
+      instagram: 0,
+      tiktok: 0,
+    };
+    for (const c of scoped) {
+      const contact = c.contactId ? contactsById.get(c.contactId) : undefined;
+      const platform: CommunicationPlatform =
+        c.type === 'group' ? 'whatsapp' : c.platform || contact?.primaryPlatform || 'whatsapp';
+      counts[platform] = (counts[platform] || 0) + 1;
+    }
+    return counts;
+  }, [scoped, contactsById]);
+
   const filtered = useMemo(() => {
     return scoped.filter((c) => {
       const q = search.trim().toLowerCase();
       const contact = c.contactId ? contactsById.get(c.contactId) : undefined;
+      const platform: CommunicationPlatform =
+        c.type === 'group' ? 'whatsapp' : c.platform || contact?.primaryPlatform || 'whatsapp';
+      if (channelFilter !== 'all' && platform !== channelFilter) return false;
       const matchQ =
         !q ||
         c.subject.toLowerCase().includes(q) ||
         c.lastMessagePreview.toLowerCase().includes(q) ||
-        (contact?.phone || '').toLowerCase().includes(q);
+        (contact?.phone || '').toLowerCase().includes(q) ||
+        (contact?.email || '').toLowerCase().includes(q) ||
+        (c.externalChatId || '').toLowerCase().includes(q) ||
+        platform.includes(q);
       if (!matchQ) return false;
       if (filter === 'unread') return c.unreadCount > 0;
       if (filter === 'unassigned') return !c.assignedUserId;
       if (filter === 'open') return c.status === 'open';
       return true;
     });
-  }, [scoped, search, filter, contactsById]);
+  }, [scoped, search, filter, channelFilter, contactsById]);
 
   useEffect(() => {
     if (initialConversationId) {
@@ -506,8 +534,12 @@ export function InboxPage({
       if (!msg || !convId || msg.tenantId !== tenantId) return;
 
       const isOpen = convId === selectedIdLiveRef.current;
+      const msgSource = payload.messageSource as MessageSourceMetadata | undefined;
       if (isOpen) {
         setMessages((prev) => upsertMessage(prev, msg));
+        if (msgSource && msg.id) {
+          setMessageSources((prev) => ({ ...prev, [msg.id]: msgSource }));
+        }
       }
       if (conv) {
         const preview = buildConversationPreviewPatch({
@@ -666,7 +698,11 @@ export function InboxPage({
     }
 
     const text = composer.trim();
-    if (!text) return;
+    const attUrl =
+      selectedChannel.platform === 'facebook' || selectedChannel.platform === 'instagram'
+        ? socialAttUrl.trim()
+        : '';
+    if (!text && !attUrl) return;
 
     // Explicit social channel routing (never silently falls back to WhatsApp or another platform)
     if (selectedChannel.platform !== 'whatsapp') {
@@ -679,17 +715,31 @@ export function InboxPage({
         );
         return;
       }
+      if (attUrl && !/^https:\/\/\S+$/i.test(attUrl)) {
+        onToast(
+          isAr
+            ? 'يجب أن يكون رابط المرفق رابط HTTPS عام وصالح.'
+            : 'Attachment URL must be a valid public HTTPS URL.',
+          'err'
+        );
+        return;
+      }
       setUploadingMedia(true);
       try {
         const res = await socialApi.sendSocialMessage(activeConv.id, {
           platform: selectedChannel.platform,
           accountId: selectedChannel.accountId,
-          content: text,
+          content: text || undefined,
+          ...(attUrl ? { attachmentUrl: attUrl, attachmentType: socialAttType } : {}),
         });
         setMessages((prev) => upsertMessage(prev, res.message));
         setMessageSources((prev) => ({ ...prev, [res.message.id]: res.messageSource }));
         onConversationsChange(res.conversation);
         setComposer('');
+        if (attUrl) {
+          setSocialAttUrl('');
+          setSocialAttOpen(false);
+        }
       } catch (err) {
         onToast(err instanceof Error ? err.message : 'Failed to send message on selected channel.', 'err');
       } finally {
@@ -980,6 +1030,51 @@ export function InboxPage({
               </button>
             ))}
           </div>
+
+          {/* Channel Filter Strip */}
+          {mode === 'private' && (
+            <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
+              {(
+                [
+                  { id: 'all', label: isAr ? 'الكل' : 'All', count: scoped.length },
+                  { id: 'whatsapp', label: 'WhatsApp', count: channelCounts.whatsapp },
+                  { id: 'facebook', label: 'Facebook', count: channelCounts.facebook },
+                  { id: 'instagram', label: 'Instagram', count: channelCounts.instagram },
+                  ...(channelCounts.tiktok > 0
+                    ? [{ id: 'tiktok' as const, label: 'TikTok', count: channelCounts.tiktok }]
+                    : []),
+                ] as Array<{ id: 'all' | CommunicationPlatform; label: string; count: number }>
+              ).map((ch) => {
+                const active = channelFilter === ch.id;
+                return (
+                  <button
+                    key={ch.id}
+                    type="button"
+                    onClick={() => setChannelFilter(ch.id)}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[10px] font-medium whitespace-nowrap cursor-pointer border transition-colors shrink-0"
+                    style={
+                      active
+                        ? {
+                            backgroundColor: 'var(--ar-primary-soft)',
+                            borderColor: 'var(--ar-primary)',
+                            color: 'var(--ar-primary-ink)',
+                          }
+                        : {
+                            backgroundColor: 'var(--ar-surface)',
+                            borderColor: 'var(--ar-border-subtle)',
+                            color: 'var(--ar-text-muted)',
+                          }
+                    }
+                  >
+                    <span>{ch.label}</span>
+                    {ch.count > 0 && (
+                      <span className="font-mono tabular-nums opacity-75">{ch.count}</span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         <div className="flex-1 overflow-y-auto divide-y" style={{ borderColor: 'var(--ar-border-subtle)' }}>
@@ -1106,15 +1201,26 @@ export function InboxPage({
                   <div className="text-[11px] truncate font-mono tabular-nums" dir="ltr" style={{ color: 'var(--ar-text-muted)', textAlign: isAr ? 'right' : 'left' }}>
                     {activeConv.type === 'group'
                       ? `${isAr ? 'مجموعة' : 'Group'} · ${activeConv.participantCount || 0} participants`
-                      : `${
-                          linkedContact?.phone
+                      : (() => {
+                          const convPlatform = activeConv.platform || linkedContact?.primaryPlatform || 'whatsapp';
+                          if (convPlatform !== 'whatsapp') {
+                            const platformLabel =
+                              convPlatform === 'facebook'
+                                ? 'Facebook Messenger'
+                                : convPlatform === 'instagram'
+                                  ? 'Instagram DM'
+                                  : 'TikTok';
+                            return `${platformLabel} · ${activeConv.status}`;
+                          }
+                          const contactLabel = linkedContact?.phone
                             ? linkedContact.phone
                             : linkedContact?.isLidOnly || activeConv.externalChatId?.endsWith('@lid')
                               ? isAr
                                 ? 'الرقم غير متاح'
                                 : 'Phone unavailable'
-                              : activeConv.externalChatId
-                        } · ${activeConv.status}`}
+                              : activeConv.externalChatId;
+                          return `${contactLabel} · ${activeConv.status}`;
+                        })()}
                   </div>
                 </div>
               </div>
@@ -1402,13 +1508,18 @@ export function InboxPage({
                                 isAr={isAr}
                               />
                             )}
-                            {msg.messageType === 'document' && (
-                              <a
-                                href={`${msg.media.url}?download=1`}
-                                download={msg.media.fileName || 'document'}
-                                className="flex items-center gap-2.5 px-3 py-2 rounded-lg border text-xs transition-opacity hover:opacity-85"
-                                style={{ backgroundColor: 'var(--ar-surface-muted)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
-                              >
+                            {msg.messageType === 'document' && (() => {
+                              const isExternalUrl =
+                                msg.media.url.startsWith('http://') || msg.media.url.startsWith('https://');
+                              return (
+                                <a
+                                  href={isExternalUrl ? msg.media.url : `${msg.media.url}?download=1`}
+                                  {...(isExternalUrl
+                                    ? { target: '_blank', rel: 'noreferrer' }
+                                    : { download: msg.media.fileName || 'document' })}
+                                  className="flex items-center gap-2.5 px-3 py-2 rounded-lg border text-xs transition-opacity hover:opacity-85"
+                                  style={{ backgroundColor: 'var(--ar-surface-muted)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+                                >
                                 <FileText className="w-4 h-4 shrink-0" style={{ color: 'var(--ar-primary-ink)' }} />
                                 <div className="min-w-0 flex-1">
                                   <div className="font-medium truncate">{msg.media.fileName || 'Document'}</div>
@@ -1424,8 +1535,9 @@ export function InboxPage({
                                   </div>
                                 </div>
                                 <Download className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--ar-text-muted)' }} />
-                              </a>
-                            )}
+                                </a>
+                              );
+                            })()}
                             {isOutbound &&
                               msg.media.processingState &&
                               (msg.media.processingState === 'pending_upload' ||
@@ -1711,6 +1823,45 @@ export function InboxPage({
                 </div>
               )}
 
+              {(selectedChannel.platform === 'facebook' || selectedChannel.platform === 'instagram') && socialAttOpen && (
+                <div
+                  className="mb-2.5 p-2.5 rounded-lg border flex flex-wrap sm:flex-nowrap items-center gap-2"
+                  style={{ backgroundColor: 'var(--ar-surface-muted)', borderColor: 'var(--ar-border)' }}
+                >
+                  <select
+                    value={socialAttType}
+                    onChange={(e) => setSocialAttType(e.target.value as 'image' | 'video' | 'audio' | 'file')}
+                    className="ar-input rounded-md px-2 py-1.5 text-xs shrink-0"
+                    aria-label="Attachment type"
+                  >
+                    <option value="image">{isAr ? 'صورة' : 'Image'}</option>
+                    <option value="video">{isAr ? 'فيديو' : 'Video'}</option>
+                    <option value="audio">{isAr ? 'صوت' : 'Audio'}</option>
+                    <option value="file">{isAr ? 'ملف' : 'File'}</option>
+                  </select>
+                  <input
+                    type="url"
+                    value={socialAttUrl}
+                    onChange={(e) => setSocialAttUrl(e.target.value)}
+                    placeholder={isAr ? 'رابط HTTPS عام للمرفق (https://...)' : 'Public HTTPS attachment URL (https://...)'}
+                    className="ar-input flex-1 min-w-[180px] rounded-md px-2.5 py-1.5 text-xs"
+                    dir="ltr"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSocialAttUrl('');
+                      setSocialAttOpen(false);
+                    }}
+                    className="p-1 rounded-md cursor-pointer hover:opacity-75"
+                    style={{ color: 'var(--ar-text-muted)' }}
+                    aria-label="Close attachment URL"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
+
               <div className="flex flex-wrap sm:flex-nowrap items-end gap-2">
                 {!voiceRecorderActive && (
                   <>
@@ -1721,6 +1872,22 @@ export function InboxPage({
                         title={isAr ? 'إرفاق صورة أو ملصق أو ملف أو فيديو أو صوت' : 'Attach image, sticker, video, audio, or document'}
                         className="ar-btn-secondary p-2.5 rounded-lg shrink-0 cursor-pointer"
                         aria-label="Attach file"
+                      >
+                        <Paperclip className="w-4 h-4" />
+                      </button>
+                    )}
+                    {(selectedChannel.platform === 'facebook' || selectedChannel.platform === 'instagram') && (
+                      <button
+                        type="button"
+                        onClick={() => setSocialAttOpen((v) => !v)}
+                        title={isAr ? 'إرفاق رابط وسائط HTTPS عام' : 'Attach public HTTPS media URL'}
+                        className="ar-btn-secondary p-2.5 rounded-lg shrink-0 cursor-pointer"
+                        style={
+                          socialAttOpen || socialAttUrl.trim()
+                            ? { backgroundColor: 'var(--ar-primary-soft)', color: 'var(--ar-primary-ink)' }
+                            : undefined
+                        }
+                        aria-label="Attach social media URL"
                       >
                         <Paperclip className="w-4 h-4" />
                       </button>
@@ -1782,7 +1949,11 @@ export function InboxPage({
                     />
                     <button
                       onClick={() => void handleSend()}
-                      disabled={uploadingMedia || selectedChannel.platform === 'tiktok' || (!composer.trim() && !pendingMedia)}
+                      disabled={
+                        uploadingMedia ||
+                        selectedChannel.platform === 'tiktok' ||
+                        (!composer.trim() && !pendingMedia && !socialAttUrl.trim())
+                      }
                       className="ar-btn-primary ms-auto sm:ms-0 px-4 py-2.5 rounded-lg text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
                     >
                       {uploadingMedia ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
@@ -1815,7 +1986,17 @@ export function InboxPage({
               <div dir="ltr" className="text-[10px] font-mono tabular-nums truncate" style={{ color: 'var(--ar-text-muted)', textAlign: isAr ? 'right' : 'left' }}>
                 {activeConv.type === 'group'
                   ? `${activeConv.participantCount || 0} members`
-                  : linkedContact?.phone || activeConv.externalChatId}
+                  : (() => {
+                      const convPlatform = activeConv.platform || linkedContact?.primaryPlatform || 'whatsapp';
+                      if (convPlatform !== 'whatsapp') {
+                        return convPlatform === 'facebook'
+                          ? 'Facebook Messenger'
+                          : convPlatform === 'instagram'
+                            ? 'Instagram DM'
+                            : 'TikTok';
+                      }
+                      return linkedContact?.phone || activeConv.externalChatId;
+                    })()}
               </div>
             </div>
             <div className="flex items-center gap-1.5 shrink-0">

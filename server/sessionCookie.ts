@@ -3,7 +3,7 @@ import type { Request, Response } from 'express';
 /**
  * Shared HTTPS detection, CHIPS-compatible session cookie serialization,
  * Express trust-proxy parsing, and CSP frame-ancestors helpers for embedding
- * AutoRebh inside GoHighLevel Marketplace Custom Pages.
+ * Marka CRM inside GoHighLevel Marketplace Custom Pages.
  */
 
 export const SESSION_COOKIE_NAME = 'ar_session';
@@ -53,7 +53,7 @@ export function isHttpsRequest(req: Pick<Request, 'secure'>): boolean {
 }
 
 /**
- * Builds the `Set-Cookie` header value for an AutoRebh session cookie.
+ * Builds the `Set-Cookie` header value for a Marka CRM session cookie.
  *
  * - HTTPS (including Cloud Run and GHL cross-site iframes):
  *   `HttpOnly; Path=/api/v1; Max-Age=<ttl>; SameSite=None; Secure; Partitioned`

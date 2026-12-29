@@ -21,7 +21,7 @@ import { setConversationAIStatus, type OutgoingDispatcher } from '../outgoingDis
 import type { AppStoreData, Conversation, GroupPolicy } from '../../src/types.ts';
 
 /**
- * GoHighLevel Native Workflows & AI Bridge for AutoRebh WhatsApp Groups.
+ * GoHighLevel Native Workflows & AI Bridge for Marka CRM WhatsApp Groups.
  *
  * Verified capabilities:
  *  - Native Marketplace Custom Triggers: GHL sends CREATED/UPDATED/DELETED
@@ -34,7 +34,7 @@ import type { AppStoreData, Conversation, GroupPolicy } from '../../src/types.ts
  *    location-scoped action tokens compatible with GHL's "Webhook" action.
  *  - GHL Conversation AI does NOT support external multi-participant WhatsApp
  *    group channels directly. Instead, workflows use GHL's native "GPT Powered
- *    by OpenAI" action triggered by AutoRebh group events, and return the
+ *    by OpenAI" action triggered by Marka CRM group events, and return the
  *    generated reply through `autorebh_reply_to_group` or `/api/v1/ghl/ai/reply`.
  *
  * WhatsApp groups are NEVER converted into fake contacts or native GHL Conversations.
@@ -72,7 +72,7 @@ export const GHL_WORKFLOW_TRIGGERS = [
   {
     key: 'autorebh_group_ai_reply_completed',
     name: 'AI Group Reply Completed',
-    description: 'Fires after AutoRebh or a GHL AI workflow finishes processing a WhatsApp group reply.',
+    description: 'Fires after Marka CRM or a GHL AI workflow finishes processing a WhatsApp group reply.',
     mode: 'native_custom_trigger_and_webhook',
     filters: ['groupId', 'groupName', 'aiStatus', 'senderName'],
   },
@@ -107,7 +107,7 @@ export const GHL_WORKFLOW_ACTIONS = [
   {
     key: 'autorebh_set_group_ai_enabled',
     name: 'Enable / Disable Group AI',
-    description: 'Turn AutoRebh AI replies on or off for a specific WhatsApp group.',
+    description: 'Turn Marka CRM AI replies on or off for a specific WhatsApp group.',
     fields: ['groupId', 'enabled'],
   },
   {
@@ -119,7 +119,7 @@ export const GHL_WORKFLOW_ACTIONS = [
   {
     key: 'autorebh_assign_group_ai_agent',
     name: 'Assign Group to an AI Agent',
-    description: 'Bind a specific WhatsApp group to an active AutoRebh AI Agent belonging to the same workspace.',
+    description: 'Bind a specific WhatsApp group to an active Marka CRM AI Agent belonging to the same workspace.',
     fields: ['groupId', 'agentId'],
   },
 ] as const;
@@ -137,7 +137,7 @@ export const GHL_AI_CAPABILITY_MATRIX = {
   nativeWorkflowActions: {
     status: 'supported_marketplace_module',
     mechanism: 'Modules → Workflows → Actions → POST /api/v1/ghl/workflows/actions/execute',
-    fallback: 'GHL Webhook action with location-scoped X-AutoRebh-Action-Token',
+    fallback: 'GHL Webhook action with location-scoped X-Marka-Action-Token',
   },
   conversationAiDirectGroups: {
     status: 'unsupported_by_ghl',
@@ -145,7 +145,7 @@ export const GHL_AI_CAPABILITY_MATRIX = {
   },
   workflowAiBridge: {
     status: 'supported_recommended',
-    mechanism: 'AutoRebh Group Trigger → GHL "GPT Powered by OpenAI" workflow action → AutoRebh "Reply to a Specific Group" / POST /api/v1/ghl/ai/reply',
+    mechanism: 'Marka CRM Group Trigger → GHL "GPT Powered by OpenAI" workflow action → Marka CRM "Reply to a Specific Group" / POST /api/v1/ghl/ai/reply',
   },
 } as const;
 
@@ -532,7 +532,7 @@ export function handleTriggerSubscriptionWebhook(payload: Record<string, unknown
     return { ok: false, status: 400, error: 'Missing triggerData.id, trigger key, or extras.locationId.' };
   }
   if (!VALID_TRIGGER_KEYS.has(triggerKey)) {
-    return { ok: false, status: 400, error: `Unknown AutoRebh trigger key: ${triggerKey}` };
+    return { ok: false, status: 400, error: `Unknown Marka CRM trigger key: ${triggerKey}` };
   }
   if (eventType === 'DELETED') {
     deleteTriggerSubscription(subscriptionId, locationId, triggerKey);
@@ -540,7 +540,7 @@ export function handleTriggerSubscriptionWebhook(payload: Record<string, unknown
   }
   const location = getLocation(locationId);
   if (!location || !location.tenantId || location.status === 'unlinked') {
-    return { ok: false, status: 422, error: 'GoHighLevel location is not linked to an AutoRebh workspace.' };
+    return { ok: false, status: 422, error: 'GoHighLevel location is not linked to a Marka CRM workspace.' };
   }
   const rawTargetUrl = String(triggerData.targetUrl || '').trim();
   const validUrl = validateGhlTargetUrl(rawTargetUrl);
@@ -868,7 +868,7 @@ export function executeGhlWorkflowAction(
   }
   const location = getLocation(locationId);
   if (!location || !location.tenantId || location.status === 'unlinked') {
-    return { ok: false, status: 403, error: 'GoHighLevel location is not linked to an AutoRebh workspace.' };
+    return { ok: false, status: 403, error: 'GoHighLevel location is not linked to a Marka CRM workspace.' };
   }
   const tenantId = location.tenantId;
 
@@ -1159,7 +1159,7 @@ export function executeGhlWorkflowAction(
       };
     }
 
-    return { ok: false, status: 400, error: `Unsupported AutoRebh workflow action key: ${actionKey || 'missing'}` };
+    return { ok: false, status: 400, error: `Unsupported Marka CRM workflow action key: ${actionKey || 'missing'}` };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Workflow action failed.';
     const isRateLimited = /rate limit/i.test(msg);

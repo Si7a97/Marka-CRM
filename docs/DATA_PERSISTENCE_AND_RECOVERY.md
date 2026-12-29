@@ -1,7 +1,7 @@
-# AutoRebh CRM — Cloud SQL PostgreSQL Persistence, Backup & Recovery Runbook
+# Marka CRM — Cloud SQL PostgreSQL Persistence, Backup & Recovery Runbook
 
 ## Architecture Summary
-AutoRebh CRM now stores **all persistent production data** in **Google Cloud SQL for PostgreSQL** (instance `ai-studio-33a1fb43`, project `glassy-wares-4lhpf`, region `europe-west2`) via Drizzle ORM (`src/db/schema.ts`, `src/db/index.ts`, `server/postgresStore.ts`).
+Marka CRM now stores **all persistent production data** in **Google Cloud SQL for PostgreSQL** (instance `ai-studio-33a1fb43`, project `glassy-wares-4lhpf`, region `europe-west2`) via Drizzle ORM (`src/db/schema.ts`, `src/db/index.ts`, `server/postgresStore.ts`).
 
 - **Container-Replacement Safe**: Creating a new Cloud Run revision, restarting the container, or scaling horizontally never resets or loses customer data, users, passwords, sessions, media blobs, or encrypted WhatsApp sessions.
 - **No Silent JSON Fallback in Production**: When `NODE_ENV=production` or `STORAGE_BACKEND=postgres`, missing/unreachable Cloud SQL causes startup to **fail closed** with a clear diagnostic. API requests return `503` (except `/api/v1/health`) until PostgreSQL hydration completes.

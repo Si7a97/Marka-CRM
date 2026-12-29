@@ -157,7 +157,7 @@ async function startTestServer(store: AppStoreData, mediaDir: string) {
   };
 }
 
-console.log('\n=== AutoRebh CRM — Production Upgrade & Data Integrity Tests ===\n');
+console.log('\n=== Marka CRM — Production Upgrade & Data Integrity Tests ===\n');
 
 // ---------- 1. Data Persistence, Migrations & Backups ----------
 await test('1. Atomic write, checksum verification, idempotent migration & backup/restore survive simulated restart', () => {
@@ -182,7 +182,7 @@ await test('1. Atomic write, checksum verification, idempotent migration & backu
       id: 'snp_persist_1',
       tenantId: tenant.id,
       title: 'Greeting',
-      content: 'مرحباً بك في AutoRebh CRM',
+      content: 'مرحباً بك في Marka CRM',
       createdByUserId: store.authUsers![0].id,
       createdByName: 'Root Owner',
       createdAt: new Date().toISOString(),
@@ -227,7 +227,7 @@ await test('1. Atomic write, checksum verification, idempotent migration & backu
     // Restore from verified backup
     const restored = restoreStoreFromBackup(preMigBkp.id, null, paths);
     assert.equal(restored.restored.authUsers![0].email, 'root@example.com');
-    assert.equal(restored.restored.snippets![0].content, 'مرحباً بك في AutoRebh CRM');
+    assert.equal(restored.restored.snippets![0].content, 'مرحباً بك في Marka CRM');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

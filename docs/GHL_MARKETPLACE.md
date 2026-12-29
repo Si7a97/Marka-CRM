@@ -1,6 +1,6 @@
 # GoHighLevel Marketplace Integration — WhatsApp Group Inbox
 
-This document describes the AutoRebh ↔ GoHighLevel (HighLevel) Marketplace integration
+This document describes the Marka CRM ↔ GoHighLevel (HighLevel) Marketplace integration
 implemented in `server/ghl/` and `src/pages/GhlGroupInboxPage.tsx`.
 
 ## 1. Verified HighLevel API capabilities
@@ -16,7 +16,7 @@ features are invented.
 | Scopes | `conversations/message.write`, `conversations.readonly`, `contacts.readonly`, `contacts.write`, `locations.readonly` | `ghlConfig.GHL_SCOPES` |
 | Add inbound message | `POST /conversations/messages/inbound` — scope `conversations/message.write`; body `type` (`Custom` for custom providers), `conversationProviderId` (required for `Custom`), `contactId` **or** `conversationId`, `message`, `direction`, `date`, `altId`, `attachments` | `ghlSync.syncMessageToGhlNative` (1:1 only) |
 | Update message status | `PUT /conversations/messages/{messageId}/status` — scope `conversations/message.write`; body `{ status }` | `ghlClient.updateMessageStatus` |
-| Send outbound message | `POST /conversations/messages` — requires `contactId`; `conversationProviderId` required for `Custom` | Outbound goes the other way: HighLevel calls our Conversation Provider delivery URL, and we enqueue through the existing AutoRebh `outgoingDispatcher` |
+| Send outbound message | `POST /conversations/messages` — requires `contactId`; `conversationProviderId` required for `Custom` | Outbound goes the other way: HighLevel calls our Conversation Provider delivery URL, and we enqueue through the existing Marka CRM `outgoingDispatcher` |
 | Contacts | `GET /contacts/?locationId=&query=`, `GET /contacts/{id}`, `POST /contacts/` (`locationId` required with `2021-07-28` tokens) | Participant → contact mapping |
 
 ### Native group conversations are NOT supported by HighLevel
@@ -28,7 +28,7 @@ there is no group id, participant list, or group-sender field. Therefore:
 - Native Conversation Provider sync is limited to **1:1 WhatsApp conversations** that
   have an explicit participant → GHL contact mapping.
 - WhatsApp **groups** are served by the **embedded Marketplace Custom Page**
-  (`/ghl?location_id={{location.id}}`), which uses AutoRebh's own WhatsApp/Baileys,
+  (`/ghl?location_id={{location.id}}`), which uses Marka CRM's own WhatsApp/Baileys,
   persistence, realtime, AI and permission systems.
 - Group JIDs (`...@g.us`) are refused as contact targets, and WhatsApp LID identifiers
   (`...@lid`) are never converted into phone numbers.
@@ -44,7 +44,7 @@ there is no group id, participant list, or group-sender field. Therefore:
 | `server/ghl/ghlRoutes.ts` | OAuth + location linking + Group Inbox API + participant mapping + sync + webhooks |
 | `server/ghl/ghlWebhooks.ts` | Ed25519/RSA signature verification (multi-key rotation), app lifecycle (`INSTALL`/`UNINSTALL`), provider outbound payload parsing |
 | `server/ghl/ghlSync.ts` | 1:1 native conversation sync + explicit refusal of groups |
-| `src/lib/ghlApi.ts` | Typed browser client (same-origin AutoRebh session only) |
+| `src/lib/ghlApi.ts` | Typed browser client (same-origin Marka CRM session only) |
 | `src/pages/GhlGroupInboxPage.tsx` | Embedded Group Inbox UI (groups, thread, participants/mapping, AI & handover) |
 | `tests/ghl-integration.test.ts` | 18 tests: OAuth/state/tokens, direct install, linking, webhooks, sync, tenant isolation |
 
@@ -80,7 +80,7 @@ See `docs/GHL_GO_LIVE_CHECKLIST.md` for the operational go-live checklist.
 |---|---|---|
 | GET | `/api/v1/ghl/status` | authenticated |
 | GET | `/api/v1/ghl/oauth/authorize-url` | `settings:manage` |
-| GET | `/api/v1/ghl/oauth/callback` | signed OAuth state, or an active AutoRebh `settings:manage` session for direct Marketplace installs (no `state`) |
+| GET | `/api/v1/ghl/oauth/callback` | signed OAuth state, or an active Marka CRM `settings:manage` session for direct Marketplace installs (no `state`) |
 | POST | `/api/v1/ghl/locations/:locationId/link` | `settings:manage` |
 | POST | `/api/v1/ghl/locations/:locationId/unlink` | `settings:manage` |
 | POST | `/api/v1/ghl/locations/:locationId/refresh` | `settings:manage` |
@@ -93,7 +93,7 @@ See `docs/GHL_GO_LIVE_CHECKLIST.md` for the operational go-live checklist.
 | POST | `/api/v1/ghl/webhooks/app` | signature verified |
 | POST | `/api/v1/ghl/webhooks/conversation-provider` | signature verified |
 
-The embedded Group Inbox reads/sends through the existing AutoRebh routes
+The embedded Group Inbox reads/sends through the existing Marka CRM routes
 (`GET /conversations/:id/messages`, `POST /conversations/:id/messages`,
 `POST /conversations/:id/media`, `GET /conversations/:id/read`,
 `PATCH /conversations/:id`) and receives updates over the existing realtime SSE stream.
@@ -104,7 +104,7 @@ The embedded Group Inbox reads/sends through the existing AutoRebh routes
   A direct Marketplace install (no `state`) is accepted only with an active
   `settings:manage` session and links to that session's tenant.
 - Tokens are stored only as AES-256-GCM envelopes and never returned by any API.
-- A GHL location links to exactly one AutoRebh tenant; cross-tenant linking is
+- A GHL location links to exactly one Marka CRM tenant; cross-tenant linking is
   rejected (409) before stored tokens are overwritten.
 - The embedded page identifies the location from `location_id`; an unlinked or
   another tenant's location is never silently substituted. Group APIs reject an
@@ -140,7 +140,7 @@ Requires Marketplace **Modules → Workflows → Triggers** and the `workflows.r
 Supported server-side filters: `groupId`, `groupName`, `senderName`, `senderJid`, `messageText`, `messageType`, `keyword`, `aiStatus`.
 
 ### Native Marketplace Custom Actions (`POST /api/v1/ghl/workflows/actions/execute`)
-Supports both Ed25519-signed Marketplace Custom Actions and standard GHL **Webhook** actions authorized via per-location `X-AutoRebh-Action-Token`:
+Supports both Ed25519-signed Marketplace Custom Actions and standard GHL **Webhook** actions authorized via per-location `X-Marka-Action-Token` (legacy `X-AutoRebh-Action-Token` also accepted):
 - `autorebh_send_group_message`
 - `autorebh_reply_to_group`
 - `autorebh_send_to_selected_groups` (max 25 groups per step)
@@ -150,6 +150,6 @@ Supports both Ed25519-signed Marketplace Custom Actions and standard GHL **Webho
 
 ### GHL AI Integration (Honest Architecture)
 - **Unsupported by GHL:** GHL Conversation AI does not accept external multi-participant WhatsApp group channels.
-- **Supported Bridge:** AutoRebh Group Trigger (or signed Outbound Webhook → GHL **Inbound Webhook**) → GHL **"GPT Powered by OpenAI"** action (receives `groupName`, `senderName`, `messageText`, `groupContext`) → **Reply to a Specific Group** (`POST /api/v1/ghl/ai/reply`).
+- **Supported Bridge:** Marka CRM Group Trigger (or signed Outbound Webhook → GHL **Inbound Webhook**) → GHL **"GPT Powered by OpenAI"** action (receives `groupName`, `senderName`, `messageText`, `groupContext`) → **Reply to a Specific Group** (`POST /api/v1/ghl/ai/reply`).
 
 

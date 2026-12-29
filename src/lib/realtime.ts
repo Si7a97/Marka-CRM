@@ -90,7 +90,7 @@ async function pollOnce(): Promise<void> {
   pollingInFlight = true;
   try {
     const token = getAuthToken();
-    const headers: Record<string, string> = { 'X-Requested-With': 'AutoRebh-SPA' };
+    const headers: Record<string, string> = { 'X-Requested-With': 'Marka-SPA' };
     if (token) headers.Authorization = `Bearer ${token}`;
     const res = await fetch(`/api/v1/realtime/events?since=${lastSeq}`, {
       credentials: 'same-origin',

@@ -786,7 +786,7 @@ async function runGeminiCompletion(
   const ai = new GoogleGenAI({
     apiKey: creds.apiKey,
     httpOptions: {
-      headers: { 'User-Agent': 'autorebh-crm' },
+      headers: { 'User-Agent': 'marka-crm' },
       timeout: req.timeoutMs || 45_000,
     },
   });

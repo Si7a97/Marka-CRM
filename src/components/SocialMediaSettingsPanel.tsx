@@ -172,7 +172,7 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
     }
   };
 
-  const handleAccountAction = async (account: SocialAccountPublic, action: 'refresh' | 'sync' | 'disconnect') => {
+  const handleAccountAction = async (account: SocialAccountPublic, action: 'refresh' | 'sync' | 'subscribe' | 'disconnect') => {
     setBusyAccountId(account.id);
     try {
       if (action === 'refresh') {
@@ -181,6 +181,18 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
       } else if (action === 'sync') {
         await socialApi.syncAccount(account.id);
         onToast(isAr ? 'تمت مزامنة الحساب.' : 'Account synced.');
+      } else if (action === 'subscribe') {
+        const res = await socialApi.subscribeAccountWebhooks(account.id);
+        onToast(
+          res.subscribed
+            ? isAr
+              ? 'تم تفعيل اشتراك Webhook للصفحة بنجاح.'
+              : 'Page webhook subscription confirmed.'
+            : isAr
+              ? 'لم يؤكد Meta تفعيل الاشتراك.'
+              : 'Meta did not confirm webhook subscription.',
+          res.subscribed ? 'ok' : 'err'
+        );
       } else {
         await socialApi.disconnectAccount(account.id);
         if (selectedAccountId === account.id) setSelectedAccountId(null);
@@ -315,8 +327,132 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
     return { label: isAr ? 'غير متصل' : 'Disconnected', color: 'var(--ar-text-muted)', bg: 'var(--ar-surface-muted)', Icon: Unlink };
   };
 
+  const getExpiryNotice = (tokenExpiresAt?: string) => {
+    if (!tokenExpiresAt) return null;
+    const ms = new Date(tokenExpiresAt).getTime();
+    if (!Number.isFinite(ms)) return null;
+    const daysLeft = Math.ceil((ms - Date.now()) / 86_400_000);
+    if (daysLeft <= 0) {
+      return {
+        tone: 'danger' as const,
+        text: isAr ? 'انتهت صلاحية الرمز — يتطلب إعادة الربط' : 'Token expired — reconnect required',
+      };
+    }
+    if (daysLeft <= 7) {
+      return {
+        tone: 'warning' as const,
+        text: isAr ? `تنتهي صلاحية الرمز خلال ${daysLeft} يوم` : `Token expires in ${daysLeft} day${daysLeft === 1 ? '' : 's'}`,
+      };
+    }
+    return null;
+  };
+
   return (
     <div className="space-y-4">
+      {/* 3-Platform Connection Overview Cards */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+        {PLATFORM_ORDER.map((p) => {
+          const info = overview.platforms.find((x) => x.platform === p)!;
+          const accs = overview.accounts.filter((a) => a.platform === p);
+          const connectedCount = accs.filter((a) => a.status === 'connected').length;
+          const needsReauthCount = accs.filter((a) => a.status === 'needs_reauth' || a.status === 'error').length;
+          const isSelected = activePlatform === p && subView === 'overview';
+          const canConnect = overview.canManage && info.configured && overview.encryptionConfigured && connecting !== p;
+          return (
+            <div
+              key={p}
+              onClick={() => {
+                setActivePlatform(p);
+                setSubView('overview');
+                setSelectedAccountId(null);
+                setPosts([]);
+                setInsights([]);
+                setComments([]);
+              }}
+              className="ar-surface rounded-xl p-4 space-y-3 cursor-pointer transition-colors"
+              style={isSelected ? { borderColor: 'var(--ar-primary)', boxShadow: '0 0 0 1px var(--ar-primary)' } : undefined}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span
+                    className="inline-flex items-center justify-center w-9 h-9 rounded-lg text-white shrink-0"
+                    style={{ backgroundColor: PLATFORM_ACCENT[p] }}
+                  >
+                    <PlatformIcon platform={p} className="w-4 h-4" />
+                  </span>
+                  <div className="min-w-0">
+                    <div className="text-sm font-bold truncate" style={{ color: 'var(--ar-text)' }}>
+                      {info.label}
+                    </div>
+                    <div className="text-[11px] font-medium mt-0.5" style={{
+                      color:
+                        needsReauthCount > 0
+                          ? 'var(--ar-warning)'
+                          : connectedCount > 0
+                            ? 'var(--ar-success)'
+                            : info.configured
+                              ? 'var(--ar-text-muted)'
+                              : 'var(--ar-warning)',
+                    }}>
+                      {needsReauthCount > 0
+                        ? isAr ? `${needsReauthCount} يتطلب إعادة ربط` : `${needsReauthCount} needs re-auth`
+                        : connectedCount > 0
+                          ? isAr ? `${connectedCount} متصل` : `${connectedCount} connected`
+                          : info.configured
+                            ? isAr ? 'جاهز للربط' : 'Ready to connect'
+                            : isAr ? 'مفاتيح API ناقصة' : 'Config required'}
+                    </div>
+                  </div>
+                </div>
+                <span
+                  className="text-[10px] font-semibold px-1.5 py-0.5 rounded shrink-0"
+                  style={{
+                    backgroundColor: info.capabilities.directMessages ? 'var(--ar-success-soft)' : 'var(--ar-surface-muted)',
+                    color: info.capabilities.directMessages ? 'var(--ar-success)' : 'var(--ar-text-muted)',
+                  }}
+                >
+                  {info.capabilities.directMessages
+                    ? isAr ? 'رسائل مباشرة' : 'DM Ready'
+                    : isAr ? 'بدون DM رسمي' : 'No DM API'}
+                </span>
+              </div>
+
+              <div className="text-[11px] leading-relaxed line-clamp-2" style={{ color: 'var(--ar-text-secondary)' }}>
+                {p === 'facebook'
+                  ? isAr ? 'صفحات فيسبوك ورسائل Messenger وتعليقات الصفحة.' : 'Facebook Pages, Messenger DMs, comments, and webhooks.'
+                  : p === 'instagram'
+                    ? isAr ? 'حسابات إنستغرام الاحترافية المرتبطة بصفحة فيسبوك.' : 'Instagram Professional DMs, media publishing, and comments.'
+                    : isAr ? 'ربط الحساب الرسمي وعرض الملف والفيديوهات فقط (لا يتوفر API للرسائل).' : 'Official Login Kit & video data only (no DM API exposed).'}
+              </div>
+
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={!canConnect}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void handleConnect(p);
+                  }}
+                  className="ar-btn-primary px-3 py-1.5 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  {connecting === p ? <Loader2 className="w-3 h-3 animate-spin" /> : <ExternalLink className="w-3 h-3" />}
+                  <span>
+                    {needsReauthCount > 0
+                      ? isAr ? 'إعادة الربط' : 'Reconnect'
+                      : connectedCount > 0
+                        ? isAr ? 'إضافة حساب' : 'Add Account'
+                        : isAr ? 'ربط الآن' : 'Connect'}
+                  </span>
+                </button>
+                <span className="text-[10px] font-medium" style={{ color: isSelected ? 'var(--ar-primary-ink)' : 'var(--ar-text-muted)' }}>
+                  {isSelected ? (isAr ? 'مُحدد' : 'Viewing') : isAr ? 'إدارة' : 'Manage'}
+                </span>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
       {/* Header bar with platform tabs & log switcher */}
       <div className="ar-surface rounded-xl p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1.5">
@@ -600,7 +736,52 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
                           </div>
                           <div className="text-[11px] font-mono truncate mt-0.5" style={{ color: 'var(--ar-text-muted)' }}>
                             {acc.username ? `@${acc.username} · ` : ''}ID: {acc.providerAccountId}
+                            {acc.providerIdentifiers?.linkedPageName ? ` · Page: ${acc.providerIdentifiers.linkedPageName}` : ''}
                             {acc.lastSyncAt ? ` · ${formatDate(acc.lastSyncAt, isAr)}` : ''}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5 mt-1.5 text-[10px]">
+                            {acc.platform !== 'tiktok' && (
+                              <span
+                                className="px-1.5 py-0.5 rounded font-medium"
+                                style={{
+                                  backgroundColor:
+                                    acc.providerIdentifiers?.webhookSubscribed === 'true'
+                                      ? 'var(--ar-success-soft)'
+                                      : 'var(--ar-surface-muted)',
+                                  color:
+                                    acc.providerIdentifiers?.webhookSubscribed === 'true'
+                                      ? 'var(--ar-success)'
+                                      : 'var(--ar-text-muted)',
+                                }}
+                              >
+                                {acc.providerIdentifiers?.webhookSubscribed === 'true'
+                                  ? isAr ? 'Webhook مُفعّل' : 'Webhook Subscribed'
+                                  : isAr ? 'Webhook غير مؤكد' : 'Webhook Pending'}
+                              </span>
+                            )}
+                            <span
+                              className="px-1.5 py-0.5 rounded font-medium"
+                              style={{ backgroundColor: 'var(--ar-surface-muted)', color: 'var(--ar-text-secondary)' }}
+                            >
+                              {isAr
+                                ? `الصلاحيات: ${acc.permissions.filter((p) => p.granted).length}/${acc.permissions.length}`
+                                : `Scopes: ${acc.permissions.filter((p) => p.granted).length}/${acc.permissions.length}`}
+                            </span>
+                            {(() => {
+                              const expNotice = getExpiryNotice(acc.tokenExpiresAt);
+                              if (!expNotice) return null;
+                              return (
+                                <span
+                                  className="px-1.5 py-0.5 rounded font-medium"
+                                  style={{
+                                    backgroundColor: expNotice.tone === 'danger' ? 'var(--ar-danger-soft)' : 'var(--ar-warning-soft)',
+                                    color: expNotice.tone === 'danger' ? 'var(--ar-danger)' : 'var(--ar-warning)',
+                                  }}
+                                >
+                                  {expNotice.text}
+                                </span>
+                              );
+                            })()}
                           </div>
                           {acc.lastError && (
                             <div className="text-[11px] mt-1" style={{ color: 'var(--ar-danger)' }}>
@@ -631,6 +812,26 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
                         </button>
                         {overview.canManage && (
                           <>
+                            {acc.platform !== 'tiktok' && acc.status === 'connected' && (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleAccountAction(acc, 'subscribe')}
+                                className="ar-btn-secondary px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer"
+                              >
+                                {isAr ? 'تفعيل Webhook' : 'Subscribe Webhook'}
+                              </button>
+                            )}
+                            {acc.status === 'needs_reauth' && (
+                              <button
+                                type="button"
+                                disabled={connecting === acc.platform}
+                                onClick={() => void handleConnect(acc.platform)}
+                                className="ar-btn-primary px-2.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
+                              >
+                                {isAr ? 'إعادة الربط' : 'Reconnect'}
+                              </button>
+                            )}
                             <button
                               type="button"
                               disabled={isBusy}
