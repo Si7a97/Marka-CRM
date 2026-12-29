@@ -16,8 +16,10 @@ import type {
   SocialPlatformInfo,
 } from '../../src/types.ts';
 import {
+  evaluateOptionalScopeFallback,
   INSTAGRAM_LOGIN_CAPABILITIES,
   INSTAGRAM_LOGIN_SCOPES,
+  OAUTH_SCOPE_CONFIGS,
   PLATFORM_DESCRIPTIONS,
   PLATFORM_LABELS,
   SOCIAL_CAPABILITIES,
@@ -324,6 +326,17 @@ function isTokenExpiredError(err: unknown): boolean {
   return false;
 }
 
+function isMetaPermissionError(err: unknown): boolean {
+  if (!(err instanceof MetaApiError)) return false;
+  return (
+    err.code === 10 ||
+    err.code === 200 ||
+    err.code === 230 ||
+    err.status === 403 ||
+    /permission|requires|not authorized|capability/i.test(err.message)
+  );
+}
+
 export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void {
   const { authService, storeGetter, storeSaver, auditLogger } = deps;
   const fetchFn = deps.fetchFn ?? fetch;
@@ -375,6 +388,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       instagramLoginScopes: typeof INSTAGRAM_LOGIN_SCOPES;
       instagramLoginCapabilities: typeof INSTAGRAM_LOGIN_CAPABILITIES;
       instagramLoginWebhookConfigured: boolean;
+      scopeConfigs: typeof OAUTH_SCOPE_CONFIGS;
     } = {
       platforms: getPlatformInfoList(),
       accounts: listSocialAccounts(auth.tenantId).map(toFreshPublicAccount),
@@ -404,6 +418,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       instagramLoginWebhookConfigured: Boolean(
         (igLoginCfg.appSecret || metaCfg.appSecret) && igLoginCfg.webhookVerifyToken
       ),
+      scopeConfigs: OAUTH_SCOPE_CONFIGS,
     };
     res.json(payload);
   });
@@ -442,11 +457,13 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
 
     const auth = req.auth!;
     const includeOptional = req.query.minimal !== 'true';
+    const scopeTier = includeOptional ? 'full' : 'required_only';
     const { state, nonce, codeChallenge } = createSocialOAuthState({
       tenantId: auth.tenantId,
       userId: auth.id,
       userName: auth.name,
       platform: flow,
+      scopeTier,
       usePkce: flow === 'tiktok',
     });
 
@@ -467,6 +484,8 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       flow,
       url: built.url,
       redirectUri: built.redirectUri,
+      scopeTier: built.scopeTier,
+      requestedScopes: built.scopes,
     });
   };
 
@@ -490,7 +509,47 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     clearNonceCookie(res);
 
     const providerError = String(req.query.error_description || req.query.error || '').trim();
+    const stateParam = typeof req.query.state === 'string' ? req.query.state : undefined;
+    const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
+
+    const verified = consumeSocialOAuthState(stateParam, flow, cookieNonce);
+
     if (providerError) {
+      // Single-shot safe fallback: only if CSRF/state passed, this was a 'full' request,
+      // and Meta reported Invalid Scopes strictly for optional (non-required) scopes.
+      if (
+        verified.ok &&
+        verified.payload.scopeTier !== 'required_only' &&
+        (flow === 'facebook' || flow === 'instagram' || flow === 'instagram_login')
+      ) {
+        const fallback = evaluateOptionalScopeFallback(flow, providerError);
+        if (fallback.shouldFallback) {
+          const retryState = createSocialOAuthState({
+            tenantId: verified.payload.tenantId,
+            userId: verified.payload.userId,
+            userName: verified.payload.userName,
+            platform: flow,
+            scopeTier: 'required_only',
+            usePkce: false,
+          });
+          const retryBuilt =
+            flow === 'instagram_login'
+              ? buildInstagramLoginAuthorizeUrl(retryState.state, false)
+              : buildMetaAuthorizeUrl(flow, retryState.state, false);
+          if (retryBuilt.ok) {
+            setNonceCookie(res, retryState.nonce);
+            pushSyncLog({
+              tenantId: verified.payload.tenantId,
+              platform,
+              action: 'oauth_scope_fallback',
+              status: 'skipped',
+              message: `Optional scope(s) rejected for ${flow}${fallback.offendingScopes.length > 0 ? ` (${fallback.offendingScopes.join(', ')})` : ''}. Retried once with required scopes only (${retryBuilt.scopes.join(', ')}).`,
+            });
+            return res.redirect(302, retryBuilt.url);
+          }
+        }
+      }
+
       return res.status(400).type('html').send(
         renderSocialOAuthCallbackHtml({
           ok: false,
@@ -500,10 +559,6 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       );
     }
 
-    const stateParam = typeof req.query.state === 'string' ? req.query.state : undefined;
-    const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
-
-    const verified = consumeSocialOAuthState(stateParam, flow, cookieNonce);
     if (!verified.ok) {
       return res.status(400).type('html').send(
         renderSocialOAuthCallbackHtml({
@@ -1722,6 +1777,21 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       const metrics = await getMetaInsights(account.providerAccountId, token, account.platform, fetchFn);
       return res.json({ platform: account.platform, metrics });
     } catch (err) {
+      if (isMetaPermissionError(err)) {
+        const requiredScope = isInstagramLoginAccount(account)
+          ? 'instagram_business_manage_insights'
+          : account.platform === 'instagram'
+            ? 'instagram_manage_insights'
+            : 'read_insights';
+        const note = isInstagramLoginAccount(account)
+          ? 'This optional permission was not granted during Instagram Login. Reconnect after enabling it in Meta App Dashboard if you need insights.'
+          : `${requiredScope} is currently excluded from OAuth requests because Meta rejected it as Invalid Scopes for this app configuration.`;
+        return res.status(403).json({
+          error: `Insights unavailable: missing optional permission "${requiredScope}". ${note}`,
+          permissionRequired: true,
+          requiredScope,
+        });
+      }
       return res.status(mapProviderErrorStatus(err)).json({
         error: err instanceof Error ? err.message : 'Failed to load insights.',
       });
@@ -1751,6 +1821,22 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         : await listMetaComments(objectId, token, account.platform, 25, fetchFn);
       return res.json({ platform: account.platform, comments });
     } catch (err) {
+      if (isMetaPermissionError(err)) {
+        const requiredScope = isInstagramLoginAccount(account)
+          ? 'instagram_business_manage_comments'
+          : account.platform === 'instagram'
+            ? 'instagram_manage_comments'
+            : 'pages_manage_engagement';
+        const extra =
+          account.platform === 'facebook' && !isInstagramLoginAccount(account)
+            ? ' (Note: pages_read_user_content is excluded because Meta rejected it as Invalid Scopes; only reads covered by pages_read_engagement are available.)'
+            : '';
+        return res.status(403).json({
+          error: `Comments unavailable: missing optional permission "${requiredScope}".${extra}`,
+          permissionRequired: true,
+          requiredScope,
+        });
+      }
       return res.status(mapProviderErrorStatus(err)).json({
         error: err instanceof Error ? err.message : 'Failed to fetch comments.',
       });
@@ -1778,6 +1864,18 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         : await replyToMetaComment(String(req.params.commentId), token, account.platform, message, fetchFn);
       return res.status(201).json({ replied: true, id: created.id });
     } catch (err) {
+      if (isMetaPermissionError(err)) {
+        const requiredScope = isInstagramLoginAccount(account)
+          ? 'instagram_business_manage_comments'
+          : account.platform === 'instagram'
+            ? 'instagram_manage_comments'
+            : 'pages_manage_engagement';
+        return res.status(403).json({
+          error: `Comment reply unavailable: missing optional permission "${requiredScope}".`,
+          permissionRequired: true,
+          requiredScope,
+        });
+      }
       return res.status(mapProviderErrorStatus(err)).json({
         error: err instanceof Error ? err.message : 'Failed to reply to comment.',
       });

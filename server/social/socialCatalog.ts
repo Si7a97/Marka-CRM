@@ -1,6 +1,7 @@
 import type { SocialPlatform } from '../../src/types.ts';
 
 export type ScopeRequirement = 'standard' | 'app_review' | 'business_verification';
+export type SocialOAuthMode = SocialPlatform | 'instagram_login';
 
 export interface SocialScopeDefinition {
   scope: string;
@@ -9,49 +10,230 @@ export interface SocialScopeDefinition {
   requirement: ScopeRequirement;
 }
 
+export interface UnsupportedScopeDefinition {
+  scope: string;
+  label: string;
+  reason: string;
+}
+
+export interface OAuthScopeConfig {
+  mode: SocialOAuthMode;
+  required: SocialScopeDefinition[];
+  optional: SocialScopeDefinition[];
+  /** NEVER sent in OAuth Authorization URLs for this mode. */
+  unsupported: UnsupportedScopeDefinition[];
+}
+
 /**
- * Permissions requested per platform.
- * `requirement` reflects Meta's App Review / Business Verification rules and
- * TikTok's app audit rules as documented for each product.
+ * Explicit, separated OAuth scope configuration per login mode.
+ *
+ * - `required`: Needed for basic connection/discovery. Errors on these are never hidden.
+ * - `optional`: Requested by default for messaging/comments/publishing/insights;
+ *   if Meta rejects an optional scope as invalid, a single-shot fallback retries
+ *   with `required` scopes only.
+ * - `unsupported`: Explicitly blocked from ever being sent in the Authorization URL.
  */
-export const SOCIAL_SCOPES: Record<SocialPlatform, SocialScopeDefinition[]> = {
-  facebook: [
-    { scope: 'public_profile', label: 'Basic profile', required: true, requirement: 'standard' },
-    { scope: 'pages_show_list', label: 'List managed Pages', required: true, requirement: 'app_review' },
-    { scope: 'pages_read_engagement', label: 'Read Page content', required: true, requirement: 'app_review' },
-    { scope: 'pages_manage_metadata', label: 'Subscribe to Page webhooks', required: true, requirement: 'app_review' },
-    { scope: 'pages_messaging', label: 'Page Messenger conversations', required: false, requirement: 'app_review' },
-    { scope: 'pages_read_user_content', label: 'Read Page comments', required: false, requirement: 'app_review' },
-    { scope: 'pages_manage_engagement', label: 'Reply to Page comments', required: false, requirement: 'app_review' },
-    { scope: 'pages_manage_posts', label: 'Publish Page posts', required: false, requirement: 'app_review' },
-    { scope: 'read_insights', label: 'Page insights', required: false, requirement: 'business_verification' },
-    { scope: 'business_management', label: 'Business portfolio access', required: false, requirement: 'business_verification' },
-  ],
-  instagram: [
-    { scope: 'public_profile', label: 'Basic profile', required: true, requirement: 'standard' },
-    { scope: 'pages_show_list', label: 'List linked Pages', required: true, requirement: 'app_review' },
-    { scope: 'pages_read_engagement', label: 'Read linked Page', required: true, requirement: 'app_review' },
-    { scope: 'instagram_basic', label: 'Instagram professional profile', required: true, requirement: 'app_review' },
-    { scope: 'instagram_manage_messages', label: 'Instagram direct messages', required: false, requirement: 'app_review' },
-    { scope: 'instagram_manage_comments', label: 'Read & reply to comments', required: false, requirement: 'app_review' },
-    { scope: 'instagram_content_publish', label: 'Publish media', required: false, requirement: 'app_review' },
-    { scope: 'instagram_manage_insights', label: 'Instagram insights', required: false, requirement: 'app_review' },
-    { scope: 'business_management', label: 'Business portfolio access', required: false, requirement: 'business_verification' },
-  ],
-  tiktok: [
-    { scope: 'user.info.basic', label: 'Basic profile', required: true, requirement: 'standard' },
-    { scope: 'user.info.profile', label: 'Profile details', required: false, requirement: 'standard' },
-    { scope: 'user.info.stats', label: 'Follower & like counts', required: false, requirement: 'standard' },
-    { scope: 'video.list', label: 'List published videos', required: false, requirement: 'standard' },
-    { scope: 'video.publish', label: 'Direct video publishing', required: false, requirement: 'app_review' },
-    { scope: 'video.upload', label: 'Upload video drafts', required: false, requirement: 'app_review' },
-  ],
+export const OAUTH_SCOPE_CONFIGS: Record<SocialOAuthMode, OAuthScopeConfig> = {
+  facebook: {
+    mode: 'facebook',
+    required: [
+      { scope: 'public_profile', label: 'Basic profile', required: true, requirement: 'standard' },
+      { scope: 'pages_show_list', label: 'List managed Pages', required: true, requirement: 'app_review' },
+      { scope: 'pages_read_engagement', label: 'Read Page content & engagement', required: true, requirement: 'app_review' },
+      { scope: 'pages_manage_metadata', label: 'Subscribe to Page webhooks', required: true, requirement: 'app_review' },
+    ],
+    optional: [
+      { scope: 'pages_messaging', label: 'Page Messenger conversations', required: false, requirement: 'app_review' },
+      { scope: 'pages_manage_engagement', label: 'Reply to Page comments', required: false, requirement: 'app_review' },
+      { scope: 'pages_manage_posts', label: 'Publish Page posts', required: false, requirement: 'app_review' },
+      { scope: 'business_management', label: 'Business portfolio access', required: false, requirement: 'business_verification' },
+    ],
+    unsupported: [
+      {
+        scope: 'pages_read_user_content',
+        label: 'Read Page user content',
+        reason:
+          'Meta returned Invalid Scopes for this app configuration. Excluded from OAuth URLs; use pages_read_engagement for covered Page reads.',
+      },
+      {
+        scope: 'read_insights',
+        label: 'Legacy Page insights',
+        reason:
+          'Meta returned Invalid Scopes (legacy/unavailable in current Facebook Login Use Case). Excluded from OAuth URLs.',
+      },
+    ],
+  },
+
+  instagram: {
+    mode: 'instagram',
+    required: [
+      { scope: 'public_profile', label: 'Basic profile', required: true, requirement: 'standard' },
+      { scope: 'pages_show_list', label: 'List linked Pages', required: true, requirement: 'app_review' },
+      { scope: 'pages_read_engagement', label: 'Read linked Page', required: true, requirement: 'app_review' },
+      { scope: 'instagram_basic', label: 'Instagram professional profile', required: true, requirement: 'app_review' },
+    ],
+    optional: [
+      { scope: 'instagram_manage_messages', label: 'Instagram direct messages', required: false, requirement: 'app_review' },
+      { scope: 'instagram_manage_comments', label: 'Read & reply to comments', required: false, requirement: 'app_review' },
+      { scope: 'instagram_content_publish', label: 'Publish media', required: false, requirement: 'app_review' },
+      { scope: 'business_management', label: 'Business portfolio access', required: false, requirement: 'business_verification' },
+    ],
+    unsupported: [
+      {
+        scope: 'instagram_manage_insights',
+        label: 'Instagram insights (Facebook Login)',
+        reason:
+          'Meta returned Invalid Scopes for the legacy Facebook Login Instagram flow in this app configuration. Excluded from OAuth URLs.',
+      },
+    ],
+  },
+
+  instagram_login: {
+    mode: 'instagram_login',
+    required: [
+      {
+        scope: 'instagram_business_basic',
+        label: 'Instagram professional profile & media',
+        required: true,
+        requirement: 'app_review',
+      },
+    ],
+    optional: [
+      {
+        scope: 'instagram_business_manage_messages',
+        label: 'Instagram direct messages',
+        required: false,
+        requirement: 'app_review',
+      },
+      {
+        scope: 'instagram_business_manage_comments',
+        label: 'Read & reply to comments',
+        required: false,
+        requirement: 'app_review',
+      },
+      {
+        scope: 'instagram_business_content_publish',
+        label: 'Publish media & reels',
+        required: false,
+        requirement: 'app_review',
+      },
+      {
+        scope: 'instagram_business_manage_insights',
+        label: 'Instagram account & media insights',
+        required: false,
+        requirement: 'app_review',
+      },
+    ],
+    unsupported: [
+      { scope: 'instagram_basic', label: 'Legacy IG basic', reason: 'Legacy Facebook Login scope — forbidden in Instagram Login.' },
+      { scope: 'instagram_manage_messages', label: 'Legacy IG messages', reason: 'Legacy Facebook Login scope — forbidden in Instagram Login.' },
+      { scope: 'instagram_manage_comments', label: 'Legacy IG comments', reason: 'Legacy Facebook Login scope — forbidden in Instagram Login.' },
+      { scope: 'instagram_content_publish', label: 'Legacy IG publish', reason: 'Legacy Facebook Login scope — forbidden in Instagram Login.' },
+      { scope: 'instagram_manage_insights', label: 'Legacy IG insights', reason: 'Legacy Facebook Login scope — forbidden in Instagram Login.' },
+      { scope: 'pages_show_list', label: 'Facebook Pages list', reason: 'Facebook Login scope — forbidden in Instagram Login.' },
+      { scope: 'pages_read_engagement', label: 'Facebook Page read', reason: 'Facebook Login scope — forbidden in Instagram Login.' },
+      { scope: 'pages_manage_metadata', label: 'Facebook Page metadata', reason: 'Facebook Login scope — forbidden in Instagram Login.' },
+      { scope: 'pages_messaging', label: 'Facebook Messenger', reason: 'Facebook Login scope — forbidden in Instagram Login.' },
+      { scope: 'pages_read_user_content', label: 'Facebook Page user content', reason: 'Unsupported legacy Facebook Login scope.' },
+      { scope: 'pages_manage_engagement', label: 'Facebook Page engagement', reason: 'Facebook Login scope — forbidden in Instagram Login.' },
+      { scope: 'pages_manage_posts', label: 'Facebook Page posts', reason: 'Facebook Login scope — forbidden in Instagram Login.' },
+      { scope: 'read_insights', label: 'Legacy Page insights', reason: 'Unsupported legacy Facebook Login scope.' },
+      { scope: 'business_management', label: 'Business portfolio', reason: 'Facebook Login scope — forbidden in Instagram Login.' },
+    ],
+  },
+
+  tiktok: {
+    mode: 'tiktok',
+    required: [
+      { scope: 'user.info.basic', label: 'Basic profile', required: true, requirement: 'standard' },
+    ],
+    optional: [
+      { scope: 'user.info.profile', label: 'Profile details', required: false, requirement: 'standard' },
+      { scope: 'user.info.stats', label: 'Follower & like counts', required: false, requirement: 'standard' },
+      { scope: 'video.list', label: 'List published videos', required: false, requirement: 'standard' },
+      { scope: 'video.publish', label: 'Direct video publishing', required: false, requirement: 'app_review' },
+      { scope: 'video.upload', label: 'Upload video drafts', required: false, requirement: 'app_review' },
+    ],
+    unsupported: [],
+  },
 };
 
+/**
+ * Requestable (supported) scopes per platform — unsupported scopes are strictly excluded.
+ */
+export const SOCIAL_SCOPES: Record<SocialPlatform, SocialScopeDefinition[]> = {
+  facebook: [...OAUTH_SCOPE_CONFIGS.facebook.required, ...OAUTH_SCOPE_CONFIGS.facebook.optional],
+  instagram: [...OAUTH_SCOPE_CONFIGS.instagram.required, ...OAUTH_SCOPE_CONFIGS.instagram.optional],
+  tiktok: [...OAUTH_SCOPE_CONFIGS.tiktok.required, ...OAUTH_SCOPE_CONFIGS.tiktok.optional],
+};
+
+export const INSTAGRAM_LOGIN_SCOPES: SocialScopeDefinition[] = [
+  ...OAUTH_SCOPE_CONFIGS.instagram_login.required,
+  ...OAUTH_SCOPE_CONFIGS.instagram_login.optional,
+];
+
+/**
+ * Returns the exact deduplicated list of scopes allowed for an OAuth Authorization URL.
+ * Strictly strips every unsupported scope, and enforces `instagram_business_*` prefix
+ * on the independent `instagram_login` flow.
+ */
+export function getScopesForOAuthFlow(
+  mode: SocialOAuthMode,
+  includeOptional: boolean
+): string[] {
+  const cfg = OAUTH_SCOPE_CONFIGS[mode];
+  const blocked = new Set(cfg.unsupported.map((s) => s.scope));
+  const candidates = includeOptional ? [...cfg.required, ...cfg.optional] : [...cfg.required];
+  const out: string[] = [];
+  const seen = new Set<string>();
+
+  for (const item of candidates) {
+    const scope = item.scope.trim();
+    if (!scope || seen.has(scope) || blocked.has(scope)) continue;
+    if (mode === 'instagram_login' && !scope.startsWith('instagram_business_')) continue;
+    seen.add(scope);
+    out.push(scope);
+  }
+  return out;
+}
+
 export function getRequestedScopes(platform: SocialPlatform, includeOptional: boolean): string[] {
-  return SOCIAL_SCOPES[platform]
-    .filter((s) => includeOptional || s.required)
-    .map((s) => s.scope);
+  return getScopesForOAuthFlow(platform, includeOptional);
+}
+
+export function getInstagramLoginRequestedScopes(includeOptional: boolean): string[] {
+  return getScopesForOAuthFlow('instagram_login', includeOptional);
+}
+
+/** Extracts scope names from Meta's "Invalid Scopes: a, b, c" error messages. */
+export function parseInvalidScopesFromError(errorText: string): string[] {
+  const match = errorText.match(/invalid\s+scopes?\s*:\s*([^\n.;]+)/i);
+  if (!match) return [];
+  return match[1]
+    .split(/[,\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Decides whether a single-shot retry with required-only scopes is safe.
+ * Never retries if any required scope is reported invalid (so required errors are never hidden).
+ */
+export function evaluateOptionalScopeFallback(
+  mode: SocialOAuthMode,
+  errorText: string
+): { shouldFallback: boolean; offendingScopes: string[]; requiredConflicts: string[] } {
+  const isInvalidScopeError = /invalid\s+scopes?/i.test(errorText);
+  if (!isInvalidScopeError) {
+    return { shouldFallback: false, offendingScopes: [], requiredConflicts: [] };
+  }
+  const offendingScopes = parseInvalidScopesFromError(errorText);
+  const requiredSet = new Set(OAUTH_SCOPE_CONFIGS[mode].required.map((s) => s.scope));
+  const requiredConflicts = offendingScopes.filter((s) => requiredSet.has(s));
+  if (requiredConflicts.length > 0) {
+    return { shouldFallback: false, offendingScopes, requiredConflicts };
+  }
+  return { shouldFallback: true, offendingScopes, requiredConflicts: [] };
 }
 
 /** Capability matrix derived from the official products that each API actually exposes. */
@@ -70,11 +252,11 @@ export const SOCIAL_CAPABILITIES: Record<SocialPlatform, {
     directMessages: true,
     comments: true,
     publishing: true,
-    insights: true,
+    insights: false,
     notes: [
-      'Direct messages require pages_messaging + App Review and a subscribed Page webhook (field: messages).',
-      'Comment reads/replies require pages_read_user_content / pages_manage_engagement.',
-      'Insights require read_insights and Business Verification for advanced metrics.',
+      'Required connection scopes: public_profile, pages_show_list, pages_read_engagement, pages_manage_metadata.',
+      'Optional scopes: pages_messaging, pages_manage_engagement, pages_manage_posts, business_management.',
+      'pages_read_user_content and legacy read_insights are excluded because Meta rejected them as Invalid Scopes for this app configuration.',
     ],
   },
   instagram: {
@@ -83,11 +265,11 @@ export const SOCIAL_CAPABILITIES: Record<SocialPlatform, {
     directMessages: true,
     comments: true,
     publishing: true,
-    insights: true,
+    insights: false,
     notes: [
-      'Only Instagram Professional (Business/Creator) accounts linked to a Facebook Page are discoverable via Facebook Login.',
-      'Direct messages require instagram_manage_messages + App Review; the recipient must have messaged first (24h window rule).',
-      'Content publishing uses the two-step /media container + /media_publish flow.',
+      'Legacy Facebook Login flow — only Instagram Professional accounts linked to a Facebook Page are discoverable.',
+      'Direct messages require instagram_manage_messages + App Review (24h messaging window).',
+      'instagram_manage_insights is excluded from this legacy flow because Meta rejected it as Invalid Scopes.',
     ],
   },
   tiktok: {
@@ -105,34 +287,6 @@ export const SOCIAL_CAPABILITIES: Record<SocialPlatform, {
   },
 };
 
-export const PLATFORM_LABELS: Record<SocialPlatform, string> = {
-  facebook: 'Facebook',
-  instagram: 'Instagram',
-  tiktok: 'TikTok',
-};
-
-export const PLATFORM_DESCRIPTIONS: Record<SocialPlatform, string> = {
-  facebook: 'Connect Facebook Pages to receive Messenger conversations, comments and Page insights.',
-  instagram: 'Connect Instagram Professional accounts linked to a Facebook Page.',
-  tiktok: 'Connect TikTok accounts for profile and video data via Login Kit.',
-};
-
-/**
- * Official scopes for the independent "Instagram API with Instagram Login" flow.
- * Legacy Facebook Login scopes (pages_*, instagram_basic, etc.) are intentionally excluded here.
- */
-export const INSTAGRAM_LOGIN_SCOPES: SocialScopeDefinition[] = [
-  { scope: 'instagram_business_basic', label: 'Instagram professional profile & media', required: true, requirement: 'app_review' },
-  { scope: 'instagram_business_manage_messages', label: 'Instagram direct messages', required: false, requirement: 'app_review' },
-  { scope: 'instagram_business_manage_comments', label: 'Read & reply to comments', required: false, requirement: 'app_review' },
-  { scope: 'instagram_business_content_publish', label: 'Publish media & reels', required: false, requirement: 'app_review' },
-  { scope: 'instagram_business_manage_insights', label: 'Instagram account & media insights', required: false, requirement: 'app_review' },
-];
-
-export function getInstagramLoginRequestedScopes(includeOptional: boolean): string[] {
-  return INSTAGRAM_LOGIN_SCOPES.filter((s) => includeOptional || s.required).map((s) => s.scope);
-}
-
 export const INSTAGRAM_LOGIN_CAPABILITIES = {
   authentication: true,
   webhooks: true,
@@ -141,8 +295,20 @@ export const INSTAGRAM_LOGIN_CAPABILITIES = {
   publishing: true,
   insights: true,
   notes: [
-    'Independent Instagram Login flow (graph.instagram.com) — does NOT require a linked Facebook Page or Page Access Token.',
+    'Independent Instagram Login flow (www.instagram.com / api.instagram.com / graph.instagram.com) — does NOT require a Facebook Page or Page Access Token.',
+    'Requests ONLY instagram_business_* scopes; all legacy instagram_* and pages_* scopes are strictly blocked.',
     'Long-lived tokens last ~60 days and support official refresh via ig_refresh_token.',
-    'Direct messages, comments, publishing, and insights require the corresponding instagram_business_* permissions and Meta App Review.',
   ],
+};
+
+export const PLATFORM_LABELS: Record<SocialPlatform, string> = {
+  facebook: 'Facebook',
+  instagram: 'Instagram',
+  tiktok: 'TikTok',
+};
+
+export const PLATFORM_DESCRIPTIONS: Record<SocialPlatform, string> = {
+  facebook: 'Connect Facebook Pages to receive Messenger conversations, comments and Page publishing.',
+  instagram: 'Legacy: Connect Instagram Professional accounts linked to a Facebook Page.',
+  tiktok: 'Connect TikTok accounts for profile and video data via Login Kit.',
 };

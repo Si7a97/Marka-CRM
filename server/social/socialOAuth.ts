@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { getInstagramLoginRequestedScopes, getRequestedScopes } from './socialCatalog.ts';
+import { getScopesForOAuthFlow } from './socialCatalog.ts';
 import {
   getInstagramLoginConfig,
   getMetaConfig,
@@ -15,6 +15,7 @@ import {
 import type { SocialPlatform } from '../../src/types.ts';
 
 export type SocialOAuthFlow = SocialPlatform | 'instagram_login';
+export type SocialOAuthScopeTier = 'full' | 'required_only';
 
 /**
  * Social Media OAuth 2.0 helpers (Meta Facebook/Instagram + TikTok Login Kit v2).
@@ -40,6 +41,7 @@ export interface SocialOAuthStatePayload {
   userId: string;
   userName: string;
   platform: SocialOAuthFlow;
+  scopeTier?: SocialOAuthScopeTier;
   jti: string;
   exp: number;
 }
@@ -48,6 +50,7 @@ interface PendingSocialStateEntry {
   nonceHash: string;
   codeVerifier?: string;
   platform: SocialOAuthFlow;
+  scopeTier: SocialOAuthScopeTier;
   tenantId: string;
   expiresAt: number;
 }
@@ -104,6 +107,7 @@ export function createSocialOAuthState(
     userId: string;
     userName: string;
     platform: SocialOAuthFlow;
+    scopeTier?: SocialOAuthScopeTier;
     usePkce?: boolean;
   },
   secretOverride?: string
@@ -119,6 +123,7 @@ export function createSocialOAuthState(
   const secret = resolveStateSecret(input.platform, secretOverride);
   const jti = crypto.randomBytes(24).toString('hex');
   const nonce = crypto.randomBytes(32).toString('hex');
+  const scopeTier: SocialOAuthScopeTier = input.scopeTier === 'required_only' ? 'required_only' : 'full';
   let codeVerifier: string | undefined;
   let codeChallenge: string | undefined;
 
@@ -132,6 +137,7 @@ export function createSocialOAuthState(
     userId: input.userId,
     userName: input.userName,
     platform: input.platform,
+    scopeTier,
     jti,
     exp: now + STATE_TTL_MS,
   };
@@ -140,6 +146,7 @@ export function createSocialOAuthState(
     nonceHash: sha256Hex(nonce),
     codeVerifier,
     platform: input.platform,
+    scopeTier,
     tenantId: input.tenantId,
     expiresAt: payload.exp,
   });
@@ -253,7 +260,7 @@ export function buildMetaAuthorizeUrl(
   platform: 'facebook' | 'instagram',
   state: string,
   includeOptionalScopes = true
-): { ok: true; url: string; redirectUri: string } | { ok: false; error: string } {
+): { ok: true; url: string; redirectUri: string; scopes: string[]; scopeTier: SocialOAuthScopeTier } | { ok: false; error: string } {
   const cfg = getMetaConfig();
   const redirectUri = platform === 'facebook' ? cfg.facebookRedirectUri : cfg.instagramRedirectUri;
   const missing: string[] = [];
@@ -266,24 +273,31 @@ export function buildMetaAuthorizeUrl(
     return { ok: false, error: `Meta OAuth is not configured. Missing: ${missing.join(', ')}.` };
   }
 
-  const scopes = getRequestedScopes(platform, includeOptionalScopes).join(',');
+  const scopeList = getScopesForOAuthFlow(platform, includeOptionalScopes);
   const url = new URL(`${META_OAUTH_DIALOG_BASE}/${cfg.graphVersion}/dialog/oauth`);
   url.searchParams.set('client_id', cfg.appId);
   url.searchParams.set('redirect_uri', redirectUri);
   url.searchParams.set('response_type', 'code');
-  url.searchParams.set('scope', scopes);
+  url.searchParams.set('scope', scopeList.join(','));
   url.searchParams.set('state', state);
-  return { ok: true, url: url.toString(), redirectUri };
+  return {
+    ok: true,
+    url: url.toString(),
+    redirectUri,
+    scopes: scopeList,
+    scopeTier: includeOptionalScopes ? 'full' : 'required_only',
+  };
 }
 
 /**
  * Independent official Instagram Login OAuth authorize URL.
- * Uses only `instagram_business_*` scopes — never sends legacy Facebook Login scopes.
+ * Strictly uses `www.instagram.com` and ONLY `instagram_business_*` scopes —
+ * never sends legacy Facebook Login scopes or falls back to Facebook OAuth.
  */
 export function buildInstagramLoginAuthorizeUrl(
   state: string,
   includeOptionalScopes = true
-): { ok: true; url: string; redirectUri: string } | { ok: false; error: string } {
+): { ok: true; url: string; redirectUri: string; scopes: string[]; scopeTier: SocialOAuthScopeTier } | { ok: false; error: string } {
   const cfg = getInstagramLoginConfig();
   const missing: string[] = [];
   if (!cfg.appId) missing.push('INSTAGRAM_APP_ID');
@@ -293,23 +307,31 @@ export function buildInstagramLoginAuthorizeUrl(
     return { ok: false, error: `Instagram Login OAuth is not configured. Missing: ${missing.join(', ')}.` };
   }
 
-  const scopes = getInstagramLoginRequestedScopes(includeOptionalScopes).join(',');
+  const scopeList = getScopesForOAuthFlow('instagram_login', includeOptionalScopes).filter((s) =>
+    s.startsWith('instagram_business_')
+  );
   const url = new URL(`${INSTAGRAM_OAUTH_BASE}/oauth/authorize`);
   url.searchParams.set('enable_fb_login', '0');
   url.searchParams.set('force_authentication', '1');
   url.searchParams.set('client_id', cfg.appId);
   url.searchParams.set('redirect_uri', cfg.redirectUri);
   url.searchParams.set('response_type', 'code');
-  url.searchParams.set('scope', scopes);
+  url.searchParams.set('scope', scopeList.join(','));
   url.searchParams.set('state', state);
-  return { ok: true, url: url.toString(), redirectUri: cfg.redirectUri };
+  return {
+    ok: true,
+    url: url.toString(),
+    redirectUri: cfg.redirectUri,
+    scopes: scopeList,
+    scopeTier: includeOptionalScopes ? 'full' : 'required_only',
+  };
 }
 
 export function buildTikTokAuthorizeUrl(
   state: string,
   codeChallenge: string,
   includeOptionalScopes = true
-): { ok: true; url: string; redirectUri: string } | { ok: false; error: string } {
+): { ok: true; url: string; redirectUri: string; scopes: string[]; scopeTier: SocialOAuthScopeTier } | { ok: false; error: string } {
   const cfg = getTikTokConfig();
   const missing: string[] = [];
   if (!cfg.clientKey) missing.push('TIKTOK_CLIENT_KEY');
@@ -319,16 +341,22 @@ export function buildTikTokAuthorizeUrl(
     return { ok: false, error: `TikTok OAuth is not configured. Missing: ${missing.join(', ')}.` };
   }
 
-  const scopes = getRequestedScopes('tiktok', includeOptionalScopes).join(',');
+  const scopeList = getScopesForOAuthFlow('tiktok', includeOptionalScopes);
   const url = new URL(`${TIKTOK_AUTH_BASE}/v2/auth/authorize/`);
   url.searchParams.set('client_key', cfg.clientKey);
   url.searchParams.set('redirect_uri', cfg.redirectUri);
   url.searchParams.set('response_type', 'code');
-  url.searchParams.set('scope', scopes);
+  url.searchParams.set('scope', scopeList.join(','));
   url.searchParams.set('state', state);
   url.searchParams.set('code_challenge', codeChallenge);
   url.searchParams.set('code_challenge_method', 'S256');
-  return { ok: true, url: url.toString(), redirectUri: cfg.redirectUri };
+  return {
+    ok: true,
+    url: url.toString(),
+    redirectUri: cfg.redirectUri,
+    scopes: scopeList,
+    scopeTier: includeOptionalScopes ? 'full' : 'required_only',
+  };
 }
 
 export interface MetaTokenResult {
