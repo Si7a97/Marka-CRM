@@ -1571,6 +1571,27 @@ export interface SocialWebhookEventRecord {
   processedAt?: string;
 }
 
+export type SocialPublishedPostStatus = 'published' | 'failed';
+
+export interface SocialPublishedPostRecord {
+  id: string;
+  tenantId: string;
+  accountId: string;
+  accountName: string;
+  platform: SocialPlatform;
+  accountType: string;
+  mediaType: 'text' | 'link' | 'image' | 'video';
+  caption?: string;
+  mediaUrl?: string;
+  link?: string;
+  externalPostId?: string;
+  permalink?: string;
+  status: SocialPublishedPostStatus;
+  error?: string;
+  publishedBy?: string;
+  createdAt: string;
+}
+
 // ==================== REBUILT GHL-STYLE AI ENGINE ====================
 
 export type AIAdapterType = 'openai_compatible' | 'google_gemini' | 'anthropic';

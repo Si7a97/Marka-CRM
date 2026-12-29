@@ -16,6 +16,8 @@ import type {
   SocialPlatformInfo,
 } from '../../src/types.ts';
 import {
+  INSTAGRAM_LOGIN_CAPABILITIES,
+  INSTAGRAM_LOGIN_SCOPES,
   PLATFORM_DESCRIPTIONS,
   PLATFORM_LABELS,
   SOCIAL_CAPABILITIES,
@@ -23,26 +25,45 @@ import {
 } from './socialCatalog.ts';
 import {
   buildSocialWebhookBaseUrl,
+  getInstagramLoginConfig,
   getMetaConfig,
   getMissingConfig,
+  getMissingInstagramLoginConfig,
   getTikTokConfig,
+  isInstagramLoginConfigured,
   isMetaConfigured,
   isSocialEncryptionConfigured,
   isSocialPlatformConfigured,
   isTikTokConfigured,
 } from './socialConfig.ts';
 import {
+  buildInstagramLoginAuthorizeUrl,
   buildMetaAuthorizeUrl,
   buildTikTokAuthorizeUrl,
   consumeSocialOAuthState,
   createSocialOAuthState,
+  exchangeInstagramLoginCodeForLongLivedToken,
   exchangeMetaCodeForLongLivedToken,
   exchangeTikTokCodeForTokens,
   parseCookieHeader,
+  refreshInstagramLoginLongLivedToken,
   refreshTikTokAccessToken,
   renderSocialOAuthCallbackHtml,
   SOCIAL_OAUTH_NONCE_COOKIE,
+  type SocialOAuthFlow,
 } from './socialOAuth.ts';
+import {
+  fetchInstagramLoginSenderProfile,
+  formatInstagramLoginError,
+  getInstagramLoginInsights,
+  getInstagramLoginProfile,
+  listInstagramLoginComments,
+  listInstagramLoginMedia,
+  publishInstagramLoginMedia,
+  replyToInstagramLoginComment,
+  sendInstagramLoginMessage,
+  subscribeInstagramLoginWebhooks,
+} from './instagramLoginAdapter.ts';
 import {
   discoverFacebookPages,
   fetchGrantedMetaPermissions,
@@ -77,9 +98,12 @@ import {
   findContactIdentityByExternal,
   findSocialAccountById,
   findSocialAccountByProvider,
+  findSocialAccountByProviderAndType,
   findSocialAccountsByProvider,
+  findSocialAccountsForWebhook,
   getMessageSourcesForConversation,
   listContactIdentities,
+  listPublishedPosts,
   listSocialAccounts,
   listSyncLogs,
   listWebhookEvents,
@@ -89,6 +113,7 @@ import {
   pushSyncLog,
   reassignContactIdentities,
   reassignMessageSourcesConversation,
+  recordPublishedPost,
   recordWebhookEvent,
   removeContactIdentity,
   saveSocialAccount,
@@ -116,6 +141,12 @@ export interface SocialRouteDeps {
 }
 
 const VALID_PLATFORMS: ReadonlySet<string> = new Set<SocialPlatform>(['facebook', 'instagram', 'tiktok']);
+const VALID_OAUTH_FLOWS: ReadonlySet<string> = new Set<SocialOAuthFlow>([
+  'facebook',
+  'instagram',
+  'instagram_login',
+  'tiktok',
+]);
 const VALID_COMM_PLATFORMS: ReadonlySet<string> = new Set<CommunicationPlatform>([
   'whatsapp',
   'facebook',
@@ -125,6 +156,14 @@ const VALID_COMM_PLATFORMS: ReadonlySet<string> = new Set<CommunicationPlatform>
 
 function isSocialPlatform(val: string): val is SocialPlatform {
   return VALID_PLATFORMS.has(val);
+}
+
+function isSocialOAuthFlow(val: string): val is SocialOAuthFlow {
+  return VALID_OAUTH_FLOWS.has(val);
+}
+
+function isInstagramLoginAccount(account: SocialAccountRecord): boolean {
+  return account.accountType === 'instagram_login';
 }
 
 function isCommunicationPlatform(val: string): val is CommunicationPlatform {
@@ -176,6 +215,17 @@ function buildPermissionGrants(platform: SocialPlatform, grantedScopes: string[]
   const grantedSet = new Set(grantedScopes.map((s) => s.trim()).filter(Boolean));
   const now = new Date().toISOString();
   return SOCIAL_SCOPES[platform].map((def) => ({
+    scope: def.scope,
+    label: def.label,
+    granted: grantedSet.has(def.scope),
+    ...(grantedSet.has(def.scope) ? { grantedAt: now } : {}),
+  }));
+}
+
+function buildInstagramLoginPermissionGrants(grantedScopes: string[]): SocialPermissionGrant[] {
+  const grantedSet = new Set(grantedScopes.map((s) => s.trim()).filter(Boolean));
+  const now = new Date().toISOString();
+  return INSTAGRAM_LOGIN_SCOPES.map((def) => ({
     scope: def.scope,
     label: def.label,
     granted: grantedSet.has(def.scope),
@@ -312,11 +362,19 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
   app.get('/api/v1/social/overview', requireAuth, requireSettingsView, (req, res) => {
     const auth = req.auth!;
     const metaCfg = getMetaConfig();
+    const igLoginCfg = getInstagramLoginConfig();
     const tiktokCfg = getTikTokConfig();
     const payload: SocialOverviewPayload & {
       callbackPaths: Record<SocialPlatform, string>;
       redirectUris: Record<SocialPlatform, string>;
       webhookUrls: { meta?: string; tiktok?: string };
+      instagramLoginConfigured: boolean;
+      instagramLoginMissingConfig: string[];
+      instagramLoginRedirectUri: string;
+      instagramLoginCallbackPath: string;
+      instagramLoginScopes: typeof INSTAGRAM_LOGIN_SCOPES;
+      instagramLoginCapabilities: typeof INSTAGRAM_LOGIN_CAPABILITIES;
+      instagramLoginWebhookConfigured: boolean;
     } = {
       platforms: getPlatformInfoList(),
       accounts: listSocialAccounts(auth.tenantId).map(toFreshPublicAccount),
@@ -337,6 +395,15 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         meta: buildSocialWebhookBaseUrl() ? `${buildSocialWebhookBaseUrl()}/meta` : undefined,
         tiktok: buildSocialWebhookBaseUrl() ? `${buildSocialWebhookBaseUrl()}/tiktok` : undefined,
       },
+      instagramLoginConfigured: isInstagramLoginConfigured(),
+      instagramLoginMissingConfig: getMissingInstagramLoginConfig(),
+      instagramLoginRedirectUri: igLoginCfg.redirectUri,
+      instagramLoginCallbackPath: '/api/v1/social/oauth/callback/instagram_login',
+      instagramLoginScopes: INSTAGRAM_LOGIN_SCOPES,
+      instagramLoginCapabilities: INSTAGRAM_LOGIN_CAPABILITIES,
+      instagramLoginWebhookConfigured: Boolean(
+        (igLoginCfg.appSecret || metaCfg.appSecret) && igLoginCfg.webhookVerifyToken
+      ),
     };
     res.json(payload);
   });
@@ -344,9 +411,11 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
   // ==================== OAUTH START & CALLBACK ====================
 
   const handleOAuthStart = (req: Request, res: Response) => {
-    const platform = String(req.params.platform || '').toLowerCase();
-    if (!isSocialPlatform(platform)) {
-      return res.status(400).json({ error: 'Unsupported social platform. Use facebook, instagram, or tiktok.' });
+    const flow = String(req.params.platform || '').toLowerCase();
+    if (!isSocialOAuthFlow(flow)) {
+      return res.status(400).json({
+        error: 'Unsupported social platform. Use facebook, instagram, instagram_login, or tiktok.',
+      });
     }
     if (!isSocialEncryptionConfigured()) {
       return res.status(400).json({
@@ -354,10 +423,19 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
           'Social token encryption is not configured. Set SOCIAL_TOKEN_ENCRYPTION_KEY or WA_AUTH_ENCRYPTION_KEY on the server.',
       });
     }
-    if (!isSocialPlatformConfigured(platform)) {
-      const missing = getMissingConfig(platform);
+
+    if (flow === 'instagram_login') {
+      if (!isInstagramLoginConfigured()) {
+        const missing = getMissingInstagramLoginConfig();
+        return res.status(400).json({
+          error: `Instagram Login OAuth is not configured on this server. Missing: ${missing.join(', ')}.`,
+          missingConfig: missing,
+        });
+      }
+    } else if (!isSocialPlatformConfigured(flow)) {
+      const missing = getMissingConfig(flow);
       return res.status(400).json({
-        error: `${PLATFORM_LABELS[platform]} OAuth is not configured on this server. Missing: ${missing.join(', ')}.`,
+        error: `${PLATFORM_LABELS[flow]} OAuth is not configured on this server. Missing: ${missing.join(', ')}.`,
         missingConfig: missing,
       });
     }
@@ -368,14 +446,16 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       tenantId: auth.tenantId,
       userId: auth.id,
       userName: auth.name,
-      platform,
-      usePkce: platform === 'tiktok',
+      platform: flow,
+      usePkce: flow === 'tiktok',
     });
 
     const built =
-      platform === 'tiktok'
-        ? buildTikTokAuthorizeUrl(state, codeChallenge!, includeOptional)
-        : buildMetaAuthorizeUrl(platform, state, includeOptional);
+      flow === 'instagram_login'
+        ? buildInstagramLoginAuthorizeUrl(state, includeOptional)
+        : flow === 'tiktok'
+          ? buildTikTokAuthorizeUrl(state, codeChallenge!, includeOptional)
+          : buildMetaAuthorizeUrl(flow, state, includeOptional);
 
     if (!built.ok) {
       return res.status(400).json({ error: built.error });
@@ -383,7 +463,8 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
 
     setNonceCookie(res, nonce);
     res.json({
-      platform,
+      platform: flow === 'instagram_login' ? 'instagram' : flow,
+      flow,
       url: built.url,
       redirectUri: built.redirectUri,
     });
@@ -393,8 +474,8 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
   app.post('/api/v1/social/oauth/start/:platform', requireAuth, requireSettingsManage, handleOAuthStart);
 
   const handleOAuthCallback = async (req: Request, res: Response) => {
-    const platform = String(req.params.platform || '').toLowerCase();
-    if (!isSocialPlatform(platform)) {
+    const flow = String(req.params.platform || '').toLowerCase();
+    if (!isSocialOAuthFlow(flow)) {
       return res.status(400).type('html').send(
         renderSocialOAuthCallbackHtml({
           ok: false,
@@ -403,6 +484,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         })
       );
     }
+    const platform: SocialPlatform = flow === 'instagram_login' ? 'instagram' : flow;
 
     const cookieNonce = parseCookieHeader(req.headers.cookie, SOCIAL_OAUTH_NONCE_COOKIE);
     clearNonceCookie(res);
@@ -421,7 +503,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     const stateParam = typeof req.query.state === 'string' ? req.query.state : undefined;
     const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
 
-    const verified = consumeSocialOAuthState(stateParam, platform, cookieNonce);
+    const verified = consumeSocialOAuthState(stateParam, flow, cookieNonce);
     if (!verified.ok) {
       return res.status(400).type('html').send(
         renderSocialOAuthCallbackHtml({
@@ -446,6 +528,95 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     try {
       if (!isSocialEncryptionConfigured()) {
         throw new Error('Social token encryption key is not configured on the server.');
+      }
+
+      if (flow === 'instagram_login') {
+        const cfg = getInstagramLoginConfig();
+        const token = await exchangeInstagramLoginCodeForLongLivedToken(code, cfg.redirectUri, fetchFn);
+        const profile = await getInstagramLoginProfile(token.accessToken, fetchFn);
+        const grantedScopes =
+          token.permissions.length > 0 ? token.permissions : ['instagram_business_basic'];
+        const existing = findSocialAccountByProviderAndType(
+          tenantId,
+          'instagram',
+          profile.userId,
+          'instagram_login'
+        );
+        const id = existing
+          ? existing.id
+          : `soc_igl_${crypto.createHash('sha256').update(`${tenantId}:instagram_login:${profile.userId}`).digest('hex').slice(0, 12)}`;
+        const now = new Date().toISOString();
+        const record: SocialAccountRecord = {
+          id,
+          tenantId,
+          platform: 'instagram',
+          providerAccountId: profile.userId,
+          accountName: profile.name || profile.username || `Instagram ${profile.userId}`,
+          username: profile.username,
+          accountType: 'instagram_login',
+          avatarUrl: profile.profilePictureUrl,
+          status: 'connected',
+          permissions: buildInstagramLoginPermissionGrants(grantedScopes),
+          accessTokenEnc: encryptSocialToken(token.accessToken),
+          tokenExpiresAt: token.expiresAt,
+          refreshSupported: true,
+          scope: grantedScopes.join(','),
+          providerIdentifiers: {
+            authMode: 'instagram_login',
+            igUserId: profile.userId,
+            appScopedId: profile.appScopedId,
+            ...(profile.accountType ? { igAccountType: profile.accountType } : {}),
+            ...(typeof profile.followersCount === 'number'
+              ? { followersCount: String(profile.followersCount) }
+              : {}),
+            ...(typeof profile.mediaCount === 'number'
+              ? { mediaCount: String(profile.mediaCount) }
+              : {}),
+          },
+          connectedAt: existing?.connectedAt || now,
+          connectedBy: userName,
+          lastSyncAt: now,
+          lastError: undefined,
+        };
+        saveSocialAccount(record);
+
+        if (grantedScopes.includes('instagram_business_manage_messages') || grantedScopes.includes('instagram_business_manage_comments')) {
+          const subFields = [
+            ...(grantedScopes.includes('instagram_business_manage_messages') ? ['messages', 'messaging_postbacks', 'messaging_seen'] : []),
+            ...(grantedScopes.includes('instagram_business_manage_comments') ? ['comments'] : []),
+          ];
+          const subscribed = await subscribeInstagramLoginWebhooks(token.accessToken, subFields, fetchFn)
+            .then((r) => Boolean(r.success))
+            .catch(() => false);
+          if (subscribed) {
+            updateSocialAccountTokens(id, {
+              providerIdentifiers: {
+                ...record.providerIdentifiers,
+                webhookSubscribed: 'true',
+                webhookSubscribedAt: new Date().toISOString(),
+              },
+            });
+          }
+        }
+
+        pushSyncLog({
+          tenantId,
+          accountId: id,
+          platform: 'instagram',
+          action: 'oauth_connect_instagram_login',
+          status: 'ok',
+          message: `Connected Instagram Login account @${profile.username || profile.userId}${token.isLongLived ? ' (long-lived token)' : ' (short-lived token)'}.`,
+        });
+        auditLogger(
+          tenantId,
+          userName,
+          `Connected Instagram Login account ${record.accountName}`,
+          'social_account',
+          id
+        );
+        return res.status(200).type('html').send(
+          renderSocialOAuthCallbackHtml({ ok: true, platform: 'instagram', connectedCount: 1 })
+        );
       }
 
       if (platform === 'facebook' || platform === 'instagram') {
@@ -526,11 +697,15 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
             }
           } else if (page.instagramBusinessAccount) {
             const ig = page.instagramBusinessAccount;
-            const existing = findSocialAccountByProvider('instagram', ig.id);
-            const id =
-              existing && existing.tenantId === tenantId
-                ? existing.id
-                : `soc_ig_${crypto.createHash('sha256').update(`${tenantId}:${ig.id}`).digest('hex').slice(0, 12)}`;
+            const existing = findSocialAccountByProviderAndType(
+              tenantId,
+              'instagram',
+              ig.id,
+              'instagram_business'
+            );
+            const id = existing
+              ? existing.id
+              : `soc_ig_${crypto.createHash('sha256').update(`${tenantId}:${ig.id}`).digest('hex').slice(0, 12)}`;
             const record: SocialAccountRecord = {
               id,
               tenantId,
@@ -548,6 +723,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
               refreshSupported: false,
               scope: grantedScopes.join(','),
               providerIdentifiers: {
+                authMode: 'facebook_login',
                 igUserId: ig.id,
                 linkedPageId: page.id,
                 linkedPageName: page.name,
@@ -729,6 +905,31 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         return res.status(400).json({ error: 'Account is disconnected. Reconnect via OAuth.' });
       }
       const accessToken = decryptSocialToken(account.accessTokenEnc);
+
+      if (isInstagramLoginAccount(account)) {
+        const refreshed = await refreshInstagramLoginLongLivedToken(accessToken, fetchFn);
+        const profile = await getInstagramLoginProfile(refreshed.accessToken, fetchFn).catch(() => null);
+        const updated = updateSocialAccountTokens(account.id, {
+          accessTokenEnc: encryptSocialToken(refreshed.accessToken),
+          tokenExpiresAt: refreshed.expiresAt || account.tokenExpiresAt,
+          accountName: profile?.name || account.accountName,
+          username: profile?.username || account.username,
+          avatarUrl: profile?.profilePictureUrl || account.avatarUrl,
+          lastRefreshAt: now,
+          lastError: undefined,
+          status: 'connected',
+        });
+        pushSyncLog({
+          tenantId: account.tenantId,
+          accountId: account.id,
+          platform: 'instagram',
+          action: 'token_refresh_instagram_login',
+          status: 'ok',
+          message: 'Instagram Login long-lived token refreshed.',
+        });
+        return res.json({ account: toFreshPublicAccount(updated!) });
+      }
+
       const info = await verifyMetaTokenInfo(
         accessToken,
         account.providerAccountId,
@@ -802,6 +1003,56 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         return res.json({ account: toPublicSocialAccount(updated!) });
       }
 
+      if (isInstagramLoginAccount(account)) {
+        const profile = await getInstagramLoginProfile(token, fetchFn);
+        let webhookSubscribed = account.providerIdentifiers.webhookSubscribed;
+        let webhookSubscribedAt = account.providerIdentifiers.webhookSubscribedAt;
+        if (hasGrantedScope(account, 'instagram_business_manage_messages') || hasGrantedScope(account, 'instagram_business_manage_comments')) {
+          const fields = [
+            ...(hasGrantedScope(account, 'instagram_business_manage_messages') ? ['messages', 'messaging_postbacks', 'messaging_seen'] : []),
+            ...(hasGrantedScope(account, 'instagram_business_manage_comments') ? ['comments'] : []),
+          ];
+          const subOk = await subscribeInstagramLoginWebhooks(token, fields, fetchFn)
+            .then((r) => Boolean(r.success))
+            .catch(() => false);
+          if (subOk) {
+            webhookSubscribed = 'true';
+            webhookSubscribedAt = new Date().toISOString();
+          }
+        }
+        const updated = updateSocialAccountTokens(account.id, {
+          accountName: profile.name || profile.username || account.accountName,
+          username: profile.username || account.username,
+          avatarUrl: profile.profilePictureUrl || account.avatarUrl,
+          status: 'connected',
+          lastSyncAt: new Date().toISOString(),
+          lastError: undefined,
+          providerIdentifiers: {
+            ...account.providerIdentifiers,
+            authMode: 'instagram_login',
+            igUserId: profile.userId,
+            appScopedId: profile.appScopedId,
+            ...(typeof profile.followersCount === 'number'
+              ? { followersCount: String(profile.followersCount) }
+              : {}),
+            ...(typeof profile.mediaCount === 'number'
+              ? { mediaCount: String(profile.mediaCount) }
+              : {}),
+            ...(webhookSubscribed ? { webhookSubscribed } : {}),
+            ...(webhookSubscribedAt ? { webhookSubscribedAt } : {}),
+          },
+        });
+        pushSyncLog({
+          tenantId: account.tenantId,
+          accountId: account.id,
+          platform: 'instagram',
+          action: 'sync_instagram_login',
+          status: 'ok',
+          message: `Synced Instagram Login account @${profile.username || profile.userId}.`,
+        });
+        return res.json({ account: toFreshPublicAccount(updated!) });
+      }
+
       const info = await verifyMetaTokenInfo(token, account.providerAccountId, 'id,name,username', fetchFn);
       let webhookSubscribed = account.providerIdentifiers.webhookSubscribed;
       let webhookSubscribedAt = account.providerIdentifiers.webhookSubscribedAt;
@@ -863,6 +1114,43 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     }
     if (!account.accessTokenEnc || account.status === 'disconnected') {
       return res.status(400).json({ error: 'Account is disconnected. Connect via OAuth first.' });
+    }
+    if (isInstagramLoginAccount(account)) {
+      try {
+        const token = decryptSocialToken(account.accessTokenEnc);
+        const fields = ['messages', 'comments', 'messaging_postbacks', 'messaging_seen'];
+        const result = await subscribeInstagramLoginWebhooks(token, fields, fetchFn);
+        const updated = updateSocialAccountTokens(account.id, {
+          providerIdentifiers: {
+            ...account.providerIdentifiers,
+            webhookSubscribed: result.success ? 'true' : 'false',
+            webhookSubscribedAt: new Date().toISOString(),
+          },
+        });
+        pushSyncLog({
+          tenantId: account.tenantId,
+          accountId: account.id,
+          platform: 'instagram',
+          action: 'webhook_subscribe_instagram_login',
+          status: result.success ? 'ok' : 'failed',
+          message: result.success
+            ? `Subscribed Instagram Login account to ${fields.join(', ')}.`
+            : 'Meta did not confirm Instagram Login webhook subscription.',
+        });
+        return res.json({ account: toFreshPublicAccount(updated!), subscribed: Boolean(result.success) });
+      } catch (err) {
+        const msg = formatInstagramLoginError(err);
+        if (isTokenExpiredError(err)) setSocialAccountStatus(account.id, 'needs_reauth', msg);
+        pushSyncLog({
+          tenantId: account.tenantId,
+          accountId: account.id,
+          platform: 'instagram',
+          action: 'webhook_subscribe_instagram_login',
+          status: 'failed',
+          message: msg,
+        });
+        return res.status(mapProviderErrorStatus(err)).json({ error: msg });
+      }
     }
     const pageId = account.platform === 'instagram' ? account.providerIdentifiers.linkedPageId : account.providerAccountId;
     if (!pageId) {
@@ -935,7 +1223,9 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         return res.json({ platform: 'facebook', posts });
       }
       if (account.platform === 'instagram') {
-        const posts = await listInstagramMedia(account.providerAccountId, token, limit, fetchFn);
+        const posts = isInstagramLoginAccount(account)
+          ? await listInstagramLoginMedia(token, limit, fetchFn)
+          : await listInstagramMedia(account.providerAccountId, token, limit, fetchFn);
         return res.json({ platform: 'instagram', posts });
       }
       const posts = await listTikTokVideos(token, limit, fetchFn);
@@ -973,83 +1263,435 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       return res.status(400).json({ error: 'link must be a valid public HTTP/HTTPS URL.' });
     }
 
-    try {
-      const token = decryptSocialToken(account.accessTokenEnc);
-      if (account.platform === 'facebook') {
-        if (!message?.trim() && !imageUrl) {
-          return res.status(400).json({ error: 'Provide a post message or an image URL.' });
+    const publishToAccount = async (
+      target: SocialAccountRecord,
+      input: {
+        message?: string;
+        caption?: string;
+        imageUrl?: string;
+        videoUrl?: string;
+        link?: string;
+        mode?: 'direct' | 'draft';
+        privacyLevel?: 'PUBLIC_TO_EVERYONE' | 'MUTUAL_FOLLOW_FRIENDS' | 'SELF_ONLY';
+      },
+      publishedBy: string
+    ): Promise<{ ok: true; id: string; containerId?: string; permalink?: string } | { ok: false; error: string; status: number }> => {
+      const text = (input.caption || input.message || '').trim();
+      const mediaType: 'text' | 'link' | 'image' | 'video' = input.videoUrl
+        ? 'video'
+        : input.imageUrl
+          ? 'image'
+          : input.link
+            ? 'link'
+            : 'text';
+
+      if (!target.accessTokenEnc || target.status === 'disconnected') {
+        return { ok: false, error: 'Account is disconnected.', status: 400 };
+      }
+
+      try {
+        const token = decryptSocialToken(target.accessTokenEnc);
+        if (target.platform === 'facebook') {
+          if (!text && !input.imageUrl && !input.link) {
+            return { ok: false, error: 'Provide a post message, link, or public image URL.', status: 400 };
+          }
+          const created = await publishFacebookPagePost(
+            target.providerAccountId,
+            token,
+            { message: text || undefined, imageUrl: input.imageUrl, link: input.link },
+            fetchFn
+          );
+          pushSyncLog({
+            tenantId: target.tenantId,
+            accountId: target.id,
+            platform: 'facebook',
+            action: 'publish',
+            status: 'ok',
+            message: `Published Facebook post ${created.id}.`,
+          });
+          recordPublishedPost({
+            tenantId: target.tenantId,
+            accountId: target.id,
+            accountName: target.accountName,
+            platform: 'facebook',
+            accountType: target.accountType,
+            mediaType,
+            caption: text || undefined,
+            mediaUrl: input.imageUrl || input.videoUrl,
+            link: input.link,
+            externalPostId: created.id,
+            status: 'published',
+            publishedBy,
+          });
+          return { ok: true, id: created.id };
         }
-        const created = await publishFacebookPagePost(
-          account.providerAccountId,
+
+        if (target.platform === 'instagram') {
+          if (isInstagramLoginAccount(target)) {
+            if (!input.imageUrl && !input.videoUrl) {
+              return { ok: false, error: 'Instagram publishing requires a public imageUrl or videoUrl.', status: 400 };
+            }
+            const created = await publishInstagramLoginMedia(
+              token,
+              { imageUrl: input.imageUrl, videoUrl: input.videoUrl, caption: text || undefined },
+              fetchFn
+            );
+            pushSyncLog({
+              tenantId: target.tenantId,
+              accountId: target.id,
+              platform: 'instagram',
+              action: 'publish_instagram_login',
+              status: 'ok',
+              message: `Published Instagram Login media ${created.id}.`,
+            });
+            recordPublishedPost({
+              tenantId: target.tenantId,
+              accountId: target.id,
+              accountName: target.accountName,
+              platform: 'instagram',
+              accountType: target.accountType,
+              mediaType,
+              caption: text || undefined,
+              mediaUrl: input.videoUrl || input.imageUrl,
+              externalPostId: created.id,
+              permalink: created.permalink,
+              status: 'published',
+              publishedBy,
+            });
+            return { ok: true, id: created.id, containerId: created.containerId, permalink: created.permalink };
+          }
+
+          if (!input.imageUrl) {
+            return { ok: false, error: 'Legacy Instagram (Facebook Page) publishing requires a public imageUrl.', status: 400 };
+          }
+          const created = await publishInstagramMedia(
+            target.providerAccountId,
+            token,
+            { imageUrl: input.imageUrl, caption: text || undefined },
+            fetchFn
+          );
+          pushSyncLog({
+            tenantId: target.tenantId,
+            accountId: target.id,
+            platform: 'instagram',
+            action: 'publish',
+            status: 'ok',
+            message: `Published Instagram media ${created.id}.`,
+          });
+          recordPublishedPost({
+            tenantId: target.tenantId,
+            accountId: target.id,
+            accountName: target.accountName,
+            platform: 'instagram',
+            accountType: target.accountType,
+            mediaType,
+            caption: text || undefined,
+            mediaUrl: input.imageUrl,
+            externalPostId: created.id,
+            status: 'published',
+            publishedBy,
+          });
+          return { ok: true, id: created.id, containerId: created.containerId };
+        }
+
+        // TikTok
+        if (!input.videoUrl) {
+          return { ok: false, error: 'TikTok publishing requires a public videoUrl (PULL_FROM_URL).', status: 400 };
+        }
+        const created = await initTikTokVideoPublish(
           token,
-          { message: message?.trim() || caption?.trim(), imageUrl, link },
+          {
+            videoUrl: input.videoUrl,
+            title: text || undefined,
+            mode: input.mode === 'draft' ? 'draft' : 'direct',
+            privacyLevel: input.privacyLevel,
+          },
           fetchFn
         );
         pushSyncLog({
-          tenantId: account.tenantId,
-          accountId: account.id,
-          platform: 'facebook',
+          tenantId: target.tenantId,
+          accountId: target.id,
+          platform: 'tiktok',
           action: 'publish',
           status: 'ok',
-          message: `Published Facebook post ${created.id}.`,
+          message: `Initialized TikTok video publish (${created.publishId}).`,
         });
-        return res.status(201).json({ published: true, platform: 'facebook', id: created.id });
-      }
-      if (account.platform === 'instagram') {
-        if (!imageUrl) {
-          return res.status(400).json({ error: 'Instagram publishing requires a public imageUrl.' });
+        recordPublishedPost({
+          tenantId: target.tenantId,
+          accountId: target.id,
+          accountName: target.accountName,
+          platform: 'tiktok',
+          accountType: target.accountType,
+          mediaType: 'video',
+          caption: text || undefined,
+          mediaUrl: input.videoUrl,
+          externalPostId: created.publishId,
+          status: 'published',
+          publishedBy,
+        });
+        return { ok: true, id: created.publishId };
+      } catch (err) {
+        const msg = isInstagramLoginAccount(target)
+          ? formatInstagramLoginError(err)
+          : err instanceof Error
+            ? err.message
+            : 'Publishing failed.';
+        if (isTokenExpiredError(err)) {
+          setSocialAccountStatus(target.id, 'needs_reauth', msg);
         }
-        const created = await publishInstagramMedia(
-          account.providerAccountId,
-          token,
-          { imageUrl, caption: caption?.trim() || message?.trim() },
-          fetchFn
-        );
         pushSyncLog({
-          tenantId: account.tenantId,
-          accountId: account.id,
-          platform: 'instagram',
+          tenantId: target.tenantId,
+          accountId: target.id,
+          platform: target.platform,
           action: 'publish',
-          status: 'ok',
-          message: `Published Instagram media ${created.id}.`,
+          status: 'failed',
+          message: msg,
         });
-        return res.status(201).json({ published: true, platform: 'instagram', id: created.id, containerId: created.containerId });
+        recordPublishedPost({
+          tenantId: target.tenantId,
+          accountId: target.id,
+          accountName: target.accountName,
+          platform: target.platform,
+          accountType: target.accountType,
+          mediaType,
+          caption: text || undefined,
+          mediaUrl: input.videoUrl || input.imageUrl,
+          link: input.link,
+          status: 'failed',
+          error: msg,
+          publishedBy,
+        });
+        return { ok: false, error: msg, status: mapProviderErrorStatus(err) };
       }
-      // TikTok
-      if (!videoUrl) {
-        return res.status(400).json({ error: 'TikTok publishing requires a public videoUrl (PULL_FROM_URL).' });
-      }
-      const created = await initTikTokVideoPublish(
-        token,
-        {
-          videoUrl,
-          title: caption?.trim() || message?.trim(),
-          mode: mode === 'draft' ? 'draft' : 'direct',
-          privacyLevel,
-        },
-        fetchFn
-      );
-      pushSyncLog({
-        tenantId: account.tenantId,
-        accountId: account.id,
-        platform: 'tiktok',
-        action: 'publish',
-        status: 'ok',
-        message: `Initialized TikTok video publish (${created.publishId}).`,
-      });
-      return res.status(201).json({ published: true, platform: 'tiktok', id: created.publishId });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Publishing failed.';
-      pushSyncLog({
-        tenantId: account.tenantId,
-        accountId: account.id,
-        platform: account.platform,
-        action: 'publish',
-        status: 'failed',
-        message: msg,
-      });
-      return res.status(mapProviderErrorStatus(err)).json({ error: msg });
+    };
+
+    const result = await publishToAccount(
+      account,
+      { message, caption, imageUrl, videoUrl, link, mode, privacyLevel },
+      req.auth!.name
+    );
+    if (!result.ok) {
+      return res.status(result.status).json({ error: result.error });
     }
+    return res.status(201).json({
+      published: true,
+      platform: account.platform,
+      id: result.id,
+      ...(result.containerId ? { containerId: result.containerId } : {}),
+      ...(result.permalink ? { permalink: result.permalink } : {}),
+    });
+  });
+
+  app.get('/api/v1/social/published-posts', requireAuth, requireSettingsView, (req, res) => {
+    const limit = Math.min(Math.max(Number(req.query.limit) || 100, 1), 300);
+    res.json({ posts: listPublishedPosts(req.auth!.tenantId, limit) });
+  });
+
+  app.post('/api/v1/social/publish-multi', requireAuth, requireSettingsManage, async (req, res) => {
+    const auth = req.auth!;
+    const { accountIds, message, caption, imageUrl, videoUrl, link, mode, privacyLevel } = (req.body || {}) as {
+      accountIds?: string[];
+      message?: string;
+      caption?: string;
+      imageUrl?: string;
+      videoUrl?: string;
+      link?: string;
+      mode?: 'direct' | 'draft';
+      privacyLevel?: 'PUBLIC_TO_EVERYONE' | 'MUTUAL_FOLLOW_FRIENDS' | 'SELF_ONLY';
+    };
+
+    if (!Array.isArray(accountIds) || accountIds.length === 0) {
+      return res.status(400).json({ error: 'Select at least one connected social account.' });
+    }
+    if (accountIds.length > 20) {
+      return res.status(400).json({ error: 'Cannot publish to more than 20 accounts at once.' });
+    }
+    if (imageUrl && !isValidPublicHttpsUrl(imageUrl)) {
+      return res.status(400).json({ error: 'imageUrl must be a valid public HTTP/HTTPS URL.' });
+    }
+    if (videoUrl && !isValidPublicHttpsUrl(videoUrl)) {
+      return res.status(400).json({ error: 'videoUrl must be a valid public HTTP/HTTPS URL.' });
+    }
+    if (link && !isValidPublicHttpsUrl(link)) {
+      return res.status(400).json({ error: 'link must be a valid public HTTP/HTTPS URL.' });
+    }
+
+    const text = (caption || message || '').trim();
+    const mediaType: 'text' | 'link' | 'image' | 'video' = videoUrl
+      ? 'video'
+      : imageUrl
+        ? 'image'
+        : link
+          ? 'link'
+          : 'text';
+
+    const results: Array<{
+      accountId: string;
+      accountName: string;
+      platform: SocialPlatform;
+      accountType: string;
+      ok: boolean;
+      id?: string;
+      permalink?: string;
+      error?: string;
+    }> = [];
+
+    for (const accId of accountIds) {
+      const target = findSocialAccountById(String(accId || ''));
+      if (!target || target.tenantId !== auth.tenantId) {
+        results.push({
+          accountId: String(accId),
+          accountName: String(accId),
+          platform: 'facebook',
+          accountType: 'unknown',
+          ok: false,
+          error: 'Account not found in this workspace.',
+        });
+        continue;
+      }
+      if (!target.accessTokenEnc || target.status !== 'connected') {
+        const msg = 'Account is disconnected or needs re-authentication.';
+        recordPublishedPost({
+          tenantId: target.tenantId,
+          accountId: target.id,
+          accountName: target.accountName,
+          platform: target.platform,
+          accountType: target.accountType,
+          mediaType,
+          caption: text || undefined,
+          mediaUrl: videoUrl || imageUrl,
+          link,
+          status: 'failed',
+          error: msg,
+          publishedBy: auth.name,
+        });
+        results.push({
+          accountId: target.id,
+          accountName: target.accountName,
+          platform: target.platform,
+          accountType: target.accountType,
+          ok: false,
+          error: msg,
+        });
+        continue;
+      }
+
+      try {
+        const token = decryptSocialToken(target.accessTokenEnc);
+        let extId: string;
+        let permalink: string | undefined;
+
+        if (target.platform === 'facebook') {
+          if (!text && !imageUrl && !link) throw new Error('Provide a post message, link, or public image URL.');
+          const created = await publishFacebookPagePost(
+            target.providerAccountId,
+            token,
+            { message: text || undefined, imageUrl, link },
+            fetchFn
+          );
+          extId = created.id;
+        } else if (target.platform === 'instagram' && isInstagramLoginAccount(target)) {
+          if (!imageUrl && !videoUrl) throw new Error('Instagram publishing requires a public image or video URL.');
+          const created = await publishInstagramLoginMedia(
+            token,
+            { imageUrl, videoUrl, caption: text || undefined },
+            fetchFn
+          );
+          extId = created.id;
+          permalink = created.permalink;
+        } else if (target.platform === 'instagram') {
+          if (!imageUrl) throw new Error('Legacy Instagram (Facebook Page) publishing requires a public image URL.');
+          const created = await publishInstagramMedia(
+            target.providerAccountId,
+            token,
+            { imageUrl, caption: text || undefined },
+            fetchFn
+          );
+          extId = created.id;
+        } else {
+          if (!videoUrl) throw new Error('TikTok publishing requires a public video URL (PULL_FROM_URL).');
+          const created = await initTikTokVideoPublish(
+            token,
+            { videoUrl, title: text || undefined, mode: mode === 'draft' ? 'draft' : 'direct', privacyLevel },
+            fetchFn
+          );
+          extId = created.publishId;
+        }
+
+        pushSyncLog({
+          tenantId: target.tenantId,
+          accountId: target.id,
+          platform: target.platform,
+          action: 'publish_multi',
+          status: 'ok',
+          message: `Published to ${target.accountName} (${extId}).`,
+        });
+        recordPublishedPost({
+          tenantId: target.tenantId,
+          accountId: target.id,
+          accountName: target.accountName,
+          platform: target.platform,
+          accountType: target.accountType,
+          mediaType,
+          caption: text || undefined,
+          mediaUrl: videoUrl || imageUrl,
+          link,
+          externalPostId: extId,
+          permalink,
+          status: 'published',
+          publishedBy: auth.name,
+        });
+        results.push({
+          accountId: target.id,
+          accountName: target.accountName,
+          platform: target.platform,
+          accountType: target.accountType,
+          ok: true,
+          id: extId,
+          permalink,
+        });
+      } catch (err) {
+        const msg = isInstagramLoginAccount(target)
+          ? formatInstagramLoginError(err)
+          : err instanceof Error
+            ? err.message
+            : 'Publishing failed.';
+        if (isTokenExpiredError(err)) setSocialAccountStatus(target.id, 'needs_reauth', msg);
+        pushSyncLog({
+          tenantId: target.tenantId,
+          accountId: target.id,
+          platform: target.platform,
+          action: 'publish_multi',
+          status: 'failed',
+          message: msg,
+        });
+        recordPublishedPost({
+          tenantId: target.tenantId,
+          accountId: target.id,
+          accountName: target.accountName,
+          platform: target.platform,
+          accountType: target.accountType,
+          mediaType,
+          caption: text || undefined,
+          mediaUrl: videoUrl || imageUrl,
+          link,
+          status: 'failed',
+          error: msg,
+          publishedBy: auth.name,
+        });
+        results.push({
+          accountId: target.id,
+          accountName: target.accountName,
+          platform: target.platform,
+          accountType: target.accountType,
+          ok: false,
+          error: msg,
+        });
+      }
+    }
+
+    const okCount = results.filter((r) => r.ok).length;
+    res.status(okCount > 0 ? 201 : 400).json({ results, okCount, failCount: results.length - okCount });
   });
 
   app.get('/api/v1/social/accounts/:id/insights', requireAuth, requireSettingsView, async (req, res) => {
@@ -1072,6 +1714,10 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
             { name: 'video_count', title: 'Videos', period: 'lifetime', value: profile.videoCount ?? null },
           ],
         });
+      }
+      if (isInstagramLoginAccount(account)) {
+        const result = await getInstagramLoginInsights(account.providerAccountId, token, fetchFn);
+        return res.json({ platform: 'instagram', metrics: result.metrics, note: result.note });
       }
       const metrics = await getMetaInsights(account.providerAccountId, token, account.platform, fetchFn);
       return res.json({ platform: account.platform, metrics });
@@ -1100,7 +1746,9 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     }
     try {
       const token = decryptSocialToken(account.accessTokenEnc);
-      const comments = await listMetaComments(objectId, token, account.platform, 25, fetchFn);
+      const comments = isInstagramLoginAccount(account)
+        ? await listInstagramLoginComments(objectId, token, 25, fetchFn)
+        : await listMetaComments(objectId, token, account.platform, 25, fetchFn);
       return res.json({ platform: account.platform, comments });
     } catch (err) {
       return res.status(mapProviderErrorStatus(err)).json({
@@ -1125,7 +1773,9 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     if (!message) return res.status(400).json({ error: 'Reply message is required.' });
     try {
       const token = decryptSocialToken(account.accessTokenEnc);
-      const created = await replyToMetaComment(String(req.params.commentId), token, account.platform, message, fetchFn);
+      const created = isInstagramLoginAccount(account)
+        ? await replyToInstagramLoginComment(String(req.params.commentId), token, message, fetchFn)
+        : await replyToMetaComment(String(req.params.commentId), token, account.platform, message, fetchFn);
       return res.status(201).json({ replied: true, id: created.id });
     } catch (err) {
       return res.status(mapProviderErrorStatus(err)).json({
@@ -1174,10 +1824,13 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     async (req, res) => {
       const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from(typeof req.body === 'string' ? req.body : JSON.stringify(req.body || {}));
       const sig = req.header('X-Hub-Signature-256');
-      const appSecret = getMetaConfig().appSecret;
+      const metaSecret = getMetaConfig().appSecret;
+      const igLoginSecret = getInstagramLoginConfig().appSecret;
+      const validMetaSig = Boolean(metaSecret && verifyMetaWebhookSignature(rawBody, sig, metaSecret));
+      const validIgSig = Boolean(igLoginSecret && verifyMetaWebhookSignature(rawBody, sig, igLoginSecret));
 
-      if (!appSecret || !verifyMetaWebhookSignature(rawBody, sig, appSecret)) {
-        return res.status(401).json({ error: 'Invalid Meta webhook signature.' });
+      if (!validMetaSig && !validIgSig) {
+        return res.status(401).json({ error: 'Invalid Meta/Instagram webhook signature.' });
       }
 
       let payload: unknown;
@@ -1208,9 +1861,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         }
         markWebhookEventProcessed(dedupeKey);
 
-        const accounts = findSocialAccountsByProvider(ev.platform, ev.providerAccountId).filter(
-          (a) => a.status !== 'disconnected'
-        );
+        const accounts = findSocialAccountsForWebhook(ev.platform, ev.providerAccountId);
         if (accounts.length === 0) {
           ignored += 1;
           recordWebhookEvent({
@@ -1308,8 +1959,10 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
             let fetchedProfile: { name?: string; username?: string; avatarUrl?: string } | null = null;
             if (needsProfileFetch && account.accessTokenEnc) {
               try {
-                const pageToken = decryptSocialToken(account.accessTokenEnc);
-                fetchedProfile = await fetchMetaSenderProfile(ev.platform, partnerExt, pageToken, fetchFn);
+                const token = decryptSocialToken(account.accessTokenEnc);
+                fetchedProfile = isInstagramLoginAccount(account)
+                  ? await fetchInstagramLoginSenderProfile(partnerExt, token, fetchFn)
+                  : await fetchMetaSenderProfile(ev.platform, partnerExt, token, fetchFn);
               } catch {
                 fetchedProfile = null;
               }
@@ -1836,6 +2489,9 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
           continue;
         }
         const matchedAccount =
+          (convPlatform === ident.platform && conv.providerAccountId
+            ? accounts.find((a) => a.id === conv.providerAccountId && a.platform === ident.platform && a.status === 'connected')
+            : undefined) ||
           accounts.find((a) => a.id === ident.sourceAccountId && a.platform === ident.platform && a.status === 'connected') ||
           accounts.find((a) => a.platform === ident.platform && a.status === 'connected');
         channels.push({
@@ -1917,7 +2573,10 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
 
     const account = accountId
       ? findSocialAccountById(accountId)
-      : findSocialAccountById(ident.sourceAccountId || '') ||
+      : (conv.platform === normPlatform && conv.providerAccountId
+          ? findSocialAccountById(conv.providerAccountId)
+          : undefined) ||
+        findSocialAccountById(ident.sourceAccountId || '') ||
         listSocialAccounts(tenantId).find((a) => a.platform === normPlatform && a.status === 'connected');
 
     if (!account || account.tenantId !== tenantId || account.platform !== normPlatform) {
@@ -1935,7 +2594,9 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       const sent =
         normPlatform === 'facebook'
           ? await sendFacebookMessage(token, ident.externalId, cleanContent, fetchFn, attachment)
-          : await sendInstagramMessage(token, account.providerAccountId, ident.externalId, cleanContent, fetchFn, attachment);
+          : isInstagramLoginAccount(account)
+            ? await sendInstagramLoginMessage(token, ident.externalId, cleanContent, fetchFn, attachment)
+            : await sendInstagramMessage(token, account.providerAccountId, ident.externalId, cleanContent, fetchFn, attachment);
 
       const now = new Date().toISOString();
       const msgId = `m_${crypto.randomBytes(6).toString('hex')}`;
@@ -2016,7 +2677,9 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
 
       res.status(201).json({ message, conversation: conv, messageSource: sourceMeta });
     } catch (err) {
-      const msg = formatMetaMessagingError(err, normPlatform);
+      const msg = isInstagramLoginAccount(account)
+        ? formatInstagramLoginError(err)
+        : formatMetaMessagingError(err, normPlatform);
       if (isTokenExpiredError(err)) {
         setSocialAccountStatus(account.id, 'needs_reauth', msg);
       }

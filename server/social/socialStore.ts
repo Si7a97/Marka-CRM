@@ -9,6 +9,7 @@ import type {
   SocialAccountStatus,
   SocialPermissionGrant,
   SocialPlatform,
+  SocialPublishedPostRecord,
   SocialSyncLogRecord,
   SocialWebhookEventRecord,
 } from '../../src/types.ts';
@@ -26,9 +27,10 @@ import type {
 const META_KEY = 'social_integration_v1';
 const MAX_WEBHOOK_EVENTS = 300;
 const MAX_SYNC_LOGS = 300;
+const MAX_PUBLISHED_POSTS = 500;
 const WEBHOOK_DEDUPE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
-export type SocialAccountType = 'facebook_page' | 'instagram_business' | 'tiktok_user';
+export type SocialAccountType = 'facebook_page' | 'instagram_business' | 'instagram_login' | 'tiktok_user';
 
 export interface SocialAccountRecord {
   id: string;
@@ -64,6 +66,7 @@ interface SocialState {
   webhookEvents: SocialWebhookEventRecord[];
   webhookDedupe: Record<string, number>;
   syncLogs: SocialSyncLogRecord[];
+  publishedPosts?: SocialPublishedPostRecord[];
 }
 
 function emptyState(): SocialState {
@@ -74,6 +77,7 @@ function emptyState(): SocialState {
     webhookEvents: [],
     webhookDedupe: {},
     syncLogs: [],
+    publishedPosts: [],
   };
 }
 
@@ -186,6 +190,7 @@ export async function hydrateSocialStore(): Promise<void> {
           webhookEvents: Array.isArray(stored.webhookEvents) ? stored.webhookEvents : [],
           webhookDedupe: stored.webhookDedupe && typeof stored.webhookDedupe === 'object' ? stored.webhookDedupe : {},
           syncLogs: Array.isArray(stored.syncLogs) ? stored.syncLogs : [],
+          publishedPosts: Array.isArray(stored.publishedPosts) ? stored.publishedPosts : [],
         };
         pruneWebhookDedupe(Date.now());
       }
@@ -231,6 +236,26 @@ export function findSocialAccountByProvider(
 ): SocialAccountRecord | undefined {
   return Object.values(state.accounts).find(
     (a) => a.platform === platform && a.providerAccountId === providerAccountId
+  );
+}
+
+/**
+ * Lookup scoped by tenant + platform + providerAccountId + accountType so legacy
+ * `instagram_business` (Facebook Login) and new `instagram_login` (Instagram Login)
+ * accounts never collide or overwrite each other even for the same Instagram user ID.
+ */
+export function findSocialAccountByProviderAndType(
+  tenantId: string,
+  platform: SocialPlatform,
+  providerAccountId: string,
+  accountType: SocialAccountType
+): SocialAccountRecord | undefined {
+  return Object.values(state.accounts).find(
+    (a) =>
+      a.tenantId === tenantId &&
+      a.platform === platform &&
+      a.providerAccountId === providerAccountId &&
+      a.accountType === accountType
   );
 }
 
@@ -335,6 +360,24 @@ export function findSocialAccountsByProvider(
 ): SocialAccountRecord[] {
   return Object.values(state.accounts).filter(
     (a) => a.platform === platform && a.providerAccountId === providerAccountId
+  );
+}
+
+/**
+ * Matches webhook entry IDs strictly within the same platform against
+ * providerAccountId, igUserId, or appScopedId (for Instagram Login accounts).
+ */
+export function findSocialAccountsForWebhook(
+  platform: SocialPlatform,
+  entryId: string
+): SocialAccountRecord[] {
+  return Object.values(state.accounts).filter(
+    (a) =>
+      a.platform === platform &&
+      a.status !== 'disconnected' &&
+      (a.providerAccountId === entryId ||
+        a.providerIdentifiers?.igUserId === entryId ||
+        a.providerIdentifiers?.appScopedId === entryId)
   );
 }
 
@@ -557,6 +600,30 @@ export function recordWebhookEvent(entry: Omit<SocialWebhookEventRecord, 'id' | 
 
 export function listWebhookEvents(tenantId: string, limit = 50): SocialWebhookEventRecord[] {
   return state.webhookEvents.filter((e) => e.tenantId === tenantId).slice(0, limit);
+}
+
+// ==================== PUBLISHED POSTS HISTORY ====================
+
+export function recordPublishedPost(
+  entry: Omit<SocialPublishedPostRecord, 'id' | 'createdAt'> & { id?: string; createdAt?: string }
+): SocialPublishedPostRecord {
+  if (!Array.isArray(state.publishedPosts)) state.publishedPosts = [];
+  const record: SocialPublishedPostRecord = {
+    id: entry.id || `spub_${crypto.randomBytes(6).toString('hex')}`,
+    createdAt: entry.createdAt || new Date().toISOString(),
+    ...entry,
+  };
+  state.publishedPosts.unshift(record);
+  if (state.publishedPosts.length > MAX_PUBLISHED_POSTS) {
+    state.publishedPosts.length = MAX_PUBLISHED_POSTS;
+  }
+  schedulePersist();
+  return record;
+}
+
+export function listPublishedPosts(tenantId: string, limit = 100): SocialPublishedPostRecord[] {
+  const list = Array.isArray(state.publishedPosts) ? state.publishedPosts : [];
+  return list.filter((p) => p.tenantId === tenantId).slice(0, limit);
 }
 
 

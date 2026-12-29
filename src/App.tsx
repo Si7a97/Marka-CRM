@@ -30,6 +30,7 @@ import { SettingsPage, type SettingsTab } from './pages/SettingsPage.tsx';
 import { BusinessBuildPage } from './pages/BusinessBuildPage.tsx';
 import { HierarchyPage } from './pages/HierarchyPage.tsx';
 import { SubscriptionPage } from './pages/SubscriptionPage.tsx';
+import { SocialMediaPage } from './pages/SocialMediaPage.tsx';
 import { UXSettingsPage } from './pages/UXSettingsPage.tsx';
 
 const BUSINESS_USER_ALLOWED_PAGES: PageKey[] = [
@@ -685,6 +686,15 @@ export default function App() {
                 refreshDashboard();
               }}
               onContactMerged={() => void loadData(tenantId)}
+              onToast={showToast}
+            />
+          )}
+
+          {effectivePage === 'social' && !isBusinessUser && (
+            <SocialMediaPage
+              tenantId={tenantId}
+              lang={lang}
+              onNavigate={handleSafeNavigate}
               onToast={showToast}
             />
           )}

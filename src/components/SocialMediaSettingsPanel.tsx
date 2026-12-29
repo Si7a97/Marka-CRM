@@ -24,6 +24,7 @@ import {
   type ExtendedSocialOverview,
   type SocialCommentItem,
   type SocialInsightItem,
+  type SocialOAuthFlow,
   type SocialPostItem,
 } from '../lib/socialApi.ts';
 import { PlatformIcon } from './PlatformBadge.tsx';
@@ -59,7 +60,7 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
   const [webhookEvents, setWebhookEvents] = useState<SocialWebhookEventRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [connecting, setConnecting] = useState<SocialPlatform | null>(null);
+  const [connecting, setConnecting] = useState<SocialOAuthFlow | null>(null);
   const [busyAccountId, setBusyAccountId] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -143,7 +144,7 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
     }
   };
 
-  const handleConnect = async (platform: SocialPlatform) => {
+  const handleConnect = async (platform: SocialOAuthFlow) => {
     setConnecting(platform);
     try {
       const res = await socialApi.startOAuth(platform);
@@ -314,7 +315,10 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
   const platformInfo = overview.platforms.find((p) => p.platform === activePlatform)!;
   const platformAccounts = overview.accounts.filter((a) => a.platform === activePlatform);
   const selectedAccount = platformAccounts.find((a) => a.id === selectedAccountId) || null;
-  const displayCallbackUrl = `${window.location.origin}${overview.callbackPaths[activePlatform]}`;
+  const displayCallbackUrl =
+    activePlatform === 'instagram'
+      ? `${window.location.origin}${overview.instagramLoginCallbackPath || '/api/v1/social/oauth/callback/instagram_login'}`
+      : `${window.location.origin}${overview.callbackPaths[activePlatform]}`;
   const displayWebhookUrl =
     activePlatform === 'tiktok'
       ? `${window.location.origin}/api/v1/webhooks/social/tiktok`
@@ -357,7 +361,9 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
           const connectedCount = accs.filter((a) => a.status === 'connected').length;
           const needsReauthCount = accs.filter((a) => a.status === 'needs_reauth' || a.status === 'error').length;
           const isSelected = activePlatform === p && subView === 'overview';
-          const canConnect = overview.canManage && info.configured && overview.encryptionConfigured && connecting !== p;
+          const effectiveConfigured = p === 'instagram' ? Boolean(overview.instagramLoginConfigured) : info.configured;
+          const connectFlow: SocialOAuthFlow = p === 'instagram' ? 'instagram_login' : p;
+          const canConnect = overview.canManage && effectiveConfigured && overview.encryptionConfigured && connecting !== connectFlow;
           return (
             <div
               key={p}
@@ -431,11 +437,11 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
                   disabled={!canConnect}
                   onClick={(e) => {
                     e.stopPropagation();
-                    void handleConnect(p);
+                    void handleConnect(connectFlow);
                   }}
                   className="ar-btn-primary px-3 py-1.5 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                 >
-                  {connecting === p ? <Loader2 className="w-3 h-3 animate-spin" /> : <ExternalLink className="w-3 h-3" />}
+                  {connecting === connectFlow ? <Loader2 className="w-3 h-3 animate-spin" /> : <ExternalLink className="w-3 h-3" />}
                   <span>
                     {needsReauthCount > 0
                       ? isAr ? 'إعادة الربط' : 'Reconnect'
@@ -632,20 +638,47 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
                 </div>
               </div>
 
-              <button
-                type="button"
-                disabled={!overview.canManage || !platformInfo.configured || !overview.encryptionConfigured || connecting === activePlatform}
-                onClick={() => void handleConnect(activePlatform)}
-                className="ar-btn-primary px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-2 shrink-0 cursor-pointer disabled:opacity-50"
-              >
-                {connecting === activePlatform ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <ExternalLink className="w-3.5 h-3.5" />}
-                <span>
-                  {isAr ? `ربط ${platformInfo.label} عبر OAuth` : `Connect ${platformInfo.label}`}
-                </span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={
+                    !overview.canManage ||
+                    !(activePlatform === 'instagram' ? Boolean(overview.instagramLoginConfigured) : platformInfo.configured) ||
+                    !overview.encryptionConfigured ||
+                    connecting !== null
+                  }
+                  onClick={() => void handleConnect(activePlatform === 'instagram' ? 'instagram_login' : activePlatform)}
+                  className="ar-btn-primary px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-2 shrink-0 cursor-pointer disabled:opacity-50"
+                >
+                  {connecting === (activePlatform === 'instagram' ? 'instagram_login' : activePlatform) ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {activePlatform === 'instagram'
+                      ? isAr ? 'ربط Instagram (مستقل)' : 'Connect Instagram'
+                      : isAr ? `ربط ${platformInfo.label} عبر OAuth` : `Connect ${platformInfo.label}`}
+                  </span>
+                </button>
+                {activePlatform === 'instagram' && (
+                  <button
+                    type="button"
+                    disabled={!overview.canManage || !platformInfo.configured || !overview.encryptionConfigured || connecting !== null}
+                    onClick={() => void handleConnect('instagram')}
+                    className="ar-btn-secondary px-3 py-2 rounded-lg text-[11px] font-medium flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    <span>{isAr ? 'عبر Facebook (القديم)' : 'Via Facebook (Legacy)'}</span>
+                  </button>
+                )}
+              </div>
             </div>
 
-            {(!overview.encryptionConfigured || platformInfo.missingConfig.length > 0) && (
+            {(!overview.encryptionConfigured ||
+              (activePlatform === 'instagram'
+                ? (overview.instagramLoginMissingConfig || []).length > 0
+                : platformInfo.missingConfig.length > 0)) && (
               <div className="rounded-lg p-3 border text-xs space-y-1.5" style={{ backgroundColor: 'var(--ar-warning-soft)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}>
                 <div className="font-semibold flex items-center gap-1.5" style={{ color: 'var(--ar-warning)' }}>
                   <AlertTriangle className="w-3.5 h-3.5" />
@@ -657,7 +690,10 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
                       SOCIAL_TOKEN_ENCRYPTION_KEY / WA_AUTH_ENCRYPTION_KEY
                     </span>
                   )}
-                  {platformInfo.missingConfig.map((key) => (
+                  {(activePlatform === 'instagram'
+                    ? overview.instagramLoginMissingConfig || []
+                    : platformInfo.missingConfig
+                  ).map((key) => (
                     <span key={key} className="px-1.5 py-0.5 rounded bg-[var(--ar-surface)] border border-[var(--ar-border)] break-all">
                       {key}
                     </span>
@@ -733,6 +769,16 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
                               <sm.Icon className="w-3 h-3" />
                               {sm.label}
                             </span>
+                            {acc.platform === 'instagram' && (
+                              <span
+                                className="px-1.5 py-0.5 rounded text-[10px] font-medium"
+                                style={{ backgroundColor: 'var(--ar-primary-soft)', color: 'var(--ar-primary-ink)' }}
+                              >
+                                {acc.accountType === 'instagram_login'
+                                  ? isAr ? 'Instagram Login (مستقل)' : 'Instagram Login'
+                                  : isAr ? 'عبر Facebook' : 'via Facebook'}
+                              </span>
+                            )}
                           </div>
                           <div className="text-[11px] font-mono truncate mt-0.5" style={{ color: 'var(--ar-text-muted)' }}>
                             {acc.username ? `@${acc.username} · ` : ''}ID: {acc.providerAccountId}
@@ -825,8 +871,12 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
                             {acc.status === 'needs_reauth' && (
                               <button
                                 type="button"
-                                disabled={connecting === acc.platform}
-                                onClick={() => void handleConnect(acc.platform)}
+                                disabled={connecting !== null}
+                                onClick={() =>
+                                  void handleConnect(
+                                    acc.accountType === 'instagram_login' ? 'instagram_login' : acc.platform
+                                  )
+                                }
                                 className="ar-btn-primary px-2.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
                               >
                                 {isAr ? 'إعادة الربط' : 'Reconnect'}

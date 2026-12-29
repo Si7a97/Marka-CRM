@@ -16,6 +16,9 @@ import type { SocialPlatform } from '../../src/types.ts';
 
 export const META_GRAPH_BASE = 'https://graph.facebook.com';
 export const META_OAUTH_DIALOG_BASE = 'https://www.facebook.com';
+export const INSTAGRAM_OAUTH_BASE = 'https://www.instagram.com';
+export const INSTAGRAM_API_BASE = 'https://api.instagram.com';
+export const INSTAGRAM_GRAPH_BASE = 'https://graph.instagram.com';
 export const TIKTOK_AUTH_BASE = 'https://www.tiktok.com';
 export const TIKTOK_API_BASE = 'https://open.tiktokapis.com';
 
@@ -56,6 +59,34 @@ export function getMetaConfig(): MetaConfig {
   };
 }
 
+/**
+ * Independent Instagram API with Instagram Login configuration.
+ * Uses INSTAGRAM_APP_ID / INSTAGRAM_APP_SECRET (from Meta App → Instagram → API setup with Instagram login).
+ * Never shares Facebook Login scopes or Page tokens.
+ */
+export interface InstagramLoginConfig {
+  appId: string;
+  appSecret: string;
+  graphVersion: string;
+  redirectUri: string;
+  webhookVerifyToken: string;
+  stateSecret: string;
+}
+
+export function getInstagramLoginConfig(): InstagramLoginConfig {
+  const base = appBaseUrl();
+  return {
+    appId: env('INSTAGRAM_APP_ID'),
+    appSecret: env('INSTAGRAM_APP_SECRET'),
+    graphVersion: env('META_GRAPH_VERSION') || 'v23.0',
+    redirectUri:
+      env('INSTAGRAM_REDIRECT_URI') ||
+      (base ? `${base}/api/v1/social/oauth/callback/instagram_login` : ''),
+    webhookVerifyToken: env('META_WEBHOOK_VERIFY_TOKEN'),
+    stateSecret: env('SOCIAL_STATE_SECRET') || env('GHL_STATE_SECRET') || env('AUTH_SESSION_SECRET'),
+  };
+}
+
 export interface TikTokConfig {
   clientKey: string;
   clientSecret: string;
@@ -75,6 +106,11 @@ export function getTikTokConfig(): TikTokConfig {
 
 export function isMetaConfigured(): boolean {
   const cfg = getMetaConfig();
+  return Boolean(cfg.appId && cfg.appSecret);
+}
+
+export function isInstagramLoginConfigured(): boolean {
+  const cfg = getInstagramLoginConfig();
   return Boolean(cfg.appId && cfg.appSecret);
 }
 
@@ -106,6 +142,15 @@ export function isSocialEncryptionConfigured(): boolean {
   } catch {
     return false;
   }
+}
+
+export function getMissingInstagramLoginConfig(): string[] {
+  const cfg = getInstagramLoginConfig();
+  const missing: string[] = [];
+  if (!cfg.appId) missing.push('INSTAGRAM_APP_ID');
+  if (!cfg.appSecret) missing.push('INSTAGRAM_APP_SECRET');
+  if (!cfg.redirectUri) missing.push('INSTAGRAM_REDIRECT_URI');
+  return missing;
 }
 
 export function getMissingConfig(platform: SocialPlatform): string[] {

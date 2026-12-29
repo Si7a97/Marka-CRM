@@ -116,3 +116,33 @@ export const PLATFORM_DESCRIPTIONS: Record<SocialPlatform, string> = {
   instagram: 'Connect Instagram Professional accounts linked to a Facebook Page.',
   tiktok: 'Connect TikTok accounts for profile and video data via Login Kit.',
 };
+
+/**
+ * Official scopes for the independent "Instagram API with Instagram Login" flow.
+ * Legacy Facebook Login scopes (pages_*, instagram_basic, etc.) are intentionally excluded here.
+ */
+export const INSTAGRAM_LOGIN_SCOPES: SocialScopeDefinition[] = [
+  { scope: 'instagram_business_basic', label: 'Instagram professional profile & media', required: true, requirement: 'app_review' },
+  { scope: 'instagram_business_manage_messages', label: 'Instagram direct messages', required: false, requirement: 'app_review' },
+  { scope: 'instagram_business_manage_comments', label: 'Read & reply to comments', required: false, requirement: 'app_review' },
+  { scope: 'instagram_business_content_publish', label: 'Publish media & reels', required: false, requirement: 'app_review' },
+  { scope: 'instagram_business_manage_insights', label: 'Instagram account & media insights', required: false, requirement: 'app_review' },
+];
+
+export function getInstagramLoginRequestedScopes(includeOptional: boolean): string[] {
+  return INSTAGRAM_LOGIN_SCOPES.filter((s) => includeOptional || s.required).map((s) => s.scope);
+}
+
+export const INSTAGRAM_LOGIN_CAPABILITIES = {
+  authentication: true,
+  webhooks: true,
+  directMessages: true,
+  comments: true,
+  publishing: true,
+  insights: true,
+  notes: [
+    'Independent Instagram Login flow (graph.instagram.com) — does NOT require a linked Facebook Page or Page Access Token.',
+    'Long-lived tokens last ~60 days and support official refresh via ig_refresh_token.',
+    'Direct messages, comments, publishing, and insights require the corresponding instagram_business_* permissions and Meta App Review.',
+  ],
+};

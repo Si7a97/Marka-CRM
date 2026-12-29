@@ -9,9 +9,14 @@ import type {
   SocialAccountPublic,
   SocialOverviewPayload,
   SocialPlatform,
+  SocialPlatformScopeInfo,
+  SocialPlatformCapabilities,
+  SocialPublishedPostRecord,
   SocialSyncLogRecord,
   SocialWebhookEventRecord,
 } from '../types.ts';
+
+export type SocialOAuthFlow = SocialPlatform | 'instagram_login';
 
 async function socialRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers: Record<string, string> = {
@@ -41,6 +46,24 @@ export interface ExtendedSocialOverview extends SocialOverviewPayload {
   callbackPaths: Record<SocialPlatform, string>;
   redirectUris: Record<SocialPlatform, string>;
   webhookUrls: { meta?: string; tiktok?: string };
+  instagramLoginConfigured?: boolean;
+  instagramLoginMissingConfig?: string[];
+  instagramLoginRedirectUri?: string;
+  instagramLoginCallbackPath?: string;
+  instagramLoginScopes?: SocialPlatformScopeInfo[];
+  instagramLoginCapabilities?: SocialPlatformCapabilities;
+  instagramLoginWebhookConfigured?: boolean;
+}
+
+export interface MultiPublishResultItem {
+  accountId: string;
+  accountName: string;
+  platform: SocialPlatform;
+  accountType: string;
+  ok: boolean;
+  id?: string;
+  permalink?: string;
+  error?: string;
 }
 
 export interface SocialPostItem {
@@ -92,8 +115,8 @@ export interface ConversationChannelsPayload {
 export const socialApi = {
   getOverview: () => socialRequest<ExtendedSocialOverview>('/social/overview'),
 
-  startOAuth: (platform: SocialPlatform, minimal = false) =>
-    socialRequest<{ platform: SocialPlatform; url: string; redirectUri: string }>(
+  startOAuth: (platform: SocialOAuthFlow, minimal = false) =>
+    socialRequest<{ platform: SocialPlatform; flow?: SocialOAuthFlow; url: string; redirectUri: string }>(
       `/social/oauth/start/${platform}${minimal ? '?minimal=true' : ''}`,
       { method: 'POST' }
     ),
@@ -139,10 +162,28 @@ export const socialApi = {
       privacyLevel?: 'PUBLIC_TO_EVERYONE' | 'MUTUAL_FOLLOW_FRIENDS' | 'SELF_ONLY';
     }
   ) =>
-    socialRequest<{ published: boolean; platform: SocialPlatform; id: string }>(
+    socialRequest<{ published: boolean; platform: SocialPlatform; id: string; permalink?: string }>(
       `/social/accounts/${encodeURIComponent(id)}/publish`,
       { method: 'POST', body: JSON.stringify(body) }
     ),
+
+  publishMulti: (body: {
+    accountIds: string[];
+    message?: string;
+    caption?: string;
+    imageUrl?: string;
+    videoUrl?: string;
+    link?: string;
+    mode?: 'direct' | 'draft';
+    privacyLevel?: 'PUBLIC_TO_EVERYONE' | 'MUTUAL_FOLLOW_FRIENDS' | 'SELF_ONLY';
+  }) =>
+    socialRequest<{ results: MultiPublishResultItem[]; okCount: number; failCount: number }>(
+      '/social/publish-multi',
+      { method: 'POST', body: JSON.stringify(body) }
+    ),
+
+  getPublishedPosts: (limit = 100) =>
+    socialRequest<{ posts: SocialPublishedPostRecord[] }>(`/social/published-posts?limit=${limit}`),
 
   getInsights: (id: string) =>
     socialRequest<{ platform: SocialPlatform; metrics: SocialInsightItem[]; note?: string }>(

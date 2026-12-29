@@ -1,14 +1,20 @@
 import crypto from 'node:crypto';
-import { getRequestedScopes } from './socialCatalog.ts';
+import { getInstagramLoginRequestedScopes, getRequestedScopes } from './socialCatalog.ts';
 import {
+  getInstagramLoginConfig,
   getMetaConfig,
   getTikTokConfig,
+  INSTAGRAM_API_BASE,
+  INSTAGRAM_GRAPH_BASE,
+  INSTAGRAM_OAUTH_BASE,
   META_GRAPH_BASE,
   META_OAUTH_DIALOG_BASE,
   TIKTOK_API_BASE,
   TIKTOK_AUTH_BASE,
 } from './socialConfig.ts';
 import type { SocialPlatform } from '../../src/types.ts';
+
+export type SocialOAuthFlow = SocialPlatform | 'instagram_login';
 
 /**
  * Social Media OAuth 2.0 helpers (Meta Facebook/Instagram + TikTok Login Kit v2).
@@ -33,7 +39,7 @@ export interface SocialOAuthStatePayload {
   tenantId: string;
   userId: string;
   userName: string;
-  platform: SocialPlatform;
+  platform: SocialOAuthFlow;
   jti: string;
   exp: number;
 }
@@ -41,7 +47,7 @@ export interface SocialOAuthStatePayload {
 interface PendingSocialStateEntry {
   nonceHash: string;
   codeVerifier?: string;
-  platform: SocialPlatform;
+  platform: SocialOAuthFlow;
   tenantId: string;
   expiresAt: number;
 }
@@ -53,10 +59,14 @@ const g = globalThis as typeof globalThis & {
 
 const pendingStates = (g.__markaSocialOAuthStates ??= new Map<string, PendingSocialStateEntry>());
 
-function resolveStateSecret(platform: SocialPlatform, override?: string): string {
+function resolveStateSecret(platform: SocialOAuthFlow, override?: string): string {
   const configured =
     (override || '').trim() ||
-    (platform === 'tiktok' ? getTikTokConfig().stateSecret : getMetaConfig().stateSecret);
+    (platform === 'tiktok'
+      ? getTikTokConfig().stateSecret
+      : platform === 'instagram_login'
+        ? getInstagramLoginConfig().stateSecret
+        : getMetaConfig().stateSecret);
   if (configured) return configured;
   if (process.env['NODE_ENV'] === 'production') {
     throw new Error(
@@ -93,7 +103,7 @@ export function createSocialOAuthState(
     tenantId: string;
     userId: string;
     userName: string;
-    platform: SocialPlatform;
+    platform: SocialOAuthFlow;
     usePkce?: boolean;
   },
   secretOverride?: string
@@ -141,7 +151,7 @@ export function createSocialOAuthState(
 
 export function consumeSocialOAuthState(
   incomingState: string | undefined | null,
-  expectedPlatform: SocialPlatform,
+  expectedPlatform: SocialOAuthFlow,
   cookieNonce?: string | undefined,
   options?: { secretOverride?: string; requireNonceCookie?: boolean }
 ):
@@ -266,6 +276,35 @@ export function buildMetaAuthorizeUrl(
   return { ok: true, url: url.toString(), redirectUri };
 }
 
+/**
+ * Independent official Instagram Login OAuth authorize URL.
+ * Uses only `instagram_business_*` scopes — never sends legacy Facebook Login scopes.
+ */
+export function buildInstagramLoginAuthorizeUrl(
+  state: string,
+  includeOptionalScopes = true
+): { ok: true; url: string; redirectUri: string } | { ok: false; error: string } {
+  const cfg = getInstagramLoginConfig();
+  const missing: string[] = [];
+  if (!cfg.appId) missing.push('INSTAGRAM_APP_ID');
+  if (!cfg.appSecret) missing.push('INSTAGRAM_APP_SECRET');
+  if (!cfg.redirectUri) missing.push('INSTAGRAM_REDIRECT_URI');
+  if (missing.length > 0) {
+    return { ok: false, error: `Instagram Login OAuth is not configured. Missing: ${missing.join(', ')}.` };
+  }
+
+  const scopes = getInstagramLoginRequestedScopes(includeOptionalScopes).join(',');
+  const url = new URL(`${INSTAGRAM_OAUTH_BASE}/oauth/authorize`);
+  url.searchParams.set('enable_fb_login', '0');
+  url.searchParams.set('force_authentication', '1');
+  url.searchParams.set('client_id', cfg.appId);
+  url.searchParams.set('redirect_uri', cfg.redirectUri);
+  url.searchParams.set('response_type', 'code');
+  url.searchParams.set('scope', scopes);
+  url.searchParams.set('state', state);
+  return { ok: true, url: url.toString(), redirectUri: cfg.redirectUri };
+}
+
 export function buildTikTokAuthorizeUrl(
   state: string,
   codeChallenge: string,
@@ -347,6 +386,121 @@ export async function exchangeMetaCodeForLongLivedToken(
     tokenType: longJson.token_type || shortJson.token_type || 'bearer',
     expiresIn,
     expiresAt: typeof expiresIn === 'number' ? new Date(Date.now() + expiresIn * 1000).toISOString() : undefined,
+  };
+}
+
+export interface InstagramLoginTokenResult {
+  accessToken: string;
+  userId?: string;
+  permissions: string[];
+  expiresIn?: number;
+  expiresAt?: string;
+  isLongLived: boolean;
+}
+
+/**
+ * Exchanges an Instagram Login authorization code via `api.instagram.com`, then upgrades
+ * the short-lived token to a 60-day long-lived token via `graph.instagram.com`.
+ */
+export async function exchangeInstagramLoginCodeForLongLivedToken(
+  code: string,
+  redirectUri: string,
+  fetchFn: typeof fetch = fetch
+): Promise<InstagramLoginTokenResult> {
+  const cfg = getInstagramLoginConfig();
+  if (!cfg.appId || !cfg.appSecret) {
+    throw new Error('INSTAGRAM_APP_ID and INSTAGRAM_APP_SECRET are required.');
+  }
+
+  // Meta sometimes appends "#_" to the auth code fragment.
+  const cleanCode = code.replace(/#_$/, '').trim();
+
+  const body = new URLSearchParams();
+  body.set('client_id', cfg.appId);
+  body.set('client_secret', cfg.appSecret);
+  body.set('grant_type', 'authorization_code');
+  body.set('redirect_uri', redirectUri);
+  body.set('code', cleanCode);
+
+  const shortRes = await fetchFn(`${INSTAGRAM_API_BASE}/oauth/access_token`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: body.toString(),
+  });
+  const shortJson = (await shortRes.json().catch(() => ({}))) as {
+    access_token?: string;
+    user_id?: string | number;
+    permissions?: string[] | string;
+    error_message?: string;
+    error?: { message?: string };
+  };
+  if (!shortRes.ok || !shortJson.access_token) {
+    throw new Error(
+      shortJson.error_message ||
+        shortJson.error?.message ||
+        `Instagram Login code exchange failed (HTTP ${shortRes.status}).`
+    );
+  }
+
+  const parsedPerms = Array.isArray(shortJson.permissions)
+    ? shortJson.permissions.map((s) => String(s).trim()).filter(Boolean)
+    : typeof shortJson.permissions === 'string'
+      ? shortJson.permissions.split(/[,\s]+/).map((s) => s.trim()).filter(Boolean)
+      : [];
+
+  // Upgrade short-lived (~1h) token to long-lived (~60d) token.
+  const longUrl = new URL(`${INSTAGRAM_GRAPH_BASE}/access_token`);
+  longUrl.searchParams.set('grant_type', 'ig_exchange_token');
+  longUrl.searchParams.set('client_secret', cfg.appSecret);
+  longUrl.searchParams.set('access_token', shortJson.access_token);
+
+  const longRes = await fetchFn(longUrl.toString(), { method: 'GET' });
+  const longJson = (await longRes.json().catch(() => ({}))) as {
+    access_token?: string;
+    token_type?: string;
+    expires_in?: number;
+  };
+
+  const upgraded = Boolean(longRes.ok && longJson.access_token);
+  const accessToken = upgraded ? longJson.access_token! : shortJson.access_token;
+  const expiresIn = upgraded ? longJson.expires_in : 3600;
+
+  return {
+    accessToken,
+    userId: shortJson.user_id !== undefined ? String(shortJson.user_id) : undefined,
+    permissions: parsedPerms,
+    expiresIn,
+    expiresAt: typeof expiresIn === 'number' ? new Date(Date.now() + expiresIn * 1000).toISOString() : undefined,
+    isLongLived: upgraded,
+  };
+}
+
+/**
+ * Official Instagram Login long-lived token refresh endpoint (`ig_refresh_token`).
+ * Tokens must be at least 24 hours old and not yet expired.
+ */
+export async function refreshInstagramLoginLongLivedToken(
+  longLivedToken: string,
+  fetchFn: typeof fetch = fetch
+): Promise<{ accessToken: string; expiresIn?: number; expiresAt?: string }> {
+  const url = new URL(`${INSTAGRAM_GRAPH_BASE}/refresh_access_token`);
+  url.searchParams.set('grant_type', 'ig_refresh_token');
+  url.searchParams.set('access_token', longLivedToken);
+
+  const res = await fetchFn(url.toString(), { method: 'GET' });
+  const json = (await res.json().catch(() => ({}))) as {
+    access_token?: string;
+    expires_in?: number;
+    error?: { message?: string };
+  };
+  if (!res.ok || !json.access_token) {
+    throw new Error(json.error?.message || `Instagram Login token refresh failed (HTTP ${res.status}).`);
+  }
+  return {
+    accessToken: json.access_token,
+    expiresIn: json.expires_in,
+    expiresAt:
+      typeof json.expires_in === 'number' ? new Date(Date.now() + json.expires_in * 1000).toISOString() : undefined,
   };
 }
 
