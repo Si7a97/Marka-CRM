@@ -12,6 +12,7 @@ import type {
   Task,
 } from '../../src/types.ts';
 import { setConversationAIStatus, type OutgoingDispatcher } from '../outgoingDispatcher.ts';
+import { publishRealtimeEvent } from '../realtime.ts';
 import {
   getAgentRuntimeConfig,
   getTenantActionOverride,
@@ -414,24 +415,66 @@ const REGISTRY: InternalAIAction[] = [
     tenantScope: 'global',
     execute: (args, ctx) => {
       if (!ctx.conversation) return { ok: false, error: 'No active conversation.' };
+      const reason = String(args.reason || 'Escalated by AI handover rule').trim();
+      const now = new Date().toISOString();
+      // 1. Source of truth: aiStatus = 'human_handover' (stops automatic AI replies)
       setConversationAIStatus(ctx.conversation, 'human_handover');
+      // 2. Preserve reason in conversation record
+      ctx.conversation.lastHandoverReason = reason;
+      ctx.conversation.lastHandoverAt = now;
+      // 3. Apply human_handover tag idempotently for classification & filtering
+      if (!Array.isArray(ctx.conversation.tags)) ctx.conversation.tags = [];
+      if (!ctx.conversation.tags.includes('human_handover')) {
+        ctx.conversation.tags = [...ctx.conversation.tags, 'human_handover'];
+      }
+      if (ctx.contact) {
+        if (!Array.isArray(ctx.contact.tags)) ctx.contact.tags = [];
+        if (!ctx.contact.tags.includes('human_handover')) {
+          ctx.contact.tags = [...ctx.contact.tags, 'human_handover'];
+        }
+      }
       if (args.assignUserId) {
         const u = ctx.store.users.find((x) => x.id === String(args.assignUserId) && x.tenantId === ctx.tenantId);
         if (u) ctx.conversation.assignedUserId = u.id;
       }
       ctx.agent.handoffs += 1;
+      // 4. Preserve reason in conversation log / notes
       ctx.store.notes.unshift({
-        id: `n_ho_${Date.now()}`,
+        id: `n_ho_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
         tenantId: ctx.tenantId,
         conversationId: ctx.conversation.id,
         userId: ctx.agent.id,
         userName: `${ctx.agent.name} (AI)`,
-        content: `Escalated to human: ${String(args.reason).trim()}`,
-        createdAt: new Date().toISOString(),
+        content: `Escalated to human: ${reason}`,
+        createdAt: now,
       });
-      ctx.auditLogger(ctx.tenantId, ctx.agent.name, `AI escalated conversation (${args.reason})`, 'conversation', ctx.conversation.id);
+      ctx.auditLogger(ctx.tenantId, ctx.agent.name, `AI escalated conversation (${reason})`, 'conversation', ctx.conversation.id);
       ctx.saveStore();
-      return { ok: true, data: { conversationId: ctx.conversation.id, aiStatus: 'human_handover' } };
+      // 5. Make visible immediately in inbox & notify team members via existing realtime bus
+      publishRealtimeEvent({
+        tenantId: ctx.tenantId,
+        type: 'conversation.updated',
+        payload: {
+          conversationId: ctx.conversation.id,
+          conversation: ctx.conversation,
+          aiStatus: 'human_handover',
+          reason,
+        },
+      });
+      publishRealtimeEvent({
+        tenantId: ctx.tenantId,
+        type: 'notification.handover',
+        payload: {
+          conversationId: ctx.conversation.id,
+          subject: ctx.conversation.subject,
+          agentId: ctx.agent.id,
+          agentName: ctx.agent.name,
+          assignedUserId: ctx.conversation.assignedUserId,
+          reason,
+          at: now,
+        },
+      });
+      return { ok: true, data: { conversationId: ctx.conversation.id, aiStatus: 'human_handover', tag: 'human_handover', reason } };
     },
   },
   {
@@ -812,9 +855,21 @@ export function listRegisteredAIActions(tenantId: string): AIActionDefinitionPub
   });
 }
 
-export function getToolDefinitionsForAgent(tenantId: string, agentId: string): ChatToolDefinition[] {
+export function getToolDefinitionsForAgent(
+  tenantId: string,
+  agentId: string,
+  options?: { includeHandoverTool?: boolean }
+): ChatToolDefinition[] {
   const cfg = getAgentRuntimeConfig(tenantId, agentId);
   const allowedSet = new Set(cfg.enabledActionIds || []);
+  for (const ca of cfg.customActions || []) {
+    if (ca.enabled && ca.actionType) {
+      allowedSet.add(ca.actionType);
+    }
+  }
+  if (options?.includeHandoverTool) {
+    allowedSet.add('conversation.transfer_human');
+  }
   return listRegisteredAIActions(tenantId)
     .filter((a) => a.available && a.enabled && allowedSet.has(a.id))
     .map((a) => ({
@@ -873,7 +928,13 @@ export async function executeAIAction(
   }
   if (!options?.skipAgentAllowlistCheck) {
     const cfg = getAgentRuntimeConfig(ctx.tenantId, ctx.agent.id);
-    if (!cfg.enabledActionIds.includes(action.id)) {
+    const customAllowed = (cfg.customActions || []).some(
+      (ca) => ca.enabled && ca.actionType === action.id
+    );
+    const hasHandoverRules =
+      action.id === 'conversation.transfer_human' &&
+      ((cfg.handoffRulesList && cfg.handoffRulesList.length > 0) || Boolean(ctx.agent.handoffRules?.trim()));
+    if (!cfg.enabledActionIds.includes(action.id) && !customAllowed && !hasHandoverRules) {
       return finalize('rejected', undefined, `Action "${action.displayName}" is not authorized for agent "${ctx.agent.name}".`);
     }
   }

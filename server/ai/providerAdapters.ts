@@ -805,15 +805,19 @@ async function runGeminiCompletion(
     })
     .join('\n\n');
 
+  const generationConfig: Record<string, any> = {};
+  if (typeof req.temperature === 'number' && Number.isFinite(req.temperature)) {
+    generationConfig.temperature = req.temperature;
+  }
+  if (typeof req.maxOutputTokens === 'number' && Number.isFinite(req.maxOutputTokens)) {
+    generationConfig.max_output_tokens = req.maxOutputTokens;
+  }
   const interactionPayload: Record<string, any> = {
     model: req.model,
     system_instruction: systemText || undefined,
     input: promptInput || 'Hello',
     store: false,
-    generation_config: {
-      temperature: req.temperature ?? 0.3,
-      max_output_tokens: req.maxOutputTokens ?? 800,
-    },
+    ...(Object.keys(generationConfig).length > 0 ? { generation_config: generationConfig } : {}),
   };
 
   if (req.tools && req.tools.length > 0) {
@@ -910,11 +914,17 @@ async function runAnthropicCompletion(
 
   const body: Record<string, any> = {
     model: resolvedModelId,
-    max_tokens: req.maxOutputTokens ?? 800,
+    // Anthropic Messages API strictly requires max_tokens in the request schema.
+    max_tokens:
+      typeof req.maxOutputTokens === 'number' && Number.isFinite(req.maxOutputTokens)
+        ? req.maxOutputTokens
+        : 4096,
     messages,
   };
   if (supportsCustomSamplingParameters(req.model)) {
-    body.temperature = req.temperature ?? 0.3;
+    if (typeof req.temperature === 'number' && Number.isFinite(req.temperature)) {
+      body.temperature = req.temperature;
+    }
     if (typeof req.topP === 'number') body.top_p = req.topP;
     if (typeof req.topK === 'number') body.top_k = req.topK;
   }
@@ -1014,11 +1024,15 @@ async function runOpenAICompatibleCompletion(
   const body: Record<string, any> = {
     model: req.model,
     messages: formattedMessages,
-    max_tokens: req.maxOutputTokens ?? 800,
     stream: false,
   };
+  if (typeof req.maxOutputTokens === 'number' && Number.isFinite(req.maxOutputTokens)) {
+    body.max_tokens = req.maxOutputTokens;
+  }
   if (supportsCustomSamplingParameters(req.model)) {
-    body.temperature = req.temperature ?? 0.3;
+    if (typeof req.temperature === 'number' && Number.isFinite(req.temperature)) {
+      body.temperature = req.temperature;
+    }
     if (typeof req.topP === 'number') body.top_p = req.topP;
   }
   if (req.tools && req.tools.length > 0) {

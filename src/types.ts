@@ -696,6 +696,10 @@ export interface Conversation {
   providerAccountId?: string;
   /** Provider-side conversation/thread id (e.g. Facebook PSID thread, IG thread id). */
   providerConversationId?: string;
+  /** Last recorded reason when AI escalated this conversation to a human agent. */
+  lastHandoverReason?: string;
+  /** Timestamp of the most recent AI human handover. */
+  lastHandoverAt?: string;
 }
 
 export interface PipelineStage {
@@ -1892,6 +1896,30 @@ export interface GroupLiveReplyLogRecord {
   createdAt: string;
 }
 
+export type AIEnabledChannel =
+  | 'whatsapp_private'
+  | 'whatsapp_group'
+  | 'crm'
+  | 'facebook_messenger'
+  | 'instagram_direct'
+  | 'tiktok';
+
+export interface AICustomAction {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  /** Optional mapping to a real backend registry handler (e.g. 'contact.add_tag', 'opportunity.create'). */
+  actionType?: string;
+  /** Natural-language condition describing when this action should run. */
+  triggerCondition?: string;
+  /** Custom instructions given to the AI for executing this action. */
+  instructions?: string;
+  config?: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface AIAgentRuntimeConfig {
   agentId: string;
   providerId?: string;
@@ -1902,10 +1930,14 @@ export interface AIAgentRuntimeConfig {
   streamingEnabled?: boolean;
   fallbackProviderId?: string;
   fallbackModel?: string;
-  enabledChannels: Array<'whatsapp_private' | 'whatsapp_group' | 'crm' | 'facebook_messenger' | 'instagram_direct'>;
+  enabledChannels: AIEnabledChannel[];
   autoReplyEnabled: boolean;
   knowledgeDocIds: string[]; // empty = all tenant docs
   enabledActionIds: string[];
+  /** Customizable per-agent actions (starts completely empty for new agents). */
+  customActions?: AICustomAction[];
+  /** Multi-rule human handover conditions (synced with agent.handoffRules; max 500 words total). */
+  handoffRulesList?: string[];
   handoverMessage?: string;
   handoverAssignUserId?: string;
   stopAfterHandover: boolean;

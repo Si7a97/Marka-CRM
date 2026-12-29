@@ -5,14 +5,11 @@ import {
   Bot,
   KeyRound,
   Plus,
-  Settings2,
   Trash2,
-  Wrench,
   X,
 } from 'lucide-react';
 import type {
   AIActionDefinitionPublic,
-  AIActionExecutionRecord,
   AIAgent,
   AIExecutionLogRecord,
   AIProviderConfig,
@@ -23,11 +20,11 @@ import type {
   Tenant,
 } from '../types.ts';
 import { api } from '../lib/api.ts';
+import { getPlanActionLimit } from '../lib/aiCatalog.ts';
 import { formatRelativeTime } from '../lib/format.ts';
 import type { Lang } from '../lib/i18n.ts';
 import { AIProvidersTab } from './ai/AIProvidersTab.tsx';
 import { AIAgentsTab } from './ai/AIAgentsTab.tsx';
-import { AIActionsTab } from './ai/AIActionsTab.tsx';
 import { AIExecutionLogsTab } from './ai/AIExecutionLogsTab.tsx';
 
 interface AISettingsPanelProps {
@@ -47,7 +44,7 @@ interface AISettingsPanelProps {
   onToast: (msg: string, tone?: 'ok' | 'err') => void;
 }
 
-type AITab = 'providers' | 'agents' | 'knowledge' | 'actions' | 'conversation' | 'logs';
+type AITab = 'providers' | 'agents' | 'knowledge' | 'logs';
 
 export function AISettingsPanel({
   tenant,
@@ -66,7 +63,6 @@ export function AISettingsPanel({
 
   const [v2Providers, setV2Providers] = useState<AIProviderRecordPublic[]>([]);
   const [v2Actions, setV2Actions] = useState<AIActionDefinitionPublic[]>([]);
-  const [v2ActionExecs, setV2ActionExecs] = useState<AIActionExecutionRecord[]>([]);
   const [v2Logs, setV2Logs] = useState<AIExecutionLogRecord[]>([]);
   const [groupLiveLogs, setGroupLiveLogs] = useState<GroupLiveReplyLogRecord[]>([]);
   const [groupLiveJobs, setGroupLiveJobs] = useState<GroupLiveReplyJob[]>([]);
@@ -79,20 +75,20 @@ export function AISettingsPanel({
   const [docType, setDocType] = useState<KnowledgeDocument['sourceType']>('FAQ');
   const [docContent, setDocContent] = useState('');
 
+  const maxActions = getPlanActionLimit(tenant.plan, tenant.aiActionLimit);
+
   const refreshAllV2 = useCallback(async () => {
     setLoadingV2(true);
     try {
-      const [pRes, aRes, eRes, lRes, glRes, gjRes] = await Promise.all([
+      const [pRes, aRes, lRes, glRes, gjRes] = await Promise.all([
         api.getAIv2Providers(tenant.id).catch(() => ({ providers: [] })),
         api.getAIv2Actions(tenant.id).catch(() => ({ actions: [] })),
-        api.getAIv2ActionExecutions(tenant.id).catch(() => ({ executions: [] })),
         api.getAIv2ExecutionLogs(tenant.id).catch(() => ({ logs: [], legacyBackup: null })),
         api.getGroupLiveReplyLogs(tenant.id).catch(() => ({ logs: [] })),
         api.getGroupLiveReplyJobs(tenant.id).catch(() => ({ jobs: [] })),
       ]);
       setV2Providers(pRes.providers || []);
       setV2Actions(aRes.actions || []);
-      setV2ActionExecs(eRes.executions || []);
       setV2Logs(lRes.logs || []);
       setGroupLiveLogs(glRes.logs || []);
       setGroupLiveJobs(gjRes.jobs || []);
@@ -141,10 +137,8 @@ export function AISettingsPanel({
 
   const tabs: Array<{ id: AITab; label: string; icon: React.ReactNode }> = [
     { id: 'providers', label: isAr ? 'المزودون والموديلات' : 'Providers & Models', icon: <KeyRound className="w-3.5 h-3.5" /> },
-    { id: 'agents', label: isAr ? 'الوكلاء' : 'AI Agents', icon: <Bot className="w-3.5 h-3.5" /> },
+    { id: 'agents', label: isAr ? 'الوكيل الذكي' : 'AI Agent', icon: <Bot className="w-3.5 h-3.5" /> },
     { id: 'knowledge', label: isAr ? `قاعدة المعرفة (${knowledgeDocs.length})` : `Knowledge Base (${knowledgeDocs.length})`, icon: <BookOpen className="w-3.5 h-3.5" /> },
-    { id: 'actions', label: isAr ? 'الإجراءات' : 'Actions', icon: <Wrench className="w-3.5 h-3.5" /> },
-    { id: 'conversation', label: isAr ? 'إعدادات المحادثة' : 'Conversation Settings', icon: <Settings2 className="w-3.5 h-3.5" /> },
     { id: 'logs', label: isAr ? `السجلات (${v2Logs.length})` : `Execution Logs (${v2Logs.length})`, icon: <Activity className="w-3.5 h-3.5" /> },
   ];
 
@@ -188,24 +182,9 @@ export function AISettingsPanel({
 
       {subTab === 'agents' && (
         <AIAgentsTab
-          mode="agents"
           tenantId={tenant.id}
-          agents={agents}
-          providers={v2Providers}
-          actions={v2Actions}
-          knowledgeDocs={knowledgeDocs}
-          lang={lang}
-          onCreateAgent={onCreateAgent}
-          onUpdateAgent={onUpdateAgent}
-          onDeleteAgent={onDeleteAgent}
-          onToast={onToast}
-        />
-      )}
-
-      {subTab === 'conversation' && (
-        <AIAgentsTab
-          mode="conversation"
-          tenantId={tenant.id}
+          planName={tenant.plan}
+          maxActions={maxActions}
           agents={agents}
           providers={v2Providers}
           actions={v2Actions}
@@ -350,18 +329,6 @@ export function AISettingsPanel({
             </div>
           )}
         </div>
-      )}
-
-      {subTab === 'actions' && (
-        <AIActionsTab
-          tenantId={tenant.id}
-          actions={v2Actions}
-          executions={v2ActionExecs}
-          loading={loadingV2}
-          lang={lang}
-          onRefresh={refreshAllV2}
-          onToast={onToast}
-        />
       )}
 
       {subTab === 'logs' && (

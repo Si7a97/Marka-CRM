@@ -133,15 +133,21 @@ function buildPrioritySystemPrompt(params: {
   isGroup?: boolean;
   groupContextSummary?: string;
   groupPolicy?: AIAgent['groupPolicy'];
+  handoffRulesList?: string[];
+  customActions?: Array<{ name: string; description?: string; triggerCondition?: string; instructions?: string; actionType?: string }>;
 }): string {
   const parts: string[] = [];
   // Priority 1: System Prompt (Identity, tone, behavior, rules, fallback)
   parts.push(
     `=== PRIORITY 1: SYSTEM INSTRUCTIONS ===\n${params.agent.systemPrompt || `You are a helpful conversational assistant for ${params.businessName}.`}`
   );
+  const rulesText =
+    params.handoffRulesList && params.handoffRulesList.length > 0
+      ? params.handoffRulesList.map((r, i) => `${i + 1}. ${r}`).join('\n')
+      : params.agent.handoffRules?.trim() || 'Escalate to a human when requested or when you lack verified facts.';
   parts.push(
     `Response language rule: ${params.agent.responseLanguage}. Always reply directly in the customer's language whenever possible.\n` +
-      `Escalation / handover rules: ${params.agent.handoffRules || 'Escalate to a human when requested or when you lack verified facts.'}`
+      `Human handover rules (evaluate EVERY incoming message against all rules below; if ANY rule matches, immediately invoke conversation_transfer_human with the exact matched reason):\n${rulesText}`
   );
 
   // Core GHL-style conversational rules
@@ -153,6 +159,18 @@ function buildPrioritySystemPrompt(params: {
       `- NEVER claim an action succeeded unless its backend tool result confirms ok: true.\n` +
       `- Do NOT call tools for simple greetings or casual acknowledgements.`
   );
+
+  if (params.customActions && params.customActions.length > 0) {
+    const formatted = params.customActions.map((ca, idx) => {
+      const lines = [`${idx + 1}. ${ca.name}`];
+      if (ca.description?.trim()) lines.push(`   Description: ${ca.description.trim()}`);
+      if (ca.triggerCondition?.trim()) lines.push(`   Trigger condition: ${ca.triggerCondition.trim()}`);
+      if (ca.instructions?.trim()) lines.push(`   Instructions: ${ca.instructions.trim()}`);
+      if (ca.actionType?.trim()) lines.push(`   Backend tool: ${ca.actionType.trim().replace(/\./g, '_')}`);
+      return lines.join('\n');
+    });
+    parts.push(`=== CUSTOM AGENT ACTIONS ===\nFollow these active custom action rules when relevant:\n${formatted.join('\n')}`);
+  }
 
   // Priority 2: Knowledge Base
   if (params.kbContextText) {
@@ -226,16 +244,20 @@ function buildConversationMessages(
  * Fast KB Retrieval -> Authorized Tools -> Single Fast Model Call -> Bounded Tool Exec ->
  * Centralized Outgoing Dispatcher -> Full Execution Log Persistence.
  */
+export function resolveConversationChannel(conversation?: Conversation): string {
+  if (!conversation) return 'crm';
+  if (conversation.platform === 'facebook') return 'facebook_messenger';
+  if (conversation.platform === 'instagram') return 'instagram_direct';
+  if (conversation.platform === 'tiktok') return 'tiktok';
+  return conversation.type === 'group' ? 'whatsapp_group' : 'whatsapp_private';
+}
+
 export async function runConversationAIPipeline(
   params: RunConversationAIParams
 ): Promise<RunConversationAIResult> {
   const totalStart = Date.now();
   const tenant = params.store.tenants.find((t) => t.id === params.tenantId);
-  const channel = params.conversation
-    ? params.conversation.type === 'group'
-      ? 'whatsapp_group'
-      : 'whatsapp_private'
-    : 'crm';
+  const channel = resolveConversationChannel(params.conversation);
 
   const agent = params.agent || selectActiveAgent(params.store, params.tenantId, channel);
   if (!agent) {
@@ -343,11 +365,14 @@ export async function runConversationAIPipeline(
     if (processedInboundEventIds.size > 10_000) processedInboundEventIds.clear();
   }
 
-  // Respect handover / paused / disabled state on real conversations
-  const isGroup = params.conversation?.type === 'group';
+  // Respect platform/channel enablement AND handover / paused / disabled state on real conversations
+  const isGroup = params.conversation?.type === 'group' && (!params.conversation.platform || params.conversation.platform === 'whatsapp');
   let groupQualified = false;
   let groupQualificationReason = 'private_conversation';
   if (params.conversation && params.dispatchReply) {
+    if (!isAgentEligibleForChannel(params.tenantId, agent, channel)) {
+      return baseSkip(`channel_disabled_${channel}`);
+    }
     const aiStatus = resolveConversationAIStatus(params.conversation, agent);
     if (aiStatus !== 'active') {
       return baseSkip(`conversation_ai_${aiStatus}`);
@@ -448,7 +473,12 @@ export async function runConversationAIPipeline(
     };
   }
 
-  const tools = getToolDefinitionsForAgent(params.tenantId, agent.id);
+  const hasHandoverRules =
+    (agentCfg.handoffRulesList && agentCfg.handoffRulesList.length > 0) || Boolean(agent.handoffRules?.trim());
+  const tools = getToolDefinitionsForAgent(params.tenantId, agent.id, {
+    includeHandoverTool: hasHandoverRules,
+  });
+  const activeCustomActions = (agentCfg.customActions || []).filter((ca) => ca.enabled && ca.name?.trim());
   const groupBuilt =
     isGroup && params.conversation
       ? buildGroupConversationContext({
@@ -470,6 +500,8 @@ export async function runConversationAIPipeline(
     isGroup,
     groupContextSummary: groupBuilt?.groupContextSummary,
     groupPolicy: agent.groupPolicy,
+    handoffRulesList: agentCfg.handoffRulesList,
+    customActions: activeCustomActions,
   });
 
   const modelMessages: ChatMessageInput[] = groupBuilt
@@ -506,27 +538,24 @@ export async function runConversationAIPipeline(
   let activeModel = targetModel;
   let finalReply = '';
 
-  const configuredTimeout = Math.max(
-    agentCfg.timeoutMs || 0,
-    resolvedPrimary?.provider.timeoutMs || 0
-  );
-  const hasLargePayload = systemPrompt.length > 4500 || tools.length >= 6;
-  const adaptiveFloor = hasLargePayload ? 50_000 : 40_000;
-  const rawEffectiveTimeout =
-    configuredTimeout <= 25_000 ? Math.max(configuredTimeout, adaptiveFloor) : configuredTimeout;
-  const effectiveTimeoutMs = params.dispatchReply
-    ? Math.min(90_000, rawEffectiveTimeout)
-    : Math.min(52_000, rawEffectiveTimeout);
+  const rawEffectiveTimeout = 45_000;
+  const effectiveTimeoutMs = params.dispatchReply ? Math.min(90_000, rawEffectiveTimeout) : 52_000;
   const allowToolsOnMessage = tools.length > 0 && !isCasualMessage(latestMessage);
 
   const callModelWithExplicitFallback = async (msgs: ChatMessageInput[], withTools: boolean) => {
-    const resolvedTemp = agentCfg.temperature ?? resolvedPrimary?.provider.temperature ?? 0.3;
-    const req = {
+    // Use the selected AI model/provider's native defaults instead of overriding
+    // temperature or maxOutputTokens with hardcoded values.
+    const req: {
+      model: string;
+      messages: ChatMessageInput[];
+      tools?: typeof tools;
+      temperature?: number;
+      maxOutputTokens?: number;
+      timeoutMs: number;
+    } = {
       model: activeModel,
       messages: msgs,
       tools: withTools && allowToolsOnMessage ? tools : undefined,
-      ...(supportsCustomSamplingParameters(activeModel) ? { temperature: resolvedTemp } : {}),
-      maxOutputTokens: agentCfg.maxOutputTokens ?? resolvedPrimary?.provider.maxOutputTokens ?? 800,
       timeoutMs: effectiveTimeoutMs,
     };
 
@@ -556,9 +585,7 @@ export async function runConversationAIPipeline(
         ...req,
         model: fbModel,
       };
-      if (supportsCustomSamplingParameters(fbModel)) {
-        fbReq.temperature = agentCfg.temperature ?? fbResolved.provider.temperature ?? 0.3;
-      } else {
+      if (!supportsCustomSamplingParameters(fbModel)) {
         delete fbReq.temperature;
       }
       return await runner(fbResolved.credentials, fbReq);

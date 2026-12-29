@@ -952,7 +952,7 @@ describe('AI Engine v2 — Working Model Verification & 1-5 Cost Tiers', () => {
         return { text: 'الأسعار تبدأ من 49 دولار.', toolCalls: [], latencyMs: 50, model: req.model };
       },
     });
-    assert.equal(seenAsyncTimeout, 90_000);
+    assert.equal(seenAsyncTimeout, 45_000);
 
     // Ensure executeChatCompletion does NOT double-retry when fetch aborts on a >= 15_000ms timeout
     let attempts = 0;

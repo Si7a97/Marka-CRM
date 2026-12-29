@@ -288,7 +288,7 @@ export function backupAndMigrateLegacyAgentActions(agents: AIAgent[]): void {
   for (const agent of agents) {
     const key = `${agent.tenantId}:${agent.id}`;
     if (!agentConfigs[key]) {
-      const mapped = new Set<string>(['ai.search_kb', 'contact.get', 'conversation.transfer_human']);
+      const mapped = new Set<string>();
       for (const oldLabel of agent.allowedActions || []) {
         const canonical = LEGACY_ACTION_MAP[oldLabel];
         if (canonical) mapped.add(canonical);
@@ -297,14 +297,12 @@ export function backupAndMigrateLegacyAgentActions(agents: AIAgent[]): void {
         agentId: agent.id,
         providerId: agent.providerId,
         model: agent.model || undefined,
-        temperature: 0.3,
-        maxOutputTokens: 800,
-        timeoutMs: 45_000,
         streamingEnabled: false,
         enabledChannels: ['whatsapp_private', 'crm'],
         autoReplyEnabled: true,
         knowledgeDocIds: [],
         enabledActionIds: Array.from(mapped),
+        customActions: [],
         stopAfterHandover: true,
         handoverMessage: 'I am transferring you to a specialist from our team who will reply shortly.',
       };
@@ -606,20 +604,24 @@ export function getAgentRuntimeConfig(tenantId: string, agentId: string): AIAgen
   if (!agentConfigs[key]) {
     agentConfigs[key] = {
       agentId,
-      temperature: 0.3,
-      maxOutputTokens: 800,
-      timeoutMs: 45_000,
       streamingEnabled: false,
       enabledChannels: ['whatsapp_private', 'crm'],
       autoReplyEnabled: true,
       knowledgeDocIds: [],
-      enabledActionIds: ['ai.search_kb', 'contact.get', 'conversation.transfer_human'],
+      enabledActionIds: [],
+      customActions: [],
+      handoffRulesList: [],
       stopAfterHandover: true,
       handoverMessage: 'I am transferring you to a specialist from our team who will reply shortly.',
       liveReplyConfig: { ...DEFAULT_LIVE_REPLY_CONFIG },
     };
-  } else if (!agentConfigs[key].liveReplyConfig) {
-    agentConfigs[key].liveReplyConfig = { ...DEFAULT_LIVE_REPLY_CONFIG };
+  } else {
+    if (!agentConfigs[key].liveReplyConfig) {
+      agentConfigs[key].liveReplyConfig = { ...DEFAULT_LIVE_REPLY_CONFIG };
+    }
+    if (!Array.isArray(agentConfigs[key].customActions)) {
+      agentConfigs[key].customActions = [];
+    }
   }
   return agentConfigs[key];
 }
@@ -634,6 +636,13 @@ export function setAgentRuntimeConfig(
     ...cur,
     ...patch,
     agentId,
+    enabledChannels: Array.isArray(patch.enabledChannels) ? patch.enabledChannels : cur.enabledChannels,
+    knowledgeDocIds: Array.isArray(patch.knowledgeDocIds) ? patch.knowledgeDocIds : cur.knowledgeDocIds,
+    enabledActionIds: Array.isArray(patch.enabledActionIds) ? patch.enabledActionIds : cur.enabledActionIds,
+    customActions: Array.isArray(patch.customActions) ? patch.customActions : cur.customActions || [],
+    handoffRulesList: Array.isArray(patch.handoffRulesList)
+      ? patch.handoffRulesList.map((r) => String(r || '').trim()).filter(Boolean)
+      : cur.handoffRulesList,
     liveReplyConfig: patch.liveReplyConfig
       ? sanitizeLiveReplyConfig(patch.liveReplyConfig, cur.liveReplyConfig || DEFAULT_LIVE_REPLY_CONFIG)
       : cur.liveReplyConfig || { ...DEFAULT_LIVE_REPLY_CONFIG },

@@ -173,6 +173,13 @@ export interface SocialRouteDeps {
     entityId: string
   ) => unknown;
   fetchFn?: typeof fetch;
+  onSocialInboundMessage?: (params: {
+    tenantId: string;
+    platform: 'facebook' | 'instagram' | 'tiktok';
+    conversation: Conversation;
+    message: Message;
+    sendReply?: (replyText: string) => Promise<{ messageId?: string; externalMessageId?: string }>;
+  }) => Promise<void>;
 }
 
 const VALID_PLATFORMS: ReadonlySet<string> = new Set<SocialPlatform>(['facebook', 'instagram', 'tiktok']);
@@ -3555,6 +3562,106 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
               type: 'conversation.updated',
               payload: { conversationId: conv.id, platform: ev.platform, conversation: conv },
             });
+
+            if (
+              !isEcho &&
+              content.trim() &&
+              deps.onSocialInboundMessage &&
+              (ev.platform === 'facebook' || ev.platform === 'instagram')
+            ) {
+              const targetPlatform = ev.platform;
+              const targetAccount = account;
+              const targetConv = conv;
+              const targetContact = contact;
+              const targetPartnerExt = partnerExt;
+              const targetProviderConvId = providerConvId;
+              const inboundMessage = message;
+              const sendReply = async (replyText: string) => {
+                const cleanReply = replyText.trim();
+                if (!cleanReply) return {};
+                if (targetAccount.enabled === false || targetAccount.status !== 'connected' || !targetAccount.accessTokenEnc) {
+                  throw new Error(`${PLATFORM_LABELS[targetPlatform]} account is not connected for AI replies.`);
+                }
+                const token = decryptSocialToken(targetAccount.accessTokenEnc);
+                const sent =
+                  targetPlatform === 'facebook'
+                    ? await sendFacebookMessage(token, targetPartnerExt, cleanReply, fetchFn)
+                    : isInstagramLoginAccount(targetAccount)
+                      ? await sendInstagramLoginMessage(token, targetPartnerExt, cleanReply, fetchFn)
+                      : await sendInstagramMessage(token, targetAccount.providerAccountId, targetPartnerExt, cleanReply, fetchFn);
+
+                const replyAt = new Date().toISOString();
+                const outMsgId = `m_${crypto.randomBytes(6).toString('hex')}`;
+                const outExtId = sent.messageId || `${targetPlatform}_ai_${outMsgId}`;
+                const outMessage: Message = {
+                  id: outMsgId,
+                  tenantId,
+                  conversationId: targetConv.id,
+                  externalMessageId: outExtId,
+                  senderName: 'AI Agent',
+                  senderType: 'ai',
+                  messageType: 'text',
+                  content: cleanReply,
+                  status: 'sent',
+                  sentAt: replyAt,
+                  createdAt: replyAt,
+                  platform: targetPlatform,
+                };
+                store.messages.push(outMessage);
+                targetConv.lastMessagePreview = cleanReply.slice(0, 140);
+                targetConv.lastMessageAt = replyAt;
+                targetContact.lastActivityAt = replyAt;
+                storeSaver();
+
+                const outSourceMeta: MessageSourceMetadata = {
+                  tenantId,
+                  messageId: outMsgId,
+                  conversationId: targetConv.id,
+                  platform: targetPlatform,
+                  providerAccountId: targetAccount.providerAccountId,
+                  providerConversationId: targetProviderConvId,
+                  providerMessageId: outExtId,
+                  senderExternalId: targetAccount.providerAccountId,
+                  senderName: 'AI Agent',
+                  sentAt: replyAt,
+                  messageType: 'text',
+                  direction: 'outbound',
+                };
+                setMessageSource(outSourceMeta);
+
+                publishRealtimeEvent({
+                  tenantId,
+                  type: 'message.created',
+                  payload: {
+                    conversationId: targetConv.id,
+                    conversationType: targetConv.type,
+                    messageId: outMsgId,
+                    platform: targetPlatform,
+                    message: outMessage,
+                    conversation: targetConv,
+                    messageSource: outSourceMeta,
+                  },
+                });
+                publishRealtimeEvent({
+                  tenantId,
+                  type: 'conversation.updated',
+                  payload: { conversationId: targetConv.id, platform: targetPlatform, conversation: targetConv },
+                });
+                return { messageId: outMsgId, externalMessageId: outExtId };
+              };
+
+              void deps
+                .onSocialInboundMessage({
+                  tenantId,
+                  platform: targetPlatform,
+                  conversation: targetConv,
+                  message: inboundMessage,
+                  sendReply,
+                })
+                .catch((err) => {
+                  console.warn(`[SocialAI] ${targetPlatform} auto-reply skipped/failed:`, err instanceof Error ? err.message : err);
+                });
+            }
           }
 
           processed += 1;

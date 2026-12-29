@@ -270,6 +270,7 @@ import type {
 import {
   DEFAULT_PROVIDER_MODELS,
   MAX_AGENT_PROMPT_WORDS,
+  MAX_HANDOFF_RULES_WORDS,
   countWords,
   getPlanActionLimit,
 } from '../src/lib/aiCatalog.ts';
@@ -743,6 +744,53 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     storeGetter,
     storeSaver,
     auditLogger,
+    onSocialInboundMessage: async ({ tenantId, platform, conversation, message, sendReply }) => {
+      const store = storeGetter();
+      const channel =
+        platform === 'facebook'
+          ? 'facebook_messenger'
+          : platform === 'instagram'
+            ? 'instagram_direct'
+            : 'tiktok';
+      const assignedCandidate = conversation.assignedAiAgentId
+        ? store.aiAgents.find(
+            (a) => a.tenantId === tenantId && a.id === conversation.assignedAiAgentId && a.status === 'active'
+          )
+        : undefined;
+      const agent =
+        (assignedCandidate && isAgentEligibleForChannel(tenantId, assignedCandidate, channel)
+          ? assignedCandidate
+          : undefined) || selectActiveAgent(store, tenantId, channel);
+      if (!agent || !isAgentEligibleForChannel(tenantId, agent, channel)) {
+        return;
+      }
+      const aiStatus = resolveConversationAIStatus(conversation, agent);
+      if (aiStatus !== 'active') {
+        return;
+      }
+      recordTenantAIEventReceived(tenantId);
+      const aiRes = await runConversationAIPipeline({
+        store,
+        tenantId,
+        agent,
+        conversation,
+        userMessageOverride: message.content,
+        dispatchReply: false,
+        idempotencyKey: `social_in:${platform}:${message.externalMessageId || message.id}`,
+        saveStore: storeSaver,
+        auditLogger,
+        outgoingDispatcher,
+      });
+      if (aiRes.skipped) return;
+      const agentCfg = getAgentRuntimeConfig(tenantId, agent.id);
+      if (aiRes.shouldHandoff && agentCfg.stopAfterHandover) {
+        setConversationAIStatus(conversation, 'human_handover');
+        storeSaver();
+      }
+      if (aiRes.reply?.trim() && sendReply && platform !== 'tiktok') {
+        await sendReply(aiRes.reply.trim());
+      }
+    },
   });
 
   // Invitation-only onboarding, activation, Google Sign-In, password recovery, and mobile verification.
@@ -1854,12 +1902,15 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
                 isFromAutomation: false,
                 timestamp: createdAt,
               }).catch(() => undefined);
-              const groupAgent =
-                (autoConv.assignedAiAgentId &&
-                  store.aiAgents.find(
+              const assignedGroupAgent = autoConv.assignedAiAgentId
+                ? store.aiAgents.find(
                     (a) => a.tenantId === tenantId && a.id === autoConv.assignedAiAgentId && a.status === 'active'
-                  )) ||
-                selectActiveAgent(store, tenantId, 'whatsapp_group');
+                  )
+                : undefined;
+              const groupAgent =
+                (assignedGroupAgent && isAgentEligibleForChannel(tenantId, assignedGroupAgent, 'whatsapp_group')
+                  ? assignedGroupAgent
+                  : undefined) || selectActiveAgent(store, tenantId, 'whatsapp_group');
               if (!groupAgent) {
                 recordTenantAIEventReceived(tenantId);
               } else if (groupAgent.groupPolicy === 'live_reply') {
@@ -7542,9 +7593,12 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
         error: `System prompt exceeds the ${MAX_AGENT_PROMPT_WORDS.toLocaleString()} word limit.`,
       });
     }
-    const actions = Array.isArray(body.allowedActions)
-      ? body.allowedActions.slice(0, maxActions)
-      : ['Detect Intent', 'Suggest Reply'];
+    if (body.handoffRules !== undefined && countWords(body.handoffRules) > MAX_HANDOFF_RULES_WORDS) {
+      return res.status(400).json({
+        error: `Handover rules exceed the ${MAX_HANDOFF_RULES_WORDS} word limit.`,
+      });
+    }
+    const actions = Array.isArray(body.allowedActions) ? body.allowedActions.slice(0, maxActions) : [];
     if (Array.isArray(body.allowedActions) && body.allowedActions.length > maxActions) {
       return res.status(400).json({
         error: `Your plan (${tenant.plan}) allows up to ${maxActions} AI actions per agent.`,
@@ -7561,8 +7615,8 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       systemPrompt: promptText || `You are a helpful sales and support assistant for ${tenant.name}.`,
       responseLanguage: body.responseLanguage || 'Auto (Match Customer)',
       confidenceThreshold: typeof body.confidenceThreshold === 'number' ? body.confidenceThreshold : 0.78,
-      handoffRules: body.handoffRules || 'Escalate unknown questions or complaints to a human team member.',
-      groupPolicy: isValidGroupPolicy(body.groupPolicy) ? body.groupPolicy : 'mention_only',
+      handoffRules: typeof body.handoffRules === 'string' ? body.handoffRules : '',
+      groupPolicy: isValidGroupPolicy(body.groupPolicy) ? body.groupPolicy : 'live_reply',
       allowedActions: actions,
       operatingSchedule: body.operatingSchedule || '24/7',
       status:
@@ -7591,6 +7645,11 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     if (body.systemPrompt !== undefined && countWords(body.systemPrompt) > MAX_AGENT_PROMPT_WORDS) {
       return res.status(400).json({
         error: `System prompt exceeds the ${MAX_AGENT_PROMPT_WORDS.toLocaleString()} word limit.`,
+      });
+    }
+    if (body.handoffRules !== undefined && countWords(body.handoffRules) > MAX_HANDOFF_RULES_WORDS) {
+      return res.status(400).json({
+        error: `Handover rules exceed the ${MAX_HANDOFF_RULES_WORDS} word limit.`,
       });
     }
     if (Array.isArray(body.allowedActions) && body.allowedActions.length > maxActions) {
@@ -8067,9 +8126,58 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
   app.patch('/api/v1/ai/v2/agents/:id/runtime-config', requireAuth, requirePermission('ai:manage'), (req, res) => {
     const auth = req.auth!;
     const store = storeGetter();
+    const tenant = store.tenants.find((t) => t.id === auth.tenantId);
     const agent = store.aiAgents.find((a) => a.id === req.params.id && a.tenantId === auth.tenantId);
     if (!agent) return res.status(404).json({ error: 'AI Agent not found.' });
-    const next = setAgentRuntimeConfig(auth.tenantId, agent.id, req.body || {});
+    const rawBody = (req.body || {}) as Record<string, unknown>;
+    const patch: Record<string, unknown> = { ...rawBody };
+    // Never accept deprecated advanced model parameter overrides from the UI.
+    delete patch.temperature;
+    delete patch.maxOutputTokens;
+    delete patch.timeoutMs;
+
+    if (Array.isArray(rawBody.customActions)) {
+      const maxActions = getPlanActionLimit(tenant?.plan, tenant?.aiActionLimit);
+      if (rawBody.customActions.length > maxActions) {
+        return res.status(400).json({
+          error: `Your plan (${tenant?.plan || 'Starter'}) allows up to ${maxActions} actions per agent.`,
+        });
+      }
+      for (let i = 0; i < rawBody.customActions.length; i += 1) {
+        const item = rawBody.customActions[i] as Record<string, unknown>;
+        if (item && item.enabled === true) {
+          const name = String(item.name || '').trim();
+          const instructions = String(item.instructions || '').trim();
+          const actionType = String(item.actionType || '').trim();
+          if (!name) {
+            return res.status(400).json({
+              error: `Action #${i + 1} requires a name before activating.`,
+            });
+          }
+          if (!instructions && !actionType) {
+            return res.status(400).json({
+              error: `Action "${name}" requires instructions or a linked backend action before activating.`,
+            });
+          }
+        }
+      }
+    }
+
+    if (Array.isArray(rawBody.handoffRulesList)) {
+      const rules = rawBody.handoffRulesList.map((r) => String(r || '').trim()).filter(Boolean);
+      const totalWords = countWords(rules.join(' '));
+      if (totalWords > MAX_HANDOFF_RULES_WORDS) {
+        return res.status(400).json({
+          error: `Handover rules exceed the ${MAX_HANDOFF_RULES_WORDS} word limit (${totalWords} words).`,
+        });
+      }
+      patch.handoffRulesList = rules;
+    }
+
+    const next = setAgentRuntimeConfig(auth.tenantId, agent.id, patch);
+    if (Array.isArray(rawBody.handoffRulesList)) {
+      agent.handoffRules = (next.handoffRulesList || []).join('\n');
+    }
     if (next.model) agent.model = next.model;
     if (next.providerId) agent.providerId = next.providerId;
     storeSaver();

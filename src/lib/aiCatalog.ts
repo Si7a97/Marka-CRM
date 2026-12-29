@@ -8,6 +8,7 @@ export interface AIActionDefinition {
 }
 
 export const MAX_AGENT_PROMPT_WORDS = 6000;
+export const MAX_HANDOFF_RULES_WORDS = 500;
 
 export const PLAN_TIERS: Array<{
   name: string;
