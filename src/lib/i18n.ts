@@ -12,7 +12,6 @@ export type PageKey =
   | 'analytics'
   | 'business_build'
   | 'hierarchy'
-  | 'subscription'
   | 'social'
   | 'ux_settings'
   | 'settings';
@@ -29,7 +28,6 @@ export const navLabels: Record<PageKey, { en: string; ar: string }> = {
   analytics: { en: 'Analytics', ar: 'التحليلات' },
   business_build: { en: 'Business Build', ar: 'بناء الشركة' },
   hierarchy: { en: 'Accounts & Roles', ar: 'الحسابات والصلاحيات' },
-  subscription: { en: 'Subscription', ar: 'الاشتراك والصلاحيات' },
   social: { en: 'Social Media', ar: 'السوشيال ميديا' },
   ux_settings: { en: 'UX Settings', ar: 'تفضيلات الواجهة' },
   settings: { en: 'Settings', ar: 'الإعدادات' },

@@ -179,7 +179,6 @@ function makeScopedTestStore(tenants: Tenant[]): AppStoreData {
     mediaAssets: [],
     outgoingQueue: [],
     snippets: [],
-    subOwners: [],
     accountAdmins: [],
     authUsers: [],
     authSessions: [],

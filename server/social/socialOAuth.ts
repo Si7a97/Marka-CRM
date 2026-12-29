@@ -12,7 +12,8 @@ import {
   TIKTOK_API_BASE,
   TIKTOK_AUTH_BASE,
 } from './socialConfig.ts';
-import type { SocialPlatform } from '../../src/types.ts';
+import type { SocialAccountType } from './socialStore.ts';
+import type { SocialPermissionGrant, SocialPlatform } from '../../src/types.ts';
 
 export type SocialOAuthFlow = SocialPlatform | 'instagram_login';
 export type SocialOAuthScopeTier = 'full' | 'required_only';
@@ -57,10 +58,98 @@ interface PendingSocialStateEntry {
 
 const g = globalThis as typeof globalThis & {
   __markaSocialOAuthStates?: Map<string, PendingSocialStateEntry>;
+  __markaSocialOAuthSelections?: Map<string, PendingSocialSelectionRecord>;
   __markaSocialEphemeralSecret?: string;
 };
 
 const pendingStates = (g.__markaSocialOAuthStates ??= new Map<string, PendingSocialStateEntry>());
+
+export interface PendingSocialSelectionCandidate {
+  candidateId: string;
+  providerAccountId: string;
+  accountName: string;
+  username?: string;
+  accountType: SocialAccountType;
+  avatarUrl?: string;
+  accessTokenEnc: string;
+  userTokenEnc?: string;
+  tokenExpiresAt?: string;
+  scope: string;
+  permissions: SocialPermissionGrant[];
+  providerIdentifiers: Record<string, string>;
+  alreadyConnected: boolean;
+  existingEnabled?: boolean;
+  linkedPageId?: string;
+  linkedPageName?: string;
+  hasManageMetadata?: boolean;
+}
+
+export interface PendingSocialSelectionRecord {
+  id: string;
+  tenantId: string;
+  userId: string;
+  userName: string;
+  platform: SocialPlatform;
+  flow: SocialOAuthFlow;
+  createdAt: string;
+  expiresAt: number;
+  candidates: PendingSocialSelectionCandidate[];
+}
+
+const SELECTION_TTL_MS = 15 * 60 * 1000;
+const MAX_PENDING_SELECTIONS = 200;
+const pendingSelections = (g.__markaSocialOAuthSelections ??= new Map<string, PendingSocialSelectionRecord>());
+
+function prunePendingSelections(now: number): void {
+  for (const [id, entry] of pendingSelections.entries()) {
+    if (entry.expiresAt <= now) pendingSelections.delete(id);
+  }
+  while (pendingSelections.size >= MAX_PENDING_SELECTIONS) {
+    const oldest = pendingSelections.keys().next().value;
+    if (!oldest) break;
+    pendingSelections.delete(oldest);
+  }
+}
+
+export function createPendingSocialSelection(input: {
+  tenantId: string;
+  userId: string;
+  userName: string;
+  platform: SocialPlatform;
+  flow: SocialOAuthFlow;
+  candidates: PendingSocialSelectionCandidate[];
+}): PendingSocialSelectionRecord {
+  const now = Date.now();
+  prunePendingSelections(now);
+  const id = `sel_${crypto.randomBytes(16).toString('hex')}`;
+  const record: PendingSocialSelectionRecord = {
+    id,
+    tenantId: input.tenantId,
+    userId: input.userId,
+    userName: input.userName,
+    platform: input.platform,
+    flow: input.flow,
+    createdAt: new Date(now).toISOString(),
+    expiresAt: now + SELECTION_TTL_MS,
+    candidates: input.candidates,
+  };
+  pendingSelections.set(id, record);
+  return record;
+}
+
+export function getPendingSocialSelection(id: string): PendingSocialSelectionRecord | undefined {
+  const entry = pendingSelections.get(id);
+  if (!entry) return undefined;
+  if (entry.expiresAt <= Date.now()) {
+    pendingSelections.delete(id);
+    return undefined;
+  }
+  return entry;
+}
+
+export function deletePendingSocialSelection(id: string): void {
+  pendingSelections.delete(id);
+}
 
 function resolveStateSecret(platform: SocialOAuthFlow, override?: string): string {
   const configured =
@@ -239,6 +328,7 @@ export function consumeSocialOAuthState(
 
 export function resetSocialOAuthStatesForTests(): void {
   pendingStates.clear();
+  pendingSelections.clear();
 }
 
 export function parseCookieHeader(header: string | undefined, name: string): string | undefined {
@@ -684,6 +774,8 @@ export function renderSocialOAuthCallbackHtml(payload: {
   ok: boolean;
   platform: SocialPlatform;
   connectedCount?: number;
+  pendingSelectionId?: string;
+  pendingCount?: number;
   error?: string;
 }): string {
   const msg = payload.ok
@@ -691,6 +783,8 @@ export function renderSocialOAuthCallbackHtml(payload: {
         type: 'SOCIAL_OAUTH_SUCCESS',
         platform: payload.platform,
         connectedCount: payload.connectedCount ?? 0,
+        ...(payload.pendingSelectionId ? { pendingSelectionId: payload.pendingSelectionId } : {}),
+        ...(typeof payload.pendingCount === 'number' ? { pendingCount: payload.pendingCount } : {}),
       }
     : {
         type: 'SOCIAL_OAUTH_ERROR',
@@ -699,7 +793,9 @@ export function renderSocialOAuthCallbackHtml(payload: {
       };
   const safeJson = JSON.stringify(msg).replace(/</g, '\\u003c');
   const statusText = payload.ok
-    ? 'Account connected. This window will close automatically.'
+    ? payload.pendingSelectionId
+      ? 'Pages discovered. Select which pages to activate in MARKA CRM. This window will close automatically.'
+      : 'Account connected. This window will close automatically.'
     : 'Connection could not be completed. You can close this window and try again.';
 
   return `<!doctype html>

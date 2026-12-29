@@ -5,7 +5,6 @@ import {
   Bot,
   Building2,
   ChevronDown,
-  CreditCard,
   FileText,
   Globe,
   Kanban,
@@ -28,7 +27,7 @@ import {
   Workflow,
   X,
 } from 'lucide-react';
-import type { ActiveActor, AuthenticatedContext, SubOwner, Tenant, WhatsAppSession } from '../types.ts';
+import type { ActiveActor, AuthenticatedContext, Tenant, WhatsAppSession } from '../types.ts';
 import type { SettingsTab } from '../pages/SettingsPage.tsx';
 import { navLabels, t, type Lang, type PageKey } from '../lib/i18n.ts';
 import { Avatar } from './Avatar.tsx';
@@ -45,7 +44,6 @@ interface SidebarProps {
   privateUnread: number;
   groupUnread: number;
   activeActor: ActiveActor;
-  subOwners: SubOwner[];
   onSwitchToOwner?: () => void;
   onSignOut?: () => void;
   theme: 'light' | 'dark';
@@ -74,21 +72,19 @@ const OWNER_NAV_ITEMS: Array<{ key: PageKey; icon: typeof LayoutDashboard }> = [
   { key: 'settings', icon: Settings },
 ];
 
-const SUB_OWNER_NAV_ITEMS: Array<{ key: PageKey; icon: typeof LayoutDashboard }> = [
+const BUSINESS_ADMIN_NAV_ITEMS: Array<{ key: PageKey; icon: typeof LayoutDashboard }> = [
   { key: 'dashboard', icon: LayoutDashboard },
   { key: 'contacts', icon: Users },
   { key: 'inbox', icon: MessageSquare },
   { key: 'social', icon: Share2 },
   { key: 'opportunities', icon: Kanban },
-  { key: 'automation', icon: Workflow },
   { key: 'analytics', icon: BarChart3 },
   { key: 'business_build', icon: Building2 },
-  { key: 'subscription', icon: CreditCard },
-  { key: 'hierarchy', icon: Shield },
   { key: 'settings', icon: Settings },
+  { key: 'ux_settings', icon: SlidersHorizontal },
 ];
 
-// Business User / Assistant Admin: strictly limited to operational CRM + personal UX settings
+// Editor / Business User: strictly limited to operational CRM + personal UX settings
 const BUSINESS_USER_NAV_ITEMS: Array<{ key: PageKey; icon: typeof LayoutDashboard }> = [
   { key: 'dashboard', icon: LayoutDashboard },
   { key: 'contacts', icon: Users },
@@ -109,7 +105,6 @@ export function Sidebar({
   privateUnread,
   groupUnread,
   activeActor,
-  subOwners,
   onSignOut,
   theme,
   onToggleTheme,
@@ -125,19 +120,19 @@ export function Sidebar({
 }: SidebarProps) {
   const isAr = lang === 'ar';
   const isConnected = session?.status === 'Connected';
-  const isBusinessUser = activeActor.role === 'business_user';
-  const isSubOwnerTier = activeActor.role === 'sub_owner' || activeActor.role === 'sub_owner_admin';
-  const isRootOwner = activeActor.role === 'owner';
+  const isPlatformScope = currentUser ? currentUser.platformScope === 'platform' : activeActor.role === 'owner' || activeActor.role === 'owner_admin';
+  const isBusinessAdmin = currentUser?.hierarchyRole === 'business_admin' || activeActor.role === 'business_admin';
+  const isBusinessUser = !isPlatformScope && !isBusinessAdmin;
 
-  const navItems = isBusinessUser
-    ? BUSINESS_USER_NAV_ITEMS
-    : isSubOwnerTier
-      ? SUB_OWNER_NAV_ITEMS
-      : OWNER_NAV_ITEMS;
+  const navItems = isPlatformScope
+    ? OWNER_NAV_ITEMS
+    : isBusinessAdmin
+      ? BUSINESS_ADMIN_NAV_ITEMS
+      : BUSINESS_USER_NAV_ITEMS;
 
   const isSettingsMode = (activePage === 'settings' || activePage === 'ai_agents') && Boolean(onSelectSettingsTab);
   const effectiveSettingsTab: SettingsTab = activePage === 'ai_agents' ? 'ai' : activeSettingsTab;
-  const canManageTeam = !isBusinessUser || currentUser?.hierarchyRole === 'business_admin';
+  const canManageTeam = isPlatformScope || isBusinessAdmin;
 
   interface SettingsNavItem {
     id: string;
@@ -150,6 +145,14 @@ export function Sidebar({
 
   const settingsSections: Array<{ title: string; items: SettingsNavItem[] }> = [
     {
+      title: isAr ? 'حساب البزنس' : 'Business Account',
+      items: [
+        { id: 'company', tab: 'company', label: isAr ? 'ملف البزنس' : 'Business Profile', icon: Building2, visible: isPlatformScope || isBusinessAdmin },
+        { id: 'team', tab: 'team', label: isAr ? 'الفريق والصلاحيات' : 'Team & Roles', icon: Users, visible: canManageTeam },
+        { id: 'schema', tab: 'schema', label: isAr ? 'التاجات والبايب لاين' : 'Tags & Pipeline', icon: Tag, visible: isPlatformScope },
+      ],
+    },
+    {
       title: isAr ? 'الحساب' : 'Account',
       items: [
         { id: 'profile', tab: 'profile', label: isAr ? 'الملف الشخصي' : 'My Profile', icon: User, visible: true },
@@ -159,50 +162,34 @@ export function Sidebar({
     {
       title: isAr ? 'القنوات والتكاملات' : 'Channels & Integrations',
       items: [
-        { id: 'whatsapp', tab: 'whatsapp', label: isAr ? 'جلسة واتساب' : 'WhatsApp Session', icon: Smartphone, visible: !isBusinessUser },
-        { id: 'social', tab: 'social', label: isAr ? 'التواصل الاجتماعي' : 'Social Media', icon: Share2, visible: !isBusinessUser },
-        { id: 'ghl', tab: 'integrations', sub: 'ghl', label: 'GoHighLevel', icon: Plug, visible: !isBusinessUser },
-        { id: 'google', tab: 'integrations', sub: 'google', label: isAr ? 'مساحة عمل Google' : 'Google Workspace', icon: Mail, visible: !isBusinessUser },
-      ],
-    },
-    {
-      title: isAr ? 'مساحة العمل' : 'Workspace',
-      items: [
-        { id: 'company', tab: 'company', label: isAr ? 'الشركة' : 'Company', icon: Building2, visible: !isBusinessUser },
-        { id: 'team', tab: 'team', label: isAr ? 'الفريق والصلاحيات' : 'Team & Roles', icon: Users, visible: canManageTeam },
-        { id: 'schema', tab: 'schema', label: isAr ? 'التاجات والبايب لاين' : 'Tags & Pipeline', icon: Tag, visible: !isBusinessUser },
+        { id: 'whatsapp', tab: 'whatsapp', label: isAr ? 'جلسة واتساب' : 'WhatsApp Session', icon: Smartphone, visible: isPlatformScope },
+        { id: 'social', tab: 'social', label: isAr ? 'التواصل الاجتماعي' : 'Social Media', icon: Share2, visible: isPlatformScope || isBusinessAdmin },
+        { id: 'ghl', tab: 'integrations', sub: 'ghl', label: 'GoHighLevel', icon: Plug, visible: isPlatformScope },
+        { id: 'google', tab: 'integrations', sub: 'google', label: isAr ? 'مساحة عمل Google' : 'Google Workspace', icon: Mail, visible: isPlatformScope },
       ],
     },
     {
       title: isAr ? 'الذكاء والمنصة' : 'AI & Platform',
       items: [
-        { id: 'ai', tab: 'ai', label: isAr ? 'إعدادات الذكاء الاصطناعي' : 'AI Settings', icon: Bot, visible: !isBusinessUser },
-        { id: 'platform', tab: 'platform', label: isAr ? 'حسابات الشركات' : 'Tenants & Usage', icon: Globe, visible: !isBusinessUser },
-        { id: 'audit', tab: 'audit', label: isAr ? 'سجل التدقيق' : 'Audit Logs', icon: FileText, visible: !isBusinessUser },
+        { id: 'ai', tab: 'ai', label: isAr ? 'إعدادات الذكاء الاصطناعي' : 'AI Settings', icon: Bot, visible: isPlatformScope },
+        { id: 'platform', tab: 'platform', label: isAr ? 'حسابات الشركات' : 'Tenants & Usage', icon: Globe, visible: isPlatformScope },
+        { id: 'audit', tab: 'audit', label: isAr ? 'سجل التدقيق' : 'Audit Logs', icon: FileText, visible: isPlatformScope },
       ],
     },
   ];
 
-  const visibleTenants = isBusinessUser
-    ? tenants.filter((ten) => ten.id === currentTenant.id)
-    : isSubOwnerTier
-      ? tenants.filter((ten) => ten.subOwnerId === activeActor.subOwnerId)
-      : tenants;
-
-  const currentSubOwner = isSubOwnerTier
-    ? subOwners.find((s) => s.id === activeActor.subOwnerId)
-    : null;
+  const visibleTenants = isPlatformScope
+    ? tenants
+    : tenants.filter((ten) => ten.id === currentTenant.id);
 
   const roleBadgeLabel =
     activeActor.role === 'owner'
       ? isAr ? 'الأونر الرئيسي' : 'Root Owner'
       : activeActor.role === 'owner_admin'
         ? isAr ? 'أدمن الأونر' : 'Owner Admin'
-        : activeActor.role === 'sub_owner'
-          ? isAr ? 'سب أونر' : 'Sub-Owner'
-          : activeActor.role === 'sub_owner_admin'
-            ? isAr ? 'أدمن سب أونر' : 'Sub-Owner Admin'
-            : isAr ? 'مستخدم بيزنس' : 'Business User';
+        : isBusinessAdmin
+          ? isAr ? 'أدمن البزنس' : 'Business Admin'
+          : isAr ? 'محرر / مستخدم' : 'Editor';
 
   const content = (
     <aside
@@ -251,7 +238,7 @@ export function Sidebar({
                 {roleBadgeLabel}
               </div>
               <div className="truncate" style={{ color: 'var(--ar-sidebar-muted)' }}>
-                {currentSubOwner ? currentSubOwner.companyName : activeActor.name}
+                {activeActor.name}
               </div>
             </div>
           </div>

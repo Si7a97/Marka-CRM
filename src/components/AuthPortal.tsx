@@ -27,6 +27,7 @@ import type { Lang } from '../lib/i18n.ts';
 import { MarkaLogo } from './MarkaLogo.tsx';
 
 type AuthMode = 'login' | 'setup' | 'activate' | 'forgot';
+type LoginStep = 'email' | 'password' | 'first_password';
 type ForgotStep = 'request' | 'verify' | 'reset';
 
 interface AuthPortalProps {
@@ -100,6 +101,14 @@ export function AuthPortal({
   const [providers, setProviders] = useState<AuthProvidersStatus | null>(null);
 
   // Login / Setup fields
+  const [loginStep, setLoginStep] = useState<LoginStep>('email');
+  const [identifiedName, setIdentifiedName] = useState('');
+  const [identifiedGoogleEnabled, setIdentifiedGoogleEnabled] = useState(true);
+  const [firstPassword, setFirstPassword] = useState('');
+  const [firstConfirm, setFirstConfirm] = useState('');
+  const [showFirstPw, setShowFirstPw] = useState(false);
+  const [showFirstConfirm, setShowFirstConfirm] = useState(false);
+
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -165,10 +174,118 @@ export function AuthPortal({
   function switchToLogin() {
     setError(null);
     setNotice(null);
+    setLoginStep('email');
+    setPassword('');
+    setFirstPassword('');
+    setFirstConfirm('');
     setMode(needsSetup ? 'setup' : 'login');
     if (inviteToken) {
       onClearInviteToken();
       setInviteToken(null);
+    }
+  }
+
+  function resetToEmailStep() {
+    setError(null);
+    setNotice(null);
+    setPassword('');
+    setFirstPassword('');
+    setFirstConfirm('');
+    setIdentifiedName('');
+    setLoginStep('email');
+  }
+
+  async function handleIdentifyEmail(e: FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setNotice(null);
+    const trimmed = email.trim();
+    if (!trimmed) {
+      setError(isAr ? 'يرجى إدخال البريد الإلكتروني.' : 'Please enter your email address.');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const res = await api.identifyEmail(trimmed);
+      if (res.status === 'not_found') {
+        setError(
+          isAr
+            ? 'الإيميل خاطئ أو غير مسجل في النظام.'
+            : 'Invalid email address — not found in the system.'
+        );
+        return;
+      }
+      if (res.status === 'disabled') {
+        setError(
+          isAr
+            ? 'تم تعطيل هذا الحساب من قِبل مدير النظام.'
+            : res.error || 'This account has been disabled by your administrator.'
+        );
+        return;
+      }
+      setIdentifiedName(res.name || '');
+      setIdentifiedGoogleEnabled(res.googleEnabled ?? (providers?.googleSignInEnabled ?? true));
+      if (res.status === 'needs_password_setup') {
+        setFirstPassword('');
+        setFirstConfirm('');
+        setLoginStep('first_password');
+      } else {
+        setPassword('');
+        setLoginStep('password');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (isAr && /Too many authentication attempts/i.test(msg)) {
+        setError('تم تجاوز عدد المحاولات المسموح بها. يرجى الانتظار قليلاً ثم المحاولة مرة أخرى.');
+      } else if (isAr && /valid email/i.test(msg)) {
+        setError('يرجى إدخال بريد إلكتروني صحيح.');
+      } else {
+        setError(msg || (isAr ? 'تعذر التحقق من البريد الإلكتروني.' : 'Unable to verify email address.'));
+      }
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleFirstLoginPasswordSubmit(e: FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setNotice(null);
+    if (firstPassword.length < 8) {
+      setError(
+        isAr
+          ? 'يجب أن تتكون كلمة المرور من 8 أحرف على الأقل.'
+          : 'Password must be at least 8 characters long.'
+      );
+      return;
+    }
+    if (firstPassword !== firstConfirm) {
+      setError(isAr ? 'كلمتا المرور غير متطابقتين.' : 'Passwords do not match.');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const payload = await api.setFirstLoginPassword({
+        email: email.trim(),
+        password: firstPassword,
+        confirmPassword: firstConfirm,
+        rememberMe,
+      });
+      setFirstPassword('');
+      setFirstConfirm('');
+      onAuthenticated(payload);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (isAr && /already configured/i.test(msg)) {
+        setError('تم تعيين كلمة مرور لهذا الحساب بالفعل. يرجى تسجيل الدخول بها.');
+        setLoginStep('password');
+      } else if (isAr && /Passwords do not match/i.test(msg)) {
+        setError('كلمتا المرور غير متطابقتين.');
+      } else {
+        setError(msg || (isAr ? 'تعذر حفظ كلمة المرور.' : 'Failed to set password.'));
+      }
+    } finally {
+      setSubmitting(false);
     }
   }
 
@@ -568,9 +685,17 @@ export function AuthPortal({
                       ? isAr
                         ? 'تهيئة حساب المالك الرئيسي'
                         : 'Initialize Root Owner'
-                      : isAr
-                        ? 'تسجيل الدخول إلى MARKA'
-                        : 'Sign in to MARKA'}
+                      : loginStep === 'first_password'
+                        ? isAr
+                          ? 'تعيين كلمة مرور جديدة'
+                          : 'Create your password'
+                        : loginStep === 'password'
+                          ? isAr
+                            ? 'أدخل كلمة المرور'
+                            : 'Enter your password'
+                          : isAr
+                            ? 'تسجيل الدخول إلى MARKA'
+                            : 'Sign in to MARKA'}
                   </h1>
                   <span className="ar-accent-stripe" />
                   <p className="text-xs sm:text-[13px] leading-relaxed" style={{ color: 'var(--ar-text-muted)' }}>
@@ -578,9 +703,21 @@ export function AuthPortal({
                       ? isAr
                         ? 'أنشئ بيانات المالك الرئيسي لمرة واحدة لتفعيل المصادقة وعزل الشركات.'
                         : 'Create the one-time Root Owner account to enable workspace authentication.'
-                      : isAr
-                        ? 'استخدم البريد الإلكتروني المُفعّل وكلمة المرور أو حساب Google المطابق.'
-                        : 'Access your authorized CRM workspace using your invited credentials.'}
+                      : loginStep === 'first_password'
+                        ? isAr
+                          ? 'هذا أول تسجيل دخول لحسابك. عيّن كلمة مرور جديدة وأكّدها لاستخدامها لاحقاً.'
+                          : 'This is your first sign-in. Set and confirm a new password for future logins.'
+                        : loginStep === 'password'
+                          ? isAr
+                            ? identifiedName
+                              ? `مرحباً ${identifiedName}، أدخل كلمة المرور أو تابع عبر Google.`
+                              : 'أدخل كلمة المرور الخاصة بحسابك أو تابع عبر Google.'
+                            : identifiedName
+                              ? `Welcome back, ${identifiedName}. Enter your password or continue with Google.`
+                              : 'Enter your password or continue with Google.'
+                          : isAr
+                            ? 'أدخل بريدك الإلكتروني أولاً للمتابعة.'
+                            : 'Enter your email address to continue.'}
                   </p>
                 </div>
 
@@ -631,170 +768,384 @@ export function AuthPortal({
                   </div>
                 )}
 
-                <form onSubmit={handleLoginSubmit} className="space-y-4">
-                  {mode === 'setup' && (
-                    <>
-                      <div>
-                        <label className="block text-xs font-semibold mb-1.5">
-                          {isAr ? 'رمز التهيئة لمرة واحدة' : 'One-Time Setup Secret'}
-                        </label>
-                        <input
-                          required
-                          type="password"
-                          autoComplete="off"
-                          value={setupSecret}
-                          onChange={(e) => setSetupSecret(e.target.value)}
-                          placeholder="ROOT_OWNER_SETUP_SECRET"
-                          className="ar-input w-full rounded-lg px-3.5 py-2.5 text-sm"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs font-semibold mb-1.5">
-                          {isAr ? 'الاسم الكامل' : 'Full Name'}
-                        </label>
-                        <input
-                          required
-                          type="text"
-                          value={name}
-                          onChange={(e) => setName(e.target.value)}
-                          placeholder={isAr ? 'الاسم الكامل' : 'Mohamed Mahmoud'}
-                          className="ar-input w-full rounded-lg px-3.5 py-2.5 text-sm"
-                        />
-                      </div>
-                    </>
-                  )}
-
-                  <div>
-                    <label htmlFor="auth-email" className="block text-xs font-semibold mb-1.5">
-                      {isAr ? 'البريد الإلكتروني' : 'Email Address'}
-                    </label>
-                    <div className="relative">
+                {/* SETUP MODE (unchanged) */}
+                {mode === 'setup' && (
+                  <form onSubmit={handleLoginSubmit} className="space-y-4">
+                    <div>
+                      <label className="block text-xs font-semibold mb-1.5">
+                        {isAr ? 'رمز التهيئة لمرة واحدة' : 'One-Time Setup Secret'}
+                      </label>
                       <input
-                        id="auth-email"
                         required
-                        type="email"
-                        autoComplete="email"
-                        value={email}
-                        onChange={(e) => setEmail(e.target.value)}
-                        placeholder="name@company.com"
-                        className="ar-input w-full rounded-lg ps-3.5 pe-10 py-2.5 text-sm"
-                      />
-                      <Mail
-                        className="w-4 h-4 absolute end-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
-                        style={{ color: 'var(--ar-text-muted)' }}
+                        type="password"
+                        autoComplete="off"
+                        value={setupSecret}
+                        onChange={(e) => setSetupSecret(e.target.value)}
+                        placeholder="ROOT_OWNER_SETUP_SECRET"
+                        className="ar-input w-full rounded-lg px-3.5 py-2.5 text-sm"
                       />
                     </div>
-                  </div>
-
-                  <div>
-                    <div className="flex items-center justify-between mb-1.5">
-                      <label htmlFor="auth-password" className="block text-xs font-semibold">
+                    <div>
+                      <label className="block text-xs font-semibold mb-1.5">
+                        {isAr ? 'الاسم الكامل' : 'Full Name'}
+                      </label>
+                      <input
+                        required
+                        type="text"
+                        value={name}
+                        onChange={(e) => setName(e.target.value)}
+                        placeholder={isAr ? 'الاسم الكامل' : 'Mohamed Mahmoud'}
+                        className="ar-input w-full rounded-lg px-3.5 py-2.5 text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label htmlFor="auth-email" className="block text-xs font-semibold mb-1.5">
+                        {isAr ? 'البريد الإلكتروني' : 'Email Address'}
+                      </label>
+                      <div className="relative">
+                        <input
+                          id="auth-email"
+                          required
+                          type="email"
+                          autoComplete="email"
+                          value={email}
+                          onChange={(e) => setEmail(e.target.value)}
+                          placeholder="name@company.com"
+                          className="ar-input w-full rounded-lg ps-3.5 pe-10 py-2.5 text-sm"
+                        />
+                        <Mail
+                          className="w-4 h-4 absolute end-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                          style={{ color: 'var(--ar-text-muted)' }}
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <label htmlFor="auth-password" className="block text-xs font-semibold mb-1.5">
                         {isAr ? 'كلمة المرور' : 'Password'}
                       </label>
-                      {mode === 'login' && (
+                      <div className="relative">
+                        <input
+                          id="auth-password"
+                          required
+                          type={showPassword ? 'text' : 'password'}
+                          autoComplete="new-password"
+                          minLength={8}
+                          value={password}
+                          onChange={(e) => setPassword(e.target.value)}
+                          placeholder="••••••••••••"
+                          className="ar-input w-full rounded-lg ps-3.5 pe-11 py-2.5 text-sm"
+                        />
                         <button
                           type="button"
-                          onClick={() => {
-                            setError(null);
-                            setNotice(null);
-                            setRecoveryIdentifier(email.trim());
-                            setForgotStep('request');
-                            setMode('forgot');
-                          }}
-                          className="text-xs font-medium hover:underline cursor-pointer"
-                          style={{ color: 'var(--ar-accent)' }}
+                          onClick={() => setShowPassword((v) => !v)}
+                          className="absolute end-2.5 top-1/2 -translate-y-1/2 p-1.5 rounded cursor-pointer hover:opacity-100 opacity-70"
+                          style={{ color: 'var(--ar-text-muted)' }}
+                          aria-label={showPassword ? 'Hide password' : 'Show password'}
                         >
-                          {isAr ? 'نسيت كلمة المرور؟' : 'Forgot password?'}
+                          {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                         </button>
-                      )}
+                      </div>
                     </div>
-                    <div className="relative">
-                      <input
-                        id="auth-password"
-                        required
-                        type={showPassword ? 'text' : 'password'}
-                        autoComplete={mode === 'setup' ? 'new-password' : 'current-password'}
-                        minLength={mode === 'setup' ? 8 : undefined}
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                        placeholder="••••••••••••"
-                        className="ar-input w-full rounded-lg ps-3.5 pe-11 py-2.5 text-sm"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowPassword((v) => !v)}
-                        className="absolute end-2.5 top-1/2 -translate-y-1/2 p-1.5 rounded cursor-pointer hover:opacity-100 opacity-70"
-                        style={{ color: 'var(--ar-text-muted)' }}
-                        aria-label={showPassword ? 'Hide password' : 'Show password'}
-                      >
-                        {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                      </button>
-                    </div>
-                  </div>
-
-                  {mode === 'login' && (
-                    <label className="flex items-center gap-2.5 cursor-pointer select-none">
-                      <input
-                        type="checkbox"
-                        checked={rememberMe}
-                        onChange={(e) => setRememberMe(e.target.checked)}
-                        className="w-4 h-4 rounded"
-                      />
-                      <span className="text-xs" style={{ color: 'var(--ar-text-secondary)' }}>
-                        {isAr ? 'تذكرني لمدة 30 يوماً' : 'Keep me signed in for 30 days'}
+                    <button
+                      type="submit"
+                      disabled={submitting || !bootstrapConfigured}
+                      className="ar-btn-primary w-full min-h-[44px] rounded-lg py-2.5 text-sm flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
+                      <span>
+                        {submitting
+                          ? isAr ? 'جاري التحقق...' : 'Creating...'
+                          : isAr ? 'إنشاء حساب المالك والدخول' : 'Create Owner Account'}
                       </span>
-                    </label>
-                  )}
+                    </button>
+                  </form>
+                )}
 
-                  <button
-                    type="submit"
-                    disabled={submitting || googleSubmitting || (mode === 'setup' && !bootstrapConfigured)}
-                    className="ar-btn-primary w-full min-h-[44px] rounded-lg py-2.5 text-sm flex items-center justify-center gap-2 cursor-pointer"
-                  >
-                    {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
-                    <span>
-                      {submitting
-                        ? isAr
-                          ? 'جاري التحقق...'
-                          : 'Signing in...'
-                        : mode === 'setup'
-                          ? isAr
-                            ? 'إنشاء حساب المالك والدخول'
-                            : 'Create Owner Account'
-                          : isAr
-                            ? 'تسجيل الدخول'
-                            : 'Sign In'}
-                    </span>
-                  </button>
-                </form>
-
-                {mode === 'login' && (providers?.googleSignInEnabled ?? true) && (
-                  <>
-                    <div className="flex items-center gap-3">
-                      <div className="h-px flex-1" style={{ backgroundColor: 'var(--ar-border)' }} />
-                      <span className="text-[11px] font-medium uppercase" style={{ color: 'var(--ar-text-muted)' }}>
-                        {isAr ? 'أو' : 'OR'}
-                      </span>
-                      <div className="h-px flex-1" style={{ backgroundColor: 'var(--ar-border)' }} />
+                {/* LOGIN STEP 1: EMAIL ONLY */}
+                {mode === 'login' && loginStep === 'email' && (
+                  <form onSubmit={handleIdentifyEmail} className="space-y-4">
+                    <div>
+                      <label htmlFor="auth-email" className="block text-xs font-semibold mb-1.5">
+                        {isAr ? 'البريد الإلكتروني' : 'Email Address'}
+                      </label>
+                      <div className="relative">
+                        <input
+                          id="auth-email"
+                          required
+                          autoFocus
+                          type="email"
+                          autoComplete="email"
+                          value={email}
+                          onChange={(e) => {
+                            setEmail(e.target.value);
+                            if (error) setError(null);
+                          }}
+                          placeholder="name@company.com"
+                          className="ar-input w-full rounded-lg ps-3.5 pe-10 py-2.5 text-sm"
+                        />
+                        <Mail
+                          className="w-4 h-4 absolute end-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
+                          style={{ color: 'var(--ar-text-muted)' }}
+                        />
+                      </div>
                     </div>
 
                     <button
-                      type="button"
-                      disabled={submitting || googleSubmitting}
-                      onClick={handleGoogleSignIn}
-                      className="ar-btn-secondary w-full min-h-[44px] rounded-lg py-2.5 px-4 text-sm flex items-center justify-center gap-2.5 cursor-pointer disabled:opacity-50"
+                      type="submit"
+                      disabled={submitting}
+                      className="ar-btn-primary w-full min-h-[44px] rounded-lg py-2.5 text-sm flex items-center justify-center gap-2 cursor-pointer"
                     >
-                      {googleSubmitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <GoogleIcon />}
-                      <span>{isAr ? 'المتابعة باستخدام Google' : 'Continue with Google'}</span>
+                      {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
+                      <span>{submitting ? (isAr ? 'جاري التحقق...' : 'Checking...') : isAr ? 'متابعة' : 'Continue'}</span>
                     </button>
+                  </form>
+                )}
+
+                {/* LOGIN STEP 2A: EXISTING PASSWORD USER (+ GOOGLE) */}
+                {mode === 'login' && loginStep === 'password' && (
+                  <>
+                    <div
+                      className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border text-xs"
+                      style={{ backgroundColor: 'var(--ar-surface-muted)', borderColor: 'var(--ar-border)' }}
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Mail className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--ar-text-muted)' }} />
+                        <span className="font-medium truncate" style={{ color: 'var(--ar-text)' }}>
+                          {email.trim()}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={resetToEmailStep}
+                        className="shrink-0 font-semibold hover:underline cursor-pointer"
+                        style={{ color: 'var(--ar-accent)' }}
+                      >
+                        {isAr ? 'تغيير' : 'Change'}
+                      </button>
+                    </div>
+
+                    <form onSubmit={handleLoginSubmit} className="space-y-4">
+                      <div>
+                        <div className="flex items-center justify-between mb-1.5">
+                          <label htmlFor="auth-password" className="block text-xs font-semibold">
+                            {isAr ? 'كلمة المرور' : 'Password'}
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setError(null);
+                              setNotice(null);
+                              setRecoveryIdentifier(email.trim());
+                              setForgotStep('request');
+                              setMode('forgot');
+                            }}
+                            className="text-xs font-medium hover:underline cursor-pointer"
+                            style={{ color: 'var(--ar-accent)' }}
+                          >
+                            {isAr ? 'نسيت كلمة المرور؟' : 'Forgot password?'}
+                          </button>
+                        </div>
+                        <div className="relative">
+                          <input
+                            id="auth-password"
+                            required
+                            autoFocus
+                            type={showPassword ? 'text' : 'password'}
+                            autoComplete="current-password"
+                            value={password}
+                            onChange={(e) => setPassword(e.target.value)}
+                            placeholder="••••••••••••"
+                            className="ar-input w-full rounded-lg ps-3.5 pe-11 py-2.5 text-sm"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowPassword((v) => !v)}
+                            className="absolute end-2.5 top-1/2 -translate-y-1/2 p-1.5 rounded cursor-pointer hover:opacity-100 opacity-70"
+                            style={{ color: 'var(--ar-text-muted)' }}
+                            aria-label={showPassword ? 'Hide password' : 'Show password'}
+                          >
+                            {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                          </button>
+                        </div>
+                      </div>
+
+                      <label className="flex items-center gap-2.5 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={rememberMe}
+                          onChange={(e) => setRememberMe(e.target.checked)}
+                          className="w-4 h-4 rounded"
+                        />
+                        <span className="text-xs" style={{ color: 'var(--ar-text-secondary)' }}>
+                          {isAr ? 'تذكرني لمدة 30 يوماً' : 'Keep me signed in for 30 days'}
+                        </span>
+                      </label>
+
+                      <button
+                        type="submit"
+                        disabled={submitting || googleSubmitting}
+                        className="ar-btn-primary w-full min-h-[44px] rounded-lg py-2.5 text-sm flex items-center justify-center gap-2 cursor-pointer"
+                      >
+                        {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
+                        <span>{submitting ? (isAr ? 'جاري التحقق...' : 'Signing in...') : isAr ? 'تسجيل الدخول' : 'Sign In'}</span>
+                      </button>
+                    </form>
+
+                    {identifiedGoogleEnabled && (
+                      <>
+                        <div className="flex items-center gap-3">
+                          <div className="h-px flex-1" style={{ backgroundColor: 'var(--ar-border)' }} />
+                          <span className="text-[11px] font-medium uppercase" style={{ color: 'var(--ar-text-muted)' }}>
+                            {isAr ? 'أو' : 'OR'}
+                          </span>
+                          <div className="h-px flex-1" style={{ backgroundColor: 'var(--ar-border)' }} />
+                        </div>
+
+                        <button
+                          type="button"
+                          disabled={submitting || googleSubmitting}
+                          onClick={handleGoogleSignIn}
+                          className="ar-btn-secondary w-full min-h-[44px] rounded-lg py-2.5 px-4 text-sm flex items-center justify-center gap-2.5 cursor-pointer disabled:opacity-50"
+                        >
+                          {googleSubmitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <GoogleIcon />}
+                          <span>{isAr ? 'الدخول باستخدام Google' : 'Continue with Google'}</span>
+                        </button>
+                      </>
+                    )}
                   </>
                 )}
 
-                {mode === 'login' && (
+                {/* LOGIN STEP 2B: FIRST-TIME LOGIN PASSWORD SETUP */}
+                {mode === 'login' && loginStep === 'first_password' && (
+                  <>
+                    <div
+                      className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border text-xs"
+                      style={{ backgroundColor: 'var(--ar-surface-muted)', borderColor: 'var(--ar-border)' }}
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Mail className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--ar-text-muted)' }} />
+                        <span className="font-medium truncate" style={{ color: 'var(--ar-text)' }}>
+                          {email.trim()}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={resetToEmailStep}
+                        className="shrink-0 font-semibold hover:underline cursor-pointer"
+                        style={{ color: 'var(--ar-accent)' }}
+                      >
+                        {isAr ? 'تغيير' : 'Change'}
+                      </button>
+                    </div>
+
+                    <form onSubmit={handleFirstLoginPasswordSubmit} className="space-y-4">
+                      <div>
+                        <label htmlFor="first-pw" className="block text-xs font-semibold mb-1.5">
+                          {isAr ? 'كلمة المرور الجديدة' : 'New Password'}
+                        </label>
+                        <div className="relative">
+                          <input
+                            id="first-pw"
+                            required
+                            autoFocus
+                            minLength={8}
+                            type={showFirstPw ? 'text' : 'password'}
+                            autoComplete="new-password"
+                            value={firstPassword}
+                            onChange={(e) => setFirstPassword(e.target.value)}
+                            placeholder="••••••••••••"
+                            className="ar-input w-full rounded-lg ps-3.5 pe-11 py-2.5 text-sm"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowFirstPw((v) => !v)}
+                            className="absolute end-2.5 top-1/2 -translate-y-1/2 p-1.5 rounded cursor-pointer opacity-70 hover:opacity-100"
+                            style={{ color: 'var(--ar-text-muted)' }}
+                          >
+                            {showFirstPw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                          </button>
+                        </div>
+                        {firstPassword && (() => {
+                          const s = getPasswordStrength(firstPassword);
+                          return (
+                            <div className="mt-2 flex items-center gap-2">
+                              <div className="flex-1 grid grid-cols-4 gap-1 h-1.5">
+                                {[1, 2, 3, 4].map((lvl) => (
+                                  <div
+                                    key={lvl}
+                                    className="rounded-full"
+                                    style={{ backgroundColor: s.score >= lvl ? s.color : 'var(--ar-border)' }}
+                                  />
+                                ))}
+                              </div>
+                              <span className="text-[11px] font-medium" style={{ color: s.color }}>
+                                {isAr ? s.labelAr : s.labelEn}
+                              </span>
+                            </div>
+                          );
+                        })()}
+                      </div>
+
+                      <div>
+                        <label htmlFor="first-pw-confirm" className="block text-xs font-semibold mb-1.5">
+                          {isAr ? 'تأكيد كلمة المرور الجديدة' : 'Confirm New Password'}
+                        </label>
+                        <div className="relative">
+                          <input
+                            id="first-pw-confirm"
+                            required
+                            minLength={8}
+                            type={showFirstConfirm ? 'text' : 'password'}
+                            autoComplete="new-password"
+                            value={firstConfirm}
+                            onChange={(e) => setFirstConfirm(e.target.value)}
+                            placeholder="••••••••••••"
+                            className="ar-input w-full rounded-lg ps-3.5 pe-11 py-2.5 text-sm"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowFirstConfirm((v) => !v)}
+                            className="absolute end-2.5 top-1/2 -translate-y-1/2 p-1.5 rounded cursor-pointer opacity-70 hover:opacity-100"
+                            style={{ color: 'var(--ar-text-muted)' }}
+                          >
+                            {showFirstConfirm ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                          </button>
+                        </div>
+                      </div>
+
+                      <label className="flex items-center gap-2.5 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={rememberMe}
+                          onChange={(e) => setRememberMe(e.target.checked)}
+                          className="w-4 h-4 rounded"
+                        />
+                        <span className="text-xs" style={{ color: 'var(--ar-text-secondary)' }}>
+                          {isAr ? 'تذكرني لمدة 30 يوماً' : 'Keep me signed in for 30 days'}
+                        </span>
+                      </label>
+
+                      <button
+                        type="submit"
+                        disabled={submitting}
+                        className="ar-btn-primary w-full min-h-[44px] rounded-lg py-2.5 text-sm flex items-center justify-center gap-2 cursor-pointer"
+                      >
+                        {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
+                        <span>
+                          {submitting
+                            ? isAr ? 'جاري الحفظ والدخول...' : 'Saving...'
+                            : isAr ? 'حفظ كلمة المرور والدخول' : 'Save Password & Sign In'}
+                        </span>
+                      </button>
+                    </form>
+                  </>
+                )}
+
+                {mode === 'login' && loginStep === 'email' && (
                   <p className="text-[11px] text-center leading-relaxed pt-1" style={{ color: 'var(--ar-text-muted)' }}>
                     {isAr
-                      ? 'الدخول مخصص للمستخدمين المدعوين فقط. إذا لم يصلك رابط التفعيل، تواصل مع مدير النظام.'
-                      : 'Access is by administrator invitation only. Check your invitation link if signing in for the first time.'}
+                      ? 'الدخول مخصص للمستخدمين المسجلين أو المدعوين فقط.'
+                      : 'Access is limited to registered or administrator-invited users.'}
                   </p>
                 )}
               </>

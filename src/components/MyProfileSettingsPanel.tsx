@@ -45,8 +45,6 @@ const ROLE_COLORS: Record<RoleName, { bg: string; text: string; border: string }
 const HIERARCHY_ROLE_META: Record<HierarchyRole, { en: string; ar: string; bg: string; text: string; border: string }> = {
   root_owner: { en: 'Root Owner', ar: 'المالك الرئيسي', bg: 'rgba(244, 183, 49, 0.2)', text: '#1C1B2E', border: 'rgba(28, 27, 46, 0.5)' },
   owner_admin: { en: 'Owner Admin', ar: 'أدمن المالك', bg: 'rgba(232, 67, 46, 0.12)', text: '#C8321E', border: 'rgba(232, 67, 46, 0.35)' },
-  sub_owner: { en: 'Sub-Owner', ar: 'مالك فرعي', bg: 'rgba(42, 79, 168, 0.12)', text: '#2A4FA8', border: 'rgba(42, 79, 168, 0.3)' },
-  sub_owner_admin: { en: 'Sub-Owner Admin', ar: 'أدمن المالك الفرعي', bg: 'rgba(118, 114, 138, 0.14)', text: '#4B4A60', border: 'rgba(118, 114, 138, 0.32)' },
   business_admin: { en: 'Business Admin', ar: 'أدمن الشركة', bg: 'rgba(168, 106, 0, 0.14)', text: '#A86A00', border: 'rgba(168, 106, 0, 0.32)' },
   editor: { en: 'Editor', ar: 'محرر', bg: 'rgba(118, 114, 138, 0.14)', text: '#4B4A60', border: 'rgba(118, 114, 138, 0.32)' },
 };

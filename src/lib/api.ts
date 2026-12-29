@@ -33,7 +33,6 @@ import type {
   RegisteredEventDefinition,
   RoleName,
   Snippet,
-  SubOwner,
   Tag,
   Task,
   TeamUser,
@@ -56,7 +55,6 @@ export interface WorkspacePayload {
   tenant: Tenant;
   tenants: Tenant[];
   ownerProfile?: OwnerProfilePublic;
-  subOwners: SubOwner[];
   accountAdmins: AccountAdmin[];
   users: TeamUser[];
   session: WhatsAppSession | null;
@@ -93,6 +91,46 @@ export interface AuthSessionPayload {
   user: AuthenticatedContext;
   tenant: Tenant;
   redirectTo?: 'profile';
+}
+
+export interface EmailIdentifyPayload {
+  status: 'not_found' | 'disabled' | 'needs_password_setup' | 'has_password';
+  email?: string;
+  name?: string;
+  googleEnabled?: boolean;
+  error?: string;
+}
+
+export interface TenantArchiveMetadata {
+  id: string;
+  tenantId: string;
+  tenantName: string;
+  tenantSlug: string;
+  reason: 'manual' | 'pre_delete';
+  createdAt: string;
+  createdByUserId: string;
+  createdByName: string;
+  sizeBytes: number;
+  sha256: string;
+  counts: {
+    contacts: number;
+    conversations: number;
+    messages: number;
+    notes: number;
+    tasks: number;
+    opportunities: number;
+    pipelines: number;
+    workflows: number;
+    executions: number;
+    aiAgents: number;
+    knowledgeDocs: number;
+    snippets: number;
+    users: number;
+    socialAccounts: number;
+    socialContentItems: number;
+    socialPublishedPosts: number;
+    auditLogs: number;
+  };
 }
 
 export interface AuthProvidersStatus {
@@ -183,6 +221,22 @@ export const api = {
       body: JSON.stringify(body),
     }),
   getAuthProvidersStatus: () => request<AuthProvidersStatus>('/auth/providers/status', ''),
+  identifyEmail: (email: string) =>
+    request<EmailIdentifyPayload>('/auth/identify-email', '', {
+      method: 'POST',
+      body: JSON.stringify({ email }),
+    }),
+  setFirstLoginPassword: (body: {
+    email: string;
+    password: string;
+    confirmPassword: string;
+    rememberMe?: boolean;
+    tenantId?: string;
+  }) =>
+    request<AuthSessionPayload>('/auth/first-login-password', '', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   login: (body: { email: string; password: string; tenantId?: string; rememberMe?: boolean }) =>
     request<AuthSessionPayload>('/auth/login', '', {
       method: 'POST',
@@ -358,7 +412,6 @@ export const api = {
   getHierarchy: (tenantId: string) =>
     request<{
       ownerProfile?: OwnerProfilePublic;
-      subOwners: SubOwner[];
       accountAdmins: AccountAdmin[];
       tenants: Tenant[];
     }>('/hierarchy', tenantId),
@@ -384,21 +437,6 @@ export const api = {
       body: JSON.stringify({ code }),
     }),
 
-  createSubOwner: (tenantId: string, body: Partial<SubOwner> & { password?: string }) =>
-    request<{ subOwner: SubOwner }>('/sub-owners', tenantId, {
-      method: 'POST',
-      body: JSON.stringify(body),
-    }),
-  updateSubOwner: (tenantId: string, id: string, body: Partial<SubOwner>) =>
-    request<{ subOwner: SubOwner }>(`/sub-owners/${id}`, tenantId, {
-      method: 'PATCH',
-      body: JSON.stringify(body),
-    }),
-  deleteSubOwner: (tenantId: string, id: string) =>
-    request<{ ok: boolean; removedId: string }>(`/sub-owners/${id}`, tenantId, {
-      method: 'DELETE',
-    }),
-
   createAdmin: (
     tenantId: string,
     body: {
@@ -410,6 +448,7 @@ export const api = {
       title?: string;
       password?: string;
       role?: RoleName;
+      actorRole?: 'owner_admin' | 'business_admin' | 'editor';
       createdByName?: string;
     }
   ) =>
@@ -442,6 +481,59 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(body),
     }),
+  listTenantArchives: () =>
+    request<{ archives: TenantArchiveMetadata[] }>('/tenants/archives', ''),
+  archiveTenant: (targetTenantId: string) =>
+    request<{ archive: TenantArchiveMetadata }>(`/tenants/${encodeURIComponent(targetTenantId)}/archive`, '', {
+      method: 'POST',
+    }),
+  deleteTenant: (targetTenantId: string, archiveBeforeDelete = true) =>
+    request<{
+      deleted: boolean;
+      id: string;
+      deletedName: string;
+      nextTenantId: string;
+      archive: TenantArchiveMetadata | null;
+      removedUsers: number;
+      removedAuthUsers: number;
+      removedSocialRecords: number;
+    }>(`/tenants/${encodeURIComponent(targetTenantId)}`, '', {
+      method: 'DELETE',
+      body: JSON.stringify({ archiveBeforeDelete }),
+    }),
+  deleteTenantArchive: (archiveId: string) =>
+    request<{ ok: boolean; id: string }>(`/tenants/archives/${encodeURIComponent(archiveId)}`, '', {
+      method: 'DELETE',
+    }),
+  downloadTenantArchive: async (archiveId: string, fallbackFilename?: string): Promise<void> => {
+    const headers: Record<string, string> = {
+      'X-Requested-With': 'Marka-SPA',
+    };
+    if (memoryAuthToken) {
+      headers.Authorization = `Bearer ${memoryAuthToken}`;
+    }
+    const res = await fetch(`/api/v1/tenants/archives/${encodeURIComponent(archiveId)}/download`, {
+      method: 'GET',
+      credentials: 'same-origin',
+      headers,
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error((data as { error?: string }).error || `Download failed (${res.status})`);
+    }
+    const disposition = res.headers.get('Content-Disposition') || '';
+    const match = disposition.match(/filename="([^"]+)"/i);
+    const filename = match?.[1] || fallbackFilename || `marka-business-${archiveId}.json`;
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  },
 
   getWhatsAppStatus: (tenantId: string) =>
     request<{ session: WhatsAppSession; liveConnected?: boolean }>('/whatsapp/status', tenantId),

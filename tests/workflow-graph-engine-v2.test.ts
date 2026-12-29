@@ -33,7 +33,6 @@ function makeStore(): AppStoreData {
       { id: 't1', name: 'AutoRebh', slug: 'autorebh', plan: 'Growth', status: 'active', createdAt: now } as any,
       { id: 't2', name: 'Other Corp', slug: 'other', plan: 'Starter', status: 'active', createdAt: now } as any,
     ],
-    subOwners: [],
     accountAdmins: [],
     users: [{ id: 'u1', tenantId: 't1', name: 'Ali Sales', email: 'ali@test.com', role: 'Sales Rep', status: 'active' } as any],
     sessions: [],

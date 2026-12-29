@@ -71,7 +71,6 @@ export function computeSha256(content: string | Buffer): string {
 export function collectRecordCounts(store: AppStoreData): Record<string, number> {
   return {
     tenants: Array.isArray(store.tenants) ? store.tenants.length : 0,
-    subOwners: Array.isArray(store.subOwners) ? store.subOwners.length : 0,
     accountAdmins: Array.isArray(store.accountAdmins) ? store.accountAdmins.length : 0,
     authUsers: Array.isArray(store.authUsers) ? store.authUsers.length : 0,
     authSessions: Array.isArray(store.authSessions) ? store.authSessions.length : 0,
@@ -117,7 +116,6 @@ export function verifyStoreIntegrity(store: AppStoreData): IntegrityCheckResult 
   }
 
   const tenantIds = new Set((store.tenants || []).map((t) => t.id));
-  const subOwnerIds = new Set((store.subOwners || []).map((s) => s.id));
   const authUsers = store.authUsers || [];
 
   // Root Owner uniqueness check
@@ -150,9 +148,6 @@ export function verifyStoreIntegrity(store: AppStoreData): IntegrityCheckResult 
     }
     if (u.platformScope === 'tenant' && u.tenantId && !tenantIds.has(u.tenantId)) {
       warnings.push(`Tenant-scoped auth user ${u.id} references missing tenant ${u.tenantId}.`);
-    }
-    if (u.platformScope === 'sub_owner' && u.subOwnerId && !subOwnerIds.has(u.subOwnerId)) {
-      warnings.push(`Sub-Owner auth user ${u.id} references missing subOwner ${u.subOwnerId}.`);
     }
   }
 
@@ -255,7 +250,6 @@ export function applyStoreMigrations(
     if (!Array.isArray(store.outgoingQueue)) store.outgoingQueue = [];
     if (!Array.isArray(store.authUsers)) store.authUsers = [];
     if (!Array.isArray(store.authSessions)) store.authSessions = [];
-    if (!Array.isArray(store.subOwners)) store.subOwners = [];
     if (!Array.isArray(store.accountAdmins)) store.accountAdmins = [];
     if (!Array.isArray(store.snippets)) store.snippets = [];
     if (!Array.isArray(store.mediaAssets)) store.mediaAssets = [];

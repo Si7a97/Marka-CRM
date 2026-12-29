@@ -392,6 +392,7 @@ export function findSocialAccountsForWebhook(
     (a) =>
       a.platform === platform &&
       a.status !== 'disconnected' &&
+      a.enabled !== false &&
       (a.providerAccountId === entryId ||
         a.providerIdentifiers?.igUserId === entryId ||
         a.providerIdentifiers?.appScopedId === entryId)
@@ -704,6 +705,100 @@ export function listDueScheduledContentItems(nowMs = Date.now()): SocialContentI
   });
 }
 
+
+// ==================== TENANT ARCHIVE & PURGE ====================
+
+/**
+ * Exports all Social Media records belonging strictly to `tenantId` with ALL
+ * encrypted token fields (`accessTokenEnc`, `refreshTokenEnc`, `userTokenEnc`)
+ * stripped so archives never contain credentials or secrets.
+ */
+export function exportTenantSocialSnapshot(tenantId: string): {
+  accounts: Array<Omit<SocialAccountRecord, 'accessTokenEnc' | 'refreshTokenEnc' | 'userTokenEnc'>>;
+  contactIdentities: ContactCommunicationIdentity[];
+  messageSources: Record<string, MessageSourceMetadata>;
+  webhookEvents: SocialWebhookEventRecord[];
+  syncLogs: SocialSyncLogRecord[];
+  publishedPosts: SocialPublishedPostRecord[];
+  contentItems: SocialContentItemRecord[];
+} {
+  const accounts = Object.values(state.accounts)
+    .filter((acc) => acc.tenantId === tenantId)
+    .map((acc) => {
+      const { accessTokenEnc: _a, refreshTokenEnc: _r, userTokenEnc: _u, ...safe } = acc;
+      return safe;
+    });
+  const contactIdentities = state.contactIdentities.filter((id) => id.tenantId === tenantId);
+  const messageSources: Record<string, MessageSourceMetadata> = {};
+  for (const [msgId, meta] of Object.entries(state.messageSources)) {
+    if (meta?.tenantId === tenantId) {
+      messageSources[msgId] = meta;
+    }
+  }
+  const webhookEvents = state.webhookEvents.filter((ev) => ev.tenantId === tenantId);
+  const syncLogs = state.syncLogs.filter((log) => log.tenantId === tenantId);
+  const publishedPosts = (Array.isArray(state.publishedPosts) ? state.publishedPosts : []).filter(
+    (post) => post.tenantId === tenantId
+  );
+  const contentItems = (Array.isArray(state.contentItems) ? state.contentItems : []).filter(
+    (item) => item.tenantId === tenantId
+  );
+
+  return {
+    accounts,
+    contactIdentities,
+    messageSources,
+    webhookEvents,
+    syncLogs,
+    publishedPosts,
+    contentItems,
+  };
+}
+
+/**
+ * Removes all Social Media state belonging strictly to `tenantId`.
+ */
+export function purgeTenantSocialData(tenantId: string): number {
+  let removed = 0;
+  for (const [id, acc] of Object.entries(state.accounts)) {
+    if (acc.tenantId === tenantId) {
+      delete state.accounts[id];
+      removed += 1;
+    }
+  }
+  const beforeIdentities = state.contactIdentities.length;
+  state.contactIdentities = state.contactIdentities.filter((ci) => ci.tenantId !== tenantId);
+  removed += beforeIdentities - state.contactIdentities.length;
+
+  for (const [msgId, meta] of Object.entries(state.messageSources)) {
+    if (meta?.tenantId === tenantId) {
+      delete state.messageSources[msgId];
+      removed += 1;
+    }
+  }
+  const beforeWebhooks = state.webhookEvents.length;
+  state.webhookEvents = state.webhookEvents.filter((ev) => ev.tenantId !== tenantId);
+  removed += beforeWebhooks - state.webhookEvents.length;
+
+  const beforeLogs = state.syncLogs.length;
+  state.syncLogs = state.syncLogs.filter((log) => log.tenantId !== tenantId);
+  removed += beforeLogs - state.syncLogs.length;
+
+  if (Array.isArray(state.publishedPosts)) {
+    const beforePosts = state.publishedPosts.length;
+    state.publishedPosts = state.publishedPosts.filter((p) => p.tenantId !== tenantId);
+    removed += beforePosts - state.publishedPosts.length;
+  }
+  if (Array.isArray(state.contentItems)) {
+    const beforeItems = state.contentItems.length;
+    state.contentItems = state.contentItems.filter((item) => item.tenantId !== tenantId);
+    removed += beforeItems - state.contentItems.length;
+  }
+  if (removed > 0) {
+    schedulePersist();
+  }
+  return removed;
+}
 
 // ==================== TOKEN ENCRYPTION ====================
 

@@ -53,7 +53,6 @@ function makeBaseStore(): AppStoreData {
         createdAt: now,
       } as any,
     ],
-    subOwners: [],
     accountAdmins: [],
     users: [],
     sessions: [],

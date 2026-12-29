@@ -294,8 +294,8 @@ await test('2. Contact identity handles @s.whatsapp.net vs @lid honestly, preser
   assert.equal(resolveContactDisplayName({}), 'Unknown Contact');
 });
 
-// ---------- 3. Exact 6-Role Hierarchy & Permissions Matrix ----------
-await test('3. 6-role hierarchy permissions matrix enforces least privilege & single Root Owner / single Business Admin', () => {
+// ---------- 3. Exact 4-Role Hierarchy & Permissions Matrix ----------
+await test('3. 4-role hierarchy permissions matrix enforces least privilege & single Root Owner / single Business Admin', () => {
   const dir = makeTempDir('autorebh-roles-');
   try {
     const store = makeFreshStore();
@@ -306,8 +306,6 @@ await test('3. 6-role hierarchy permissions matrix enforces least privilege & si
     // Hierarchy role resolution
     assert.equal(resolveHierarchyRole('Owner', 'platform', 'owner'), 'root_owner');
     assert.equal(resolveHierarchyRole('Admin', 'platform', 'owner_admin'), 'owner_admin');
-    assert.equal(resolveHierarchyRole('Owner', 'sub_owner', 'sub_owner'), 'sub_owner');
-    assert.equal(resolveHierarchyRole('Admin', 'sub_owner', 'sub_owner_admin'), 'sub_owner_admin');
     assert.equal(resolveHierarchyRole('Admin', 'tenant', 'business_admin'), 'business_admin');
     assert.equal(resolveHierarchyRole('Agent', 'tenant', 'editor'), 'editor');
 

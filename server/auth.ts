@@ -172,8 +172,6 @@ export function resolveHierarchyRole(
 ): HierarchyRole {
   if (platformScope === 'platform' && actorRole === 'owner') return 'root_owner';
   if (platformScope === 'platform' && actorRole === 'owner_admin') return 'owner_admin';
-  if (platformScope === 'sub_owner' && actorRole === 'sub_owner') return 'sub_owner';
-  if (platformScope === 'sub_owner' && actorRole === 'sub_owner_admin') return 'sub_owner_admin';
   if (actorRole === 'business_admin') return 'business_admin';
   if (actorRole === 'editor') return 'editor';
   if (platformScope === 'tenant' && actorRole === 'business_user') {
@@ -181,16 +179,12 @@ export function resolveHierarchyRole(
   }
   if (actorRole === 'owner') return 'root_owner';
   if (actorRole === 'owner_admin') return 'owner_admin';
-  if (actorRole === 'sub_owner') return 'sub_owner';
-  if (actorRole === 'sub_owner_admin') return 'sub_owner_admin';
   return 'editor';
 }
 
 export const HIERARCHY_RANK: Record<HierarchyRole, number> = {
-  root_owner: 6,
-  owner_admin: 5,
-  sub_owner: 4,
-  sub_owner_admin: 3,
+  root_owner: 4,
+  owner_admin: 3,
   business_admin: 2,
   editor: 1,
 };
@@ -216,7 +210,7 @@ export function getTeamUserEffectiveRank(
 }
 
 export function getAccountAdminEffectiveRank(
-  scopeType: 'owner' | 'sub_owner' | 'business',
+  scopeType: 'owner' | 'business',
   linkedAuth?: Pick<AuthUserRecord, 'role' | 'platformScope' | 'actorRole'> | null,
   isRootOwner = false
 ): number {
@@ -227,7 +221,6 @@ export function getAccountAdminEffectiveRank(
     );
   }
   if (scopeType === 'owner') return HIERARCHY_RANK.owner_admin;
-  if (scopeType === 'sub_owner') return HIERARCHY_RANK.sub_owner_admin;
   return HIERARCHY_RANK.editor;
 }
 
@@ -249,8 +242,8 @@ export function getPermissionsForUser(
 
   const base = [...(ROLE_PERMISSIONS[role] || ROLE_PERMISSIONS.Viewer)];
   if (
-    (platformScope === 'platform' || platformScope === 'sub_owner') &&
-    (actorRole === 'owner' || actorRole === 'owner_admin' || actorRole === 'sub_owner' || actorRole === 'sub_owner_admin') &&
+    platformScope === 'platform' &&
+    (actorRole === 'owner' || actorRole === 'owner_admin') &&
     (role === 'Owner' || role === 'Admin')
   ) {
     base.push('platform:hierarchy');
@@ -264,6 +257,11 @@ export function getPermissionsForUser(
 export function hasPermission(auth: AuthenticatedContext | undefined, permission: AuthPermission): boolean {
   if (!auth) return false;
   return auth.permissions.includes(permission);
+}
+
+export function isBusinessAdminAuth(auth: AuthenticatedContext | undefined): boolean {
+  if (!auth) return false;
+  return auth.hierarchyRole === 'business_admin';
 }
 
 export function validatePasswordStrength(password: string): string | null {
@@ -314,7 +312,6 @@ export function toPublicAuthUser(user: AuthUserRecord, allowedTenantIds: string[
     tenantId: user.tenantId,
     allowedTenantIds,
     platformScope: user.platformScope,
-    subOwnerId: user.subOwnerId,
     avatarUrl: user.avatarUrl,
     phone: user.phone,
     phoneVerified: Boolean(user.phoneVerified),
@@ -529,12 +526,6 @@ export function createAuthService(deps: AuthServiceDeps = {}) {
   function resolveAllowedTenants(store: AppStoreData, user: AuthUserRecord): string[] {
     if (user.platformScope === 'platform') {
       return store.tenants.map((t) => t.id);
-    }
-    if (user.platformScope === 'sub_owner') {
-      if (!user.subOwnerId) return [];
-      const sub = (store.subOwners || []).find((s) => s.id === user.subOwnerId);
-      if (sub && sub.status === 'suspended') return [];
-      return store.tenants.filter((t) => t.subOwnerId === user.subOwnerId).map((t) => t.id);
     }
     const existingIds = new Set(store.tenants.map((t) => t.id));
     const explicitlyAllowed = user.allowedTenantIds.filter((id) => existingIds.has(id));
@@ -786,7 +777,6 @@ export function createAuthService(deps: AuthServiceDeps = {}) {
     tenantId: string;
     allowedTenantIds?: string[];
     platformScope: PlatformScope;
-    subOwnerId?: string;
     teamUserId?: string;
   }): AuthUserRecord {
     const pwErr = validatePasswordStrength(input.password);
@@ -842,7 +832,6 @@ export function createAuthService(deps: AuthServiceDeps = {}) {
           ? Array.from(new Set(input.allowedTenantIds))
           : [input.tenantId],
       platformScope: input.platformScope,
-      subOwnerId: input.subOwnerId,
       teamUserId: input.teamUserId,
       status: 'active',
       createdAt: now,

@@ -69,8 +69,6 @@ export interface Tenant {
   aiActionLimit?: 5 | 10 | 20;
   timezone: string;
   currency: string;
-  parentType?: 'owner' | 'sub_owner';
-  subOwnerId?: string;
   logoUrl?: string;
   description?: string;
   contactEmail?: string;
@@ -109,41 +107,12 @@ export interface OwnerProfileRecord extends OwnerProfilePublic {
   };
 }
 
-export interface SubOwnerPermissions {
-  canCreateBusiness: boolean;
-  canEditBusinessBuild: boolean;
-  canManageWhatsApp: boolean;
-  canManageAutomation: boolean;
-  canManageAISettings: boolean;
-  canManageAdmins: boolean;
-  canViewAnalytics: boolean;
-  canExportData: boolean;
-}
-
-export type SubOwnerPlan = 'Starter Partner' | 'Growth Partner' | 'Enterprise Partner';
-
-export interface SubOwner {
-  id: string;
-  name: string;
-  email: string;
-  phone: string;
-  companyName: string;
-  status: 'active' | 'suspended';
-  plan: SubOwnerPlan;
-  maxBusinesses: number;
-  monthlyPriceUsd: number;
-  billingCycle: 'monthly' | 'annual';
-  renewalDate: string;
-  permissions: SubOwnerPermissions;
-  createdAt: string;
-}
-
-export type AdminScopeType = 'owner' | 'sub_owner' | 'business';
+export type AdminScopeType = 'owner' | 'business';
 
 export interface AccountAdmin {
   id: string;
   scopeType: AdminScopeType;
-  scopeId: string; // 'owner' | subOwnerId | tenantId
+  scopeId: string; // 'owner' | tenantId
   name: string;
   email: string;
   phone?: string;
@@ -156,16 +125,12 @@ export interface AccountAdmin {
 export type HierarchyRole =
   | 'root_owner'
   | 'owner_admin'
-  | 'sub_owner'
-  | 'sub_owner_admin'
   | 'business_admin'
   | 'editor';
 
 export type ActorRole =
   | 'owner'
   | 'owner_admin'
-  | 'sub_owner'
-  | 'sub_owner_admin'
   | 'business_admin'
   | 'editor'
   | 'business_user';
@@ -175,7 +140,6 @@ export interface ActiveActor {
   id: string;
   name: string;
   email: string;
-  subOwnerId?: string;
   businessTenantId?: string;
 }
 
@@ -242,7 +206,7 @@ export type AuthPermission =
   | 'platform:hierarchy'
   | 'platform:backups';
 
-export type PlatformScope = 'platform' | 'sub_owner' | 'tenant';
+export type PlatformScope = 'platform' | 'tenant';
 
 export type AuthUserStatus = 'active' | 'pending_activation' | 'disabled';
 export type AuthProviderType = 'password' | 'google';
@@ -262,7 +226,6 @@ export interface AuthUserRecord {
   tenantId: string;
   allowedTenantIds: string[];
   platformScope: PlatformScope;
-  subOwnerId?: string;
   teamUserId?: string;
   avatarUrl?: string;
   status: AuthUserStatus;
@@ -372,7 +335,6 @@ export interface AuthPublicUser {
   tenantId: string;
   allowedTenantIds: string[];
   platformScope: PlatformScope;
-  subOwnerId?: string;
   avatarUrl?: string;
   phone?: string;
   phoneVerified?: boolean;
@@ -1125,7 +1087,6 @@ export interface AppStoreData {
   migrations?: StoreMigrationRecord[];
   tenants: Tenant[];
   ownerProfile?: OwnerProfileRecord;
-  subOwners?: SubOwner[];
   accountAdmins?: AccountAdmin[];
   authUsers?: AuthUserRecord[];
   authSessions?: AuthSessionRecord[];
@@ -1509,6 +1470,7 @@ export interface SocialOverviewPayload {
   platforms: SocialPlatformInfo[];
   accounts: SocialAccountPublic[];
   canManage: boolean;
+  canManageConnections?: boolean;
   encryptionConfigured: boolean;
   webhookBaseUrl?: string;
 }

@@ -29,7 +29,6 @@ import { AnalyticsPage } from './pages/AnalyticsPage.tsx';
 import { SettingsPage, type SettingsTab } from './pages/SettingsPage.tsx';
 import { BusinessBuildPage } from './pages/BusinessBuildPage.tsx';
 import { HierarchyPage } from './pages/HierarchyPage.tsx';
-import { SubscriptionPage } from './pages/SubscriptionPage.tsx';
 import { SocialMediaPage } from './pages/SocialMediaPage.tsx';
 import { UXSettingsPage } from './pages/UXSettingsPage.tsx';
 
@@ -43,6 +42,23 @@ const BUSINESS_USER_ALLOWED_PAGES: PageKey[] = [
   'settings',
   'ux_settings',
 ];
+
+const BUSINESS_ADMIN_ALLOWED_PAGES: PageKey[] = [
+  'dashboard',
+  'contacts',
+  'inbox',
+  'private_inbox',
+  'group_inbox',
+  'social',
+  'opportunities',
+  'analytics',
+  'business_build',
+  'settings',
+  'ux_settings',
+];
+
+const BUSINESS_USER_SETTINGS_TABS: SettingsTab[] = ['profile', 'snippets'];
+const BUSINESS_ADMIN_SETTINGS_TABS: SettingsTab[] = ['company', 'team', 'social', 'profile', 'snippets'];
 
 const DEFAULT_UX_PREFS: UserUXPreferences = {
   displayName: 'Business User',
@@ -80,7 +96,7 @@ export default function App() {
   const [dashboard, setDashboard] = useState<DashboardSummary | null>(null);
   const [loading, setLoading] = useState(false);
   const [jumpConversationId, setJumpConversationId] = useState<string | null>(null);
-  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('whatsapp');
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('company');
   const [settingsIntegrationsSubTab, setSettingsIntegrationsSubTab] = useState<'ghl' | 'social' | 'google'>('ghl');
   const [settingsGhlLocationId, setSettingsGhlLocationId] = useState<string | undefined>(undefined);
   const [uxPrefs, setUxPrefs] = useState<UserUXPreferences>(() => {
@@ -352,7 +368,6 @@ export default function App() {
         id: authUser.id,
         name: authUser.name,
         email: authUser.email,
-        subOwnerId: authUser.subOwnerId,
         businessTenantId: authUser.platformScope === 'tenant' ? authUser.tenantId : undefined,
       }
     : {
@@ -362,23 +377,35 @@ export default function App() {
         email: '',
       };
 
-  const isBusinessUser = activeActor.role === 'business_user';
+  const isPlatformScope = Boolean(authUser && authUser.platformScope === 'platform');
+  const isBusinessAdmin = Boolean(authUser && authUser.hierarchyRole === 'business_admin');
+  const isRestrictedEditor = Boolean(authUser) && !isPlatformScope && !isBusinessAdmin;
 
-  const handleSwitchActor = useCallback(
-    (_next: ActiveActor) => {
-      showToast(
-        lang === 'ar'
-          ? 'التبديل التلقائي معطل. يجب تسجيل الخروج والدخول ببيانات الحساب المطلوب.'
-          : 'Account impersonation is disabled. Sign out and sign in with that account’s credentials.',
-        'err'
-      );
+  const isPageAllowedForRole = useCallback(
+    (page: PageKey): boolean => {
+      if (isRestrictedEditor) return BUSINESS_USER_ALLOWED_PAGES.includes(page);
+      if (isBusinessAdmin) return BUSINESS_ADMIN_ALLOWED_PAGES.includes(page);
+      return true;
     },
-    [lang, showToast]
+    [isBusinessAdmin, isRestrictedEditor]
+  );
+
+  const clampSettingsTabForRole = useCallback(
+    (candidate: SettingsTab): SettingsTab => {
+      if (isRestrictedEditor) {
+        return BUSINESS_USER_SETTINGS_TABS.includes(candidate) ? candidate : 'profile';
+      }
+      if (isBusinessAdmin) {
+        return BUSINESS_ADMIN_SETTINGS_TABS.includes(candidate) ? candidate : 'company';
+      }
+      return candidate;
+    },
+    [isBusinessAdmin, isRestrictedEditor]
   );
 
   const handleSafeNavigate = useCallback(
     (page: PageKey) => {
-      if (isBusinessUser && !BUSINESS_USER_ALLOWED_PAGES.includes(page)) {
+      if (!isPageAllowedForRole(page)) {
         setActivePage('dashboard');
         return;
       }
@@ -386,8 +413,11 @@ export default function App() {
         if (activePage !== 'settings' && activePage !== 'ai_agents') {
           setPrevNonSettingsPage(activePage);
         }
-        if (page === 'settings' && isBusinessUser && settingsInitialTab !== 'profile' && settingsInitialTab !== 'snippets' && settingsInitialTab !== 'team') {
-          setSettingsInitialTab('profile');
+        if (page === 'settings') {
+          const clamped = clampSettingsTabForRole(settingsInitialTab);
+          if (clamped !== settingsInitialTab) {
+            setSettingsInitialTab(clamped);
+          }
         }
       }
       if (page === 'ai_agents') {
@@ -397,7 +427,7 @@ export default function App() {
         setActivePage(page);
       }
     },
-    [activePage, isBusinessUser, settingsInitialTab]
+    [activePage, clampSettingsTabForRole, isPageAllowedForRole, settingsInitialTab]
   );
 
   if (authChecking) {
@@ -441,10 +471,8 @@ export default function App() {
     .filter((c) => c.type === 'group')
     .reduce((sum, c) => sum + c.unreadCount, 0);
 
-  const effectivePage: PageKey =
-    isBusinessUser && !BUSINESS_USER_ALLOWED_PAGES.includes(activePage)
-      ? 'dashboard'
-      : activePage;
+  const effectivePage: PageKey = !isPageAllowedForRole(activePage) ? 'dashboard' : activePage;
+  const safeBackPage: PageKey = !isPageAllowedForRole(prevNonSettingsPage) ? 'dashboard' : prevNonSettingsPage;
 
   return (
     <div className="h-full flex overflow-hidden" style={{ backgroundColor: 'var(--ar-bg)', color: 'var(--ar-text)' }}>
@@ -459,7 +487,6 @@ export default function App() {
         privateUnread={privateUnread}
         groupUnread={groupUnread}
         activeActor={activeActor}
-        subOwners={workspace.subOwners || []}
         onSignOut={handleSignOut}
         theme={theme}
         onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
@@ -468,32 +495,20 @@ export default function App() {
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
         activeSettingsTab={
-          effectivePage === 'ai_agents'
+          effectivePage === 'ai_agents' && isPlatformScope
             ? 'ai'
-            : isBusinessUser && settingsInitialTab !== 'profile' && settingsInitialTab !== 'snippets' && settingsInitialTab !== 'team'
-              ? 'profile'
-              : settingsInitialTab
+            : clampSettingsTabForRole(settingsInitialTab)
         }
         integrationsSubTab={settingsIntegrationsSubTab}
         onSelectSettingsTab={(nextTab, sub) => {
-          setSettingsInitialTab(nextTab);
+          setSettingsInitialTab(clampSettingsTabForRole(nextTab));
           if (sub) setSettingsIntegrationsSubTab(sub);
           setActivePage('settings');
         }}
         onBackFromSettings={() => {
-          const target =
-            isBusinessUser && !BUSINESS_USER_ALLOWED_PAGES.includes(prevNonSettingsPage)
-              ? 'dashboard'
-              : prevNonSettingsPage;
-          setActivePage(target);
+          setActivePage(safeBackPage);
         }}
-        backFromSettingsLabel={
-          navLabels[
-            isBusinessUser && !BUSINESS_USER_ALLOWED_PAGES.includes(prevNonSettingsPage)
-              ? 'dashboard'
-              : prevNonSettingsPage
-          ][lang]
-        }
+        backFromSettingsLabel={navLabels[safeBackPage][lang]}
       />
 
       <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
@@ -517,11 +532,6 @@ export default function App() {
               loading={loading}
               currency={workspace.tenant.currency}
               tenant={workspace.tenant}
-              subOwner={
-                workspace.tenant.subOwnerId
-                  ? (workspace.subOwners || []).find((s) => s.id === workspace.tenant.subOwnerId) || null
-                  : null
-              }
               lang={lang}
               onNavigate={handleSafeNavigate}
             />
@@ -638,7 +648,7 @@ export default function App() {
               lang={lang}
               session={workspace.session}
               activeActorName={activeActor.name}
-              isBusinessUser={isBusinessUser}
+              isBusinessUser={isRestrictedEditor}
               initialConversationId={jumpConversationId}
               onConversationsChange={handleConversationUpdated}
               onContactSynced={handleContactSynced}
@@ -721,7 +731,7 @@ export default function App() {
             />
           )}
 
-          {effectivePage === 'social' && !isBusinessUser && (
+          {effectivePage === 'social' && !isRestrictedEditor && (
             <SocialMediaPage
               tenantId={tenantId}
               lang={lang}
@@ -730,7 +740,7 @@ export default function App() {
             />
           )}
 
-          {effectivePage === 'opportunities' && !isBusinessUser && (
+          {effectivePage === 'opportunities' && !isRestrictedEditor && (
             <OpportunitiesPage
               pipelines={workspace.pipelines}
               opportunities={workspace.opportunities}
@@ -773,7 +783,7 @@ export default function App() {
             />
           )}
 
-          {effectivePage === 'automation' && !isBusinessUser && (
+          {effectivePage === 'automation' && !isRestrictedEditor && (
             <AutomationPage
               tenantId={tenantId}
               workflows={workspace.workflows}
@@ -850,23 +860,21 @@ export default function App() {
           {(effectivePage === 'settings' || effectivePage === 'ai_agents') && (
             <SettingsPage
               currentUser={authUser}
-              isBusinessUser={isBusinessUser}
+              isBusinessUser={isRestrictedEditor}
               onUserUpdated={(updated) => {
                 setAuthUser((prev) => (prev ? { ...prev, ...updated } : prev));
               }}
               onRequireRelogin={() => {
                 handleSignOut();
               }}
-              initialTab={effectivePage === 'ai_agents' ? 'ai' : settingsInitialTab}
+              initialTab={effectivePage === 'ai_agents' && isPlatformScope ? 'ai' : clampSettingsTabForRole(settingsInitialTab)}
               activeTab={
-                effectivePage === 'ai_agents'
+                effectivePage === 'ai_agents' && isPlatformScope
                   ? 'ai'
-                  : isBusinessUser && settingsInitialTab !== 'profile' && settingsInitialTab !== 'snippets' && settingsInitialTab !== 'team'
-                    ? 'profile'
-                    : settingsInitialTab
+                  : clampSettingsTabForRole(settingsInitialTab)
               }
               onTabChange={(nextTab) => {
-                setSettingsInitialTab(nextTab);
+                setSettingsInitialTab(clampSettingsTabForRole(nextTab));
                 if (effectivePage === 'ai_agents') setActivePage('settings');
               }}
               integrationsSubTab={settingsIntegrationsSubTab}
@@ -874,19 +882,9 @@ export default function App() {
               onOpenSocialWorkspace={() => handleSafeNavigate('social')}
               initialGhlLocationId={settingsGhlLocationId}
               onBack={() => {
-                const target =
-                  isBusinessUser && !BUSINESS_USER_ALLOWED_PAGES.includes(prevNonSettingsPage)
-                    ? 'dashboard'
-                    : prevNonSettingsPage;
-                setActivePage(target);
+                setActivePage(safeBackPage);
               }}
-              backLabel={
-                navLabels[
-                  isBusinessUser && !BUSINESS_USER_ALLOWED_PAGES.includes(prevNonSettingsPage)
-                    ? 'dashboard'
-                    : prevNonSettingsPage
-                ][lang]
-              }
+              backLabel={navLabels[safeBackPage][lang]}
               tenant={workspace.tenant}
               tenants={workspace.tenants}
               session={workspace.session}
@@ -924,6 +922,21 @@ export default function App() {
                 showToast(`Created isolated workspace "${res.tenant.name}"`);
               }}
               onSelectTenant={handleSelectTenant}
+              onTenantDeleted={async (deletedTenantId, nextTenantId) => {
+                setWorkspace((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        tenants: prev.tenants.filter((t) => t.id !== deletedTenantId),
+                      }
+                    : prev
+                );
+                if (deletedTenantId === tenantId) {
+                  await handleSelectTenant(nextTenantId);
+                } else {
+                  await loadData(tenantId);
+                }
+              }}
               onConnectWA={async (forceReplace = false) => {
                 const res = await api.connectWhatsApp(tenantId, forceReplace);
                 setWorkspace((prev) => (prev ? { ...prev, session: res.session } : prev));
@@ -1278,13 +1291,13 @@ export default function App() {
             />
           )}
 
-          {effectivePage === 'business_build' && !isBusinessUser && (
+          {effectivePage === 'business_build' && !isRestrictedEditor && (
             <BusinessBuildPage
               tenant={workspace.tenant}
-              subOwners={workspace.subOwners || []}
               accountAdmins={workspace.accountAdmins || []}
               session={workspace.session}
               activeActor={activeActor}
+              isBusinessAdmin={isBusinessAdmin}
               lang={lang}
               onSaveBuild={async (body) => {
                 const res = await api.updateBusinessBuild(tenantId, body);
@@ -1305,7 +1318,7 @@ export default function App() {
               }}
               onOpenWhatsAppSettings={() => {
                 setPrevNonSettingsPage('business_build');
-                setSettingsInitialTab('whatsapp');
+                setSettingsInitialTab(clampSettingsTabForRole('whatsapp'));
                 setActivePage('settings');
               }}
               onCreateBusinessUser={async (body) => {
@@ -1355,16 +1368,14 @@ export default function App() {
                   );
                 }
               }}
-              onSwitchActor={handleSwitchActor}
               onToast={showToast}
             />
           )}
 
-          {effectivePage === 'hierarchy' && !isBusinessUser && (
+          {effectivePage === 'hierarchy' && isPlatformScope && (
             <HierarchyPage
               activeActor={activeActor}
               ownerProfile={workspace.ownerProfile}
-              subOwners={workspace.subOwners || []}
               accountAdmins={workspace.accountAdmins || []}
               tenants={workspace.tenants}
               lang={lang}
@@ -1394,51 +1405,6 @@ export default function App() {
                     ? 'تم التحقق من الـ Authority Code وتحديث بيانات الأونر.'
                     : 'Authority Code verified. Owner credential updated.'
                 );
-              }}
-              onCreateSubOwner={async (body) => {
-                const res = await api.createSubOwner(tenantId, body);
-                setWorkspace((prev) =>
-                  prev ? { ...prev, subOwners: [...(prev.subOwners || []), res.subOwner] } : prev
-                );
-                showToast(
-                  lang === 'ar'
-                    ? `تم إضافة السب أونر "${res.subOwner.name}".`
-                    : `Created sub-owner "${res.subOwner.name}".`
-                );
-              }}
-              onUpdateSubOwner={async (id, body) => {
-                const res = await api.updateSubOwner(tenantId, id, body);
-                setWorkspace((prev) =>
-                  prev
-                    ? {
-                        ...prev,
-                        subOwners: (prev.subOwners || []).map((s) => (s.id === id ? res.subOwner : s)),
-                      }
-                    : prev
-                );
-                showToast(
-                  lang === 'ar' ? 'تم تحديث بيانات وصلاحيات السب أونر.' : 'Sub-owner updated.'
-                );
-              }}
-              onDeleteSubOwner={async (id) => {
-                try {
-                  await api.deleteSubOwner(tenantId, id);
-                  await loadData(tenantId);
-                  showToast(
-                    lang === 'ar'
-                      ? 'تم حذف السب أونر ونقل شركاته مباشرة تحت الأونر.'
-                      : 'Sub-owner removed; child businesses moved under Owner.'
-                  );
-                } catch (err) {
-                  showToast(
-                    err instanceof Error
-                      ? err.message
-                      : lang === 'ar'
-                        ? 'تعذر حذف السب أونر.'
-                        : 'Failed to remove sub-owner.',
-                    'err'
-                  );
-                }
               }}
               onCreateAdmin={async (body) => {
                 const res = await api.createAdmin(tenantId, {
@@ -1522,74 +1488,7 @@ export default function App() {
                     : `Created business "${res.tenant.name}".`
                 );
               }}
-              onSwitchActor={handleSwitchActor}
               onToast={showToast}
-            />
-          )}
-
-          {effectivePage === 'subscription' && !isBusinessUser && (
-            <SubscriptionPage
-              subOwner={
-                activeActor.subOwnerId
-                  ? (workspace.subOwners || []).find((s) => s.id === activeActor.subOwnerId) || null
-                  : null
-              }
-              childBusinesses={workspace.tenants.filter(
-                (t) => activeActor.subOwnerId && t.subOwnerId === activeActor.subOwnerId
-              )}
-              subAdmins={(workspace.accountAdmins || []).filter(
-                (a) => a.scopeType === 'sub_owner' && a.scopeId === activeActor.subOwnerId
-              )}
-              currentUserEmail={activeActor.email}
-              canDeleteSubAdmins={
-                activeActor.role === 'owner' ||
-                activeActor.role === 'owner_admin' ||
-                activeActor.role === 'sub_owner'
-              }
-              lang={lang}
-              onCreateSubAdmin={async (body) => {
-                if (!activeActor.subOwnerId) return;
-                const res = await api.createAdmin(tenantId, {
-                  scopeType: 'sub_owner',
-                  scopeId: activeActor.subOwnerId,
-                  ...body,
-                  title: 'Sub-Owner Assistant Admin',
-                  createdByName: activeActor.name,
-                });
-                setWorkspace((prev) =>
-                  prev
-                    ? { ...prev, accountAdmins: [res.admin, ...(prev.accountAdmins || [])] }
-                    : prev
-                );
-                showToast(
-                  lang === 'ar'
-                    ? `تم إضافة الأدمن المساعد "${res.admin.name}".`
-                    : `Added assistant admin "${res.admin.name}".`
-                );
-              }}
-              onDeleteAdmin={async (id) => {
-                try {
-                  await api.deleteAdmin(tenantId, id);
-                  setWorkspace((prev) =>
-                    prev
-                      ? {
-                          ...prev,
-                          accountAdmins: (prev.accountAdmins || []).filter((a) => a.id !== id),
-                        }
-                      : prev
-                  );
-                  showToast(lang === 'ar' ? 'تم حذف الأدمن.' : 'Admin removed.');
-                } catch (err) {
-                  showToast(
-                    err instanceof Error
-                      ? err.message
-                      : lang === 'ar'
-                        ? 'تعذر حذف الأدمن.'
-                        : 'Failed to remove admin.',
-                    'err'
-                  );
-                }
-              }}
             />
           )}
 

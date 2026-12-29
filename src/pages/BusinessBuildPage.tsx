@@ -3,6 +3,7 @@ import {
   Building2,
   Check,
   Image as ImageIcon,
+  Lock,
   Smartphone,
   Trash2,
   Upload,
@@ -13,7 +14,7 @@ import {
 import type {
   AccountAdmin,
   ActiveActor,
-  SubOwner,
+  RoleName,
   Tenant,
   WhatsAppSession,
 } from '../types.ts';
@@ -24,10 +25,10 @@ import { MarkaLogo } from '../components/MarkaLogo.tsx';
 
 interface BusinessBuildPageProps {
   tenant: Tenant;
-  subOwners: SubOwner[];
   accountAdmins: AccountAdmin[];
   session: WhatsAppSession | null;
   activeActor: ActiveActor;
+  isBusinessAdmin: boolean;
   lang: Lang;
   onSaveBuild: (body: Partial<Tenant>) => Promise<void>;
   onOpenWhatsAppSettings: () => void;
@@ -36,28 +37,27 @@ interface BusinessBuildPageProps {
     email: string;
     phone?: string;
     title?: string;
+    role?: RoleName;
   }) => Promise<void>;
   onDeleteAdmin: (id: string) => Promise<void>;
-  onSwitchActor: (actor: ActiveActor) => void;
   onToast: (msg: string, tone?: 'ok' | 'err') => void;
 }
 
 export function BusinessBuildPage({
   tenant,
-  subOwners,
   accountAdmins,
   session,
   activeActor,
+  isBusinessAdmin,
   lang,
   onSaveBuild,
   onOpenWhatsAppSettings,
   onCreateBusinessUser,
   onDeleteAdmin,
-  onSwitchActor,
   onToast,
 }: BusinessBuildPageProps) {
   const isAr = lang === 'ar';
-  const isOwnerTier = activeActor.role === 'owner' || activeActor.role === 'owner_admin';
+  const isPlatformOwner = activeActor.role === 'owner' || activeActor.role === 'owner_admin';
 
   const [name, setName] = useState(tenant.name);
   const [industry, setIndustry] = useState(tenant.industry);
@@ -69,16 +69,13 @@ export function BusinessBuildPage({
   const [address, setAddress] = useState(tenant.address || '');
   const [timezone, setTimezone] = useState(tenant.timezone);
   const [currency, setCurrency] = useState(tenant.currency);
-  const [plan, setPlan] = useState(tenant.plan);
-  const [status, setStatus] = useState<Tenant['status']>(tenant.status);
-  const [parentSubOwnerId, setParentSubOwnerId] = useState(tenant.subOwnerId || '');
   const [saving, setSaving] = useState(false);
 
-  // Unlimited business users / admins
   const [showAddUser, setShowAddUser] = useState(false);
   const [buName, setBuName] = useState('');
   const [buEmail, setBuEmail] = useState('');
   const [buPhone, setBuPhone] = useState('');
+  const [buRole, setBuRole] = useState<RoleName>(isPlatformOwner ? 'Admin' : 'Agent');
 
   useEffect(() => {
     setName(tenant.name);
@@ -91,20 +88,17 @@ export function BusinessBuildPage({
     setAddress(tenant.address || '');
     setTimezone(tenant.timezone);
     setCurrency(tenant.currency);
-    setPlan(tenant.plan);
-    setStatus(tenant.status);
-    setParentSubOwnerId(tenant.subOwnerId || '');
   }, [tenant]);
 
   const businessUsers = accountAdmins.filter(
     (a) => a.scopeType === 'business' && a.scopeId === tenant.id
   );
 
-  const selectedTier = PLAN_TIERS.find((p) => p.name === plan);
-  const effectiveLimit = selectedTier?.aiActionLimit || getPlanActionLimit(plan, tenant.aiActionLimit);
+  const selectedTier = PLAN_TIERS.find((p) => p.name === tenant.plan);
+  const effectiveLimit = selectedTier?.aiActionLimit || getPlanActionLimit(tenant.plan, tenant.aiActionLimit);
 
   async function handleLogoFile(file: File | undefined) {
-    if (!file) return;
+    if (!isBusinessAdmin || !file) return;
     if (!/^image\/(png|jpeg|jpg|webp|gif)$/i.test(file.type)) {
       onToast(
         isAr
@@ -130,9 +124,35 @@ export function BusinessBuildPage({
 
   return (
     <div className="p-4 sm:p-6 max-w-[1160px] mx-auto space-y-6">
+      {!isBusinessAdmin && (
+        <div
+          className="rounded-xl border px-4 py-3 flex items-start gap-2.5 text-xs"
+          style={{
+            backgroundColor: 'var(--ar-warning-soft)',
+            borderColor: 'var(--ar-warning)',
+            color: 'var(--ar-text)',
+          }}
+        >
+          <Lock className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--ar-warning)' }} />
+          <div>
+            <div className="font-semibold">
+              {isAr
+                ? 'تعديل بيانات الشركة مقصور على أدمن البيزنس فقط'
+                : 'Business Data Locked to Business Admin Only'}
+            </div>
+            <p className="mt-0.5" style={{ color: 'var(--ar-text-secondary)' }}>
+              {isAr
+                ? 'لا يمكن للأونر أو أدمن الأونر أو المستخدمين إضافة أو تعديل بيانات البيزنس وهويته. يجب أن يقوم أدمن البزنس المعيّن بهذه الشركة بإدخال البيانات وتعديلها.'
+                : 'Root Owner, Owner Admins, and Editors have read-only access here. Only the designated Business Admin can add or update company details and branding.'}
+            </p>
+          </div>
+        </div>
+      )}
+
       <form
         onSubmit={async (e) => {
           e.preventDefault();
+          if (!isBusinessAdmin) return;
           if (!isValidLogoUrl(logoUrl)) {
             onToast(
               isAr ? 'رابط اللوجو غير صالح.' : 'Invalid logo URL. Use https:// or upload a PNG/JPG/WebP file.',
@@ -153,15 +173,6 @@ export function BusinessBuildPage({
               address: address.trim(),
               timezone,
               currency,
-              plan,
-              aiActionLimit: effectiveLimit,
-              status,
-              ...(isOwnerTier
-                ? {
-                    parentType: parentSubOwnerId ? 'sub_owner' : 'owner',
-                    subOwnerId: parentSubOwnerId || undefined,
-                  }
-                : {}),
             });
           } catch (err) {
             onToast(err instanceof Error ? err.message : 'Failed to save business build.', 'err');
@@ -186,11 +197,17 @@ export function BusinessBuildPage({
             </div>
             <button
               type="submit"
-              disabled={saving}
-              className="ar-btn-primary flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-medium cursor-pointer disabled:opacity-60"
+              disabled={saving || !isBusinessAdmin}
+              className="ar-btn-primary flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
             >
-              <Check className="w-3.5 h-3.5" />
-              <span>{saving ? (isAr ? 'جاري الحفظ...' : 'Saving...') : isAr ? 'حفظ التعديلات' : 'Save Build'}</span>
+              {isBusinessAdmin ? <Check className="w-3.5 h-3.5" /> : <Lock className="w-3.5 h-3.5" />}
+              <span>
+                {saving
+                  ? isAr ? 'جاري الحفظ...' : 'Saving...'
+                  : isBusinessAdmin
+                    ? isAr ? 'حفظ التعديلات' : 'Save Build'
+                    : isAr ? 'لأدمن البزنس فقط' : 'Business Admin Only'}
+              </span>
             </button>
           </div>
 
@@ -228,11 +245,12 @@ export function BusinessBuildPage({
               <div className="flex items-center gap-2">
                 <input
                   value={logoUrl}
+                  disabled={!isBusinessAdmin}
                   onChange={(e) => setLogoUrl(e.target.value)}
                   placeholder="https://company.com/logo.png"
-                  className="ar-input flex-1 rounded-lg px-3 py-2 text-xs font-mono"
+                  className="ar-input flex-1 rounded-lg px-3 py-2 text-xs font-mono disabled:opacity-60"
                 />
-                {logoUrl && (
+                {logoUrl && isBusinessAdmin && (
                   <button
                     type="button"
                     onClick={() => setLogoUrl('')}
@@ -244,11 +262,16 @@ export function BusinessBuildPage({
                 )}
               </div>
             </div>
-            <label className="ar-btn-secondary flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium cursor-pointer">
+            <label
+              className={`ar-btn-secondary flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium ${
+                isBusinessAdmin ? 'cursor-pointer' : 'opacity-50 cursor-not-allowed'
+              }`}
+            >
               <Upload className="w-3.5 h-3.5" />
               <span>{isAr ? 'رفع لوجو الشركة' : 'Upload Logo File'}</span>
               <input
                 type="file"
+                disabled={!isBusinessAdmin}
                 accept="image/png,image/jpeg,image/webp,image/gif"
                 className="hidden"
                 onChange={(e) => handleLogoFile(e.target.files?.[0])}
@@ -273,9 +296,10 @@ export function BusinessBuildPage({
               </label>
               <input
                 required
+                disabled={!isBusinessAdmin}
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                className="ar-input w-full rounded-lg px-3 py-2 text-xs"
+                className="ar-input w-full rounded-lg px-3 py-2 text-xs disabled:opacity-60"
               />
             </div>
             <div>
@@ -283,24 +307,21 @@ export function BusinessBuildPage({
                 {isAr ? 'المجال / النشاط' : 'Industry'}
               </label>
               <input
+                disabled={!isBusinessAdmin}
                 value={industry}
                 onChange={(e) => setIndustry(e.target.value)}
-                className="ar-input w-full rounded-lg px-3 py-2 text-xs"
+                className="ar-input w-full rounded-lg px-3 py-2 text-xs disabled:opacity-60"
               />
             </div>
             <div>
               <label className="block text-[11px] mb-1" style={{ color: 'var(--ar-text-muted)' }}>
                 {isAr ? 'حالة الحساب' : 'Status'}
               </label>
-              <select
-                value={status}
-                onChange={(e) => setStatus(e.target.value as Tenant['status'])}
-                className="ar-input w-full rounded-lg px-3 py-2 text-xs"
-              >
-                <option value="active">{isAr ? 'نشط (Active)' : 'Active'}</option>
-                <option value="trial">{isAr ? 'تجريبي (Trial)' : 'Trial'}</option>
-                <option value="suspended">{isAr ? 'موقوف (Suspended)' : 'Suspended'}</option>
-              </select>
+              <input
+                disabled
+                value={tenant.status}
+                className="ar-input w-full rounded-lg px-3 py-2 text-xs opacity-60"
+              />
             </div>
             <div>
               <label className="block text-[11px] mb-1" style={{ color: 'var(--ar-text-muted)' }}>
@@ -308,10 +329,11 @@ export function BusinessBuildPage({
               </label>
               <input
                 type="email"
+                disabled={!isBusinessAdmin}
                 value={contactEmail}
                 onChange={(e) => setContactEmail(e.target.value)}
                 placeholder="info@company.com"
-                className="ar-input w-full rounded-lg px-3 py-2 text-xs"
+                className="ar-input w-full rounded-lg px-3 py-2 text-xs disabled:opacity-60"
               />
             </div>
             <div>
@@ -319,10 +341,11 @@ export function BusinessBuildPage({
                 {isAr ? 'هاتف الشركة' : 'Contact Phone'}
               </label>
               <input
+                disabled={!isBusinessAdmin}
                 value={contactPhone}
                 onChange={(e) => setContactPhone(e.target.value)}
                 placeholder="+20 100 000 0000"
-                className="ar-input w-full rounded-lg px-3 py-2 text-xs font-mono"
+                className="ar-input w-full rounded-lg px-3 py-2 text-xs font-mono disabled:opacity-60"
               />
             </div>
             <div>
@@ -330,10 +353,11 @@ export function BusinessBuildPage({
                 {isAr ? 'الموقع الإلكتروني' : 'Website'}
               </label>
               <input
+                disabled={!isBusinessAdmin}
                 value={website}
                 onChange={(e) => setWebsite(e.target.value)}
                 placeholder="https://company.com"
-                className="ar-input w-full rounded-lg px-3 py-2 text-xs font-mono"
+                className="ar-input w-full rounded-lg px-3 py-2 text-xs font-mono disabled:opacity-60"
               />
             </div>
             <div>
@@ -341,9 +365,10 @@ export function BusinessBuildPage({
                 {isAr ? 'العملة' : 'Currency'}
               </label>
               <select
+                disabled={!isBusinessAdmin}
                 value={currency}
                 onChange={(e) => setCurrency(e.target.value)}
-                className="ar-input w-full rounded-lg px-3 py-2 text-xs"
+                className="ar-input w-full rounded-lg px-3 py-2 text-xs disabled:opacity-60"
               >
                 <option value="EGP">EGP</option>
                 <option value="USD">USD</option>
@@ -357,54 +382,31 @@ export function BusinessBuildPage({
                 {isAr ? 'المنطقة الزمنية' : 'Timezone'}
               </label>
               <input
+                disabled={!isBusinessAdmin}
                 value={timezone}
                 onChange={(e) => setTimezone(e.target.value)}
-                className="ar-input w-full rounded-lg px-3 py-2 text-xs font-mono"
+                className="ar-input w-full rounded-lg px-3 py-2 text-xs font-mono disabled:opacity-60"
               />
             </div>
             <div>
               <label className="block text-[11px] mb-1" style={{ color: 'var(--ar-text-muted)' }}>
                 {isAr ? 'الباقة وحد إجراءات الذكاء' : 'Plan & AI Action Limit'}
               </label>
-              <select
-                value={plan}
-                onChange={(e) => setPlan(e.target.value)}
-                className="ar-input w-full rounded-lg px-3 py-2 text-xs tabular-nums"
-              >
-                {PLAN_TIERS.map((tier) => (
-                  <option key={tier.name} value={tier.name}>
-                    {isAr ? `${tier.labelAr} (${tier.aiActionLimit} AI)` : `${tier.name} (${tier.aiActionLimit} AI)`}
-                  </option>
-                ))}
-              </select>
+              <input
+                disabled
+                value={`${tenant.plan} (${effectiveLimit} AI)`}
+                className="ar-input w-full rounded-lg px-3 py-2 text-xs tabular-nums opacity-60"
+              />
             </div>
-            {isOwnerTier && (
-              <div>
-                <label className="block text-[11px] mb-1" style={{ color: 'var(--ar-text-muted)' }}>
-                  {isAr ? 'نوع الحساب / التبعية' : 'Hierarchy Parent'}
-                </label>
-                <select
-                  value={parentSubOwnerId}
-                  onChange={(e) => setParentSubOwnerId(e.target.value)}
-                  className="ar-input w-full rounded-lg px-3 py-2 text-xs"
-                >
-                  <option value="">{isAr ? 'بيزنس (Business)' : 'Business'}</option>
-                  {subOwners.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {isAr ? `سب أونر: ${s.companyName}` : `Sub-Owner: ${s.companyName}`}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
-            <div className="sm:col-span-2">
+            <div className="sm:col-span-2 lg:col-span-3">
               <label className="block text-[11px] mb-1" style={{ color: 'var(--ar-text-muted)' }}>
                 {isAr ? 'العنوان' : 'Address'}
               </label>
               <input
+                disabled={!isBusinessAdmin}
                 value={address}
                 onChange={(e) => setAddress(e.target.value)}
-                className="ar-input w-full rounded-lg px-3 py-2 text-xs"
+                className="ar-input w-full rounded-lg px-3 py-2 text-xs disabled:opacity-60"
               />
             </div>
           </div>
@@ -415,9 +417,10 @@ export function BusinessBuildPage({
             </label>
             <textarea
               rows={3}
+              disabled={!isBusinessAdmin}
               value={description}
               onChange={(e) => setDescription(e.target.value)}
-              className="ar-input w-full rounded-lg p-3 text-xs leading-relaxed"
+              className="ar-input w-full rounded-lg p-3 text-xs leading-relaxed disabled:opacity-60"
             />
           </div>
         </div>
@@ -454,28 +457,30 @@ export function BusinessBuildPage({
             </div>
           </div>
         </div>
-        <button
-          type="button"
-          onClick={onOpenWhatsAppSettings}
-          className="ar-btn-secondary px-3.5 py-2 rounded-lg text-xs font-medium cursor-pointer"
-        >
-          {isAr ? 'إدارة الجلسة المشتركة' : 'Manage Shared Session'}
-        </button>
+        {isPlatformOwner && (
+          <button
+            type="button"
+            onClick={onOpenWhatsAppSettings}
+            className="ar-btn-secondary px-3.5 py-2 rounded-lg text-xs font-medium cursor-pointer"
+          >
+            {isAr ? 'إدارة الجلسة المشتركة' : 'Manage Shared Session'}
+          </button>
+        )}
       </div>
 
-      {/* Unlimited Business Users / Assistant Admins */}
+      {/* Business Users / Designated Business Admin */}
       <div className="ar-surface rounded-xl p-6 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="font-display font-semibold text-sm" style={{ color: 'var(--ar-text)' }}>
               {isAr
-                ? `مستخدمو البيزنس / الأدمن المساعدين (${businessUsers.length} · عدد مفتوح)`
-                : `Business Users / Assistant Admins (${businessUsers.length} · Unlimited)`}
+                ? `فريق ومستخدمو البيزنس (${businessUsers.length})`
+                : `Business Team & Users (${businessUsers.length})`}
             </h3>
             <p className="text-xs mt-0.5" style={{ color: 'var(--ar-text-muted)' }}>
               {isAr
-                ? 'هؤلاء المستخدمون يظهر لهم فقط: لوحة التحكم، جهات الاتصال، صندوق المحادثات، التحليلات، وتفضيلات الواجهة الشخصية (UX) بدون إعدادات الشركة.'
-                : 'These users see only Dashboard, Contacts, Chat Box, Analytics, and personal UX Settings — zero company or system configuration.'}
+                ? 'أدمن البيزنس فقط يدير بيانات الشركة وصفحات السوشيال ميديا، بينما المحررون يدخلون على جهات الاتصال والمحادثات.'
+                : 'Only the Business Admin edits business data and social pages; Editors access operational CRM views.'}
             </p>
           </div>
           <button
@@ -484,7 +489,11 @@ export function BusinessBuildPage({
             className="ar-btn-primary flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium cursor-pointer"
           >
             <UserPlus className="w-3.5 h-3.5" />
-            <span>{isAr ? 'إضافة مستخدم بيزنس' : 'Add Business User'}</span>
+            <span>
+              {isPlatformOwner
+                ? isAr ? 'إضافة أدمن / مستخدم بيزنس' : 'Add Admin / User'
+                : isAr ? 'إضافة مستخدم بيزنس' : 'Add Business User'}
+            </span>
           </button>
         </div>
 
@@ -493,18 +502,20 @@ export function BusinessBuildPage({
             onSubmit={async (e) => {
               e.preventDefault();
               if (!buName.trim() || !buEmail.trim()) return;
+              const targetRole: RoleName = isPlatformOwner ? buRole : 'Agent';
               await onCreateBusinessUser({
                 name: buName.trim(),
                 email: buEmail.trim(),
                 phone: buPhone.trim() || undefined,
-                title: 'Business User',
+                title: targetRole === 'Admin' ? 'Business Admin' : 'Business User',
+                role: targetRole,
               });
               setBuName('');
               setBuEmail('');
               setBuPhone('');
               setShowAddUser(false);
             }}
-            className="p-4 rounded-xl grid grid-cols-1 sm:grid-cols-4 gap-2"
+            className="p-4 rounded-xl grid grid-cols-1 sm:grid-cols-5 gap-2"
             style={{ backgroundColor: 'var(--ar-surface-muted)' }}
           >
             <input
@@ -528,6 +539,22 @@ export function BusinessBuildPage({
               placeholder="+20 100 000 0000"
               className="ar-input rounded-lg px-3 py-2 text-xs font-mono"
             />
+            {isPlatformOwner ? (
+              <select
+                value={buRole}
+                onChange={(e) => setBuRole(e.target.value as RoleName)}
+                className="ar-input rounded-lg px-3 py-2 text-xs"
+              >
+                <option value="Admin">{isAr ? 'أدمن البزنس (Business Admin)' : 'Business Admin'}</option>
+                <option value="Agent">{isAr ? 'محرر / مستخدم' : 'Editor / Agent'}</option>
+              </select>
+            ) : (
+              <input
+                disabled
+                value={isAr ? 'محرر / مستخدم' : 'Editor / Agent'}
+                className="ar-input rounded-lg px-3 py-2 text-xs opacity-60"
+              />
+            )}
             <div className="flex items-center gap-1.5">
               <button type="submit" className="ar-btn-primary flex-1 rounded-lg px-3 py-2 text-xs font-medium cursor-pointer">
                 {isAr ? 'إضافة' : 'Add'}
@@ -552,7 +579,7 @@ export function BusinessBuildPage({
                 </div>
                 <div className="text-xs font-mono" style={{ color: 'var(--ar-text-muted)' }}>
                   {u.email}
-                  {u.phone ? ` · ${u.phone}` : ''}
+                  {u.phone ? ` · ${u.phone}` : ''} · {u.title}
                 </div>
               </div>
               <div className="flex items-center gap-2">

@@ -18,12 +18,22 @@ import {
   WA_AUTH_ENVELOPE_TAG,
 } from '../server/credentialCrypto.ts';
 import { validateRuntimeSecurityConfig } from '../server/securityConfig.ts';
+import {
+  createPendingSocialSelection,
+  resetSocialOAuthStatesForTests,
+} from '../server/social/socialOAuth.ts';
+import {
+  encryptSocialToken,
+  findSocialAccountsForWebhook,
+  listSocialAccounts,
+  resetSocialStoreForTests,
+} from '../server/social/socialStore.ts';
 import { createWhatsAppManager, type SocketLike } from '../server/whatsapp.ts';
 import type { AppStoreData, Tenant, WhatsAppSession } from '../src/types.ts';
 
 const TEST_BOOTSTRAP_SECRET = 'test-bootstrap-secret-0123456789abcd';
 
-function makeTenant(id: string, name: string, subOwnerId?: string): Tenant {
+function makeTenant(id: string, name: string): Tenant {
   return {
     id,
     name,
@@ -34,8 +44,6 @@ function makeTenant(id: string, name: string, subOwnerId?: string): Tenant {
     aiActionLimit: 10,
     timezone: 'Africa/Cairo',
     currency: 'EGP',
-    parentType: subOwnerId ? 'sub_owner' : 'owner',
-    subOwnerId,
     createdAt: new Date().toISOString(),
   };
 }
@@ -72,32 +80,6 @@ function buildMultiTenantStore(): AppStoreData {
       phoneLocked: true,
       updatedAt: now,
     },
-    subOwners: [
-      {
-        id: 'so_1',
-        name: 'Partner One',
-        email: 'partner@autorebh.test',
-        phone: '+201000000002',
-        companyName: 'Partner Co',
-        status: 'active',
-        plan: 'Growth Partner',
-        maxBusinesses: 5,
-        monthlyPriceUsd: 99,
-        billingCycle: 'monthly',
-        renewalDate: '2027-01-01',
-        permissions: {
-          canCreateBusiness: true,
-          canEditBusinessBuild: true,
-          canManageWhatsApp: true,
-          canManageAutomation: true,
-          canManageAISettings: true,
-          canManageAdmins: true,
-          canViewAnalytics: true,
-          canExportData: true,
-        },
-        createdAt: now,
-      },
-    ],
     accountAdmins: [
       {
         id: 'adm_b',
@@ -113,7 +95,7 @@ function buildMultiTenantStore(): AppStoreData {
     ],
     tenants: [
       makeTenant('t_alpha', 'Alpha Corp'),
-      makeTenant('t_beta', 'Beta Corp', 'so_1'),
+      makeTenant('t_beta', 'Beta Corp'),
     ],
     users: [
       {
@@ -1464,33 +1446,41 @@ describe('Phase 3.1 Security Hardening & Production Readiness', () => {
     });
     assert.equal((await env.req('/auth/me', { token: admToken })).status, 401);
 
-    // Sub-owner created, assigned a business, logged in, then suspended -> immediately revoked
-    const createdSub = await env.req('/sub-owners', {
+    // Legacy /sub-owners endpoints are completely removed (404)
+    const removedSubEndpoint = await env.req('/sub-owners', {
+      method: 'POST',
+      token: ownerToken,
+      body: { name: 'Removed', email: 'removed@partner.test', password: 'SubXPassword#2026' },
+    });
+    assert.equal(removedSubEndpoint.status, 404);
+    assert.equal((await env.req('/sub-owners', { token: ownerToken })).status, 404);
+
+    // Business Admin created, logged in, then disabled -> immediately revoked
+    const createdBizAdmin = await env.req('/users', {
       method: 'POST',
       token: ownerToken,
       body: {
-        name: 'Sub X',
-        email: 'subx@partner.test',
-        password: 'SubXPassword#2026',
-        plan: 'Starter Partner',
+        name: 'Biz Admin X',
+        email: 'bizx@alpha.test',
+        role: 'Admin',
+        password: 'BizXPassword#2026',
       },
     });
-    assert.equal(createdSub.status, 201);
-    env.store.tenants[1].subOwnerId = createdSub.data.subOwner.id;
-    const subToken = (
+    assert.equal(createdBizAdmin.status, 201);
+    const bizAdminToken = (
       await env.req('/auth/login', {
         method: 'POST',
-        body: { email: 'subx@partner.test', password: 'SubXPassword#2026' },
+        body: { email: 'bizx@alpha.test', password: 'BizXPassword#2026' },
       })
     ).data.token as string;
-    assert.equal((await env.req('/auth/me', { token: subToken })).status, 200);
+    assert.equal((await env.req('/auth/me', { token: bizAdminToken })).status, 200);
 
-    await env.req(`/sub-owners/${createdSub.data.subOwner.id}`, {
+    await env.req(`/users/${createdBizAdmin.data.user.id}`, {
       method: 'PATCH',
       token: ownerToken,
-      body: { status: 'suspended' },
+      body: { status: 'disabled' },
     });
-    assert.equal((await env.req('/auth/me', { token: subToken })).status, 401);
+    assert.equal((await env.req('/auth/me', { token: bizAdminToken })).status, 401);
 
     // Root Owner account cannot be disabled or demoted
     const rootBlock = await env.req('/users/u_alpha_owner', {
@@ -1938,60 +1928,24 @@ describe('Feature: Personal User Profile & Account Settings', () => {
       })
     ).data.token as string;
 
-    // Create Sub-Owner (rank 4) assigned to Alpha
-    const subRes = await env.req('/sub-owners', {
-      method: 'POST',
-      token: rootToken,
-      body: {
-        name: 'Sub Partner',
-        email: 'sub@autorebh.test',
-        password: 'Password#2026',
-        plan: 'Growth Partner',
-      },
-    });
-    assert.equal(subRes.status, 201);
-    const subId = subRes.data.subOwner.id as string;
-    env.store.tenants[0].subOwnerId = subId;
-
-    const subToken = (
-      await env.req('/auth/login', {
-        method: 'POST',
-        body: { email: 'sub@autorebh.test', password: 'Password#2026' },
-      })
-    ).data.token as string;
-
-    // Create Sub-Owner Admin (rank 3)
-    const soa1Res = await env.req('/admins', {
-      method: 'POST',
-      token: subToken,
-      body: {
-        scopeType: 'sub_owner',
-        scopeId: subId,
-        name: 'Sub Admin 1',
-        email: 'soa1@autorebh.test',
-        password: 'Password#2026',
-      },
-    });
-    assert.equal(soa1Res.status, 201);
-    const soa2Res = await env.req('/admins', {
-      method: 'POST',
-      token: subToken,
-      body: {
-        scopeType: 'sub_owner',
-        scopeId: subId,
-        name: 'Sub Admin 2',
-        email: 'soa2@autorebh.test',
-        password: 'Password#2026',
-      },
-    });
-    assert.equal(soa2Res.status, 201);
-
-    const soa1Token = (
-      await env.req('/auth/login', {
-        method: 'POST',
-        body: { email: 'soa1@autorebh.test', password: 'Password#2026' },
-      })
-    ).data.token as string;
+    // Sub-owner feature removed: /sub-owners returns 404 and scopeType: 'sub_owner' is rejected
+    assert.equal((await env.req('/sub-owners', { token: rootToken })).status, 404);
+    assert.equal(
+      (
+        await env.req('/admins', {
+          method: 'POST',
+          token: rootToken,
+          body: {
+            scopeType: 'sub_owner',
+            scopeId: 'so_removed',
+            name: 'Invalid Sub Admin',
+            email: 'invalid-sub@autorebh.test',
+            password: 'Password#2026',
+          },
+        })
+      ).status,
+      400
+    );
 
     // Create Business Admin (rank 2) and Editor (rank 1) inside Alpha via /users
     const baRes = await env.req('/users', {
@@ -2064,13 +2018,9 @@ describe('Feature: Personal User Profile & Account Settings', () => {
       403
     );
 
-    // 3. Equal-role deletion blocked (owner_admin != owner_admin, sub_owner_admin != sub_owner_admin)
+    // 3. Equal-role deletion blocked (owner_admin != owner_admin)
     assert.equal(
       (await env.req(`/admins/${oa2Res.data.admin.id}`, { method: 'DELETE', token: oa1Token })).status,
-      403
-    );
-    assert.equal(
-      (await env.req(`/admins/${soa2Res.data.admin.id}`, { method: 'DELETE', token: soa1Token })).status,
       403
     );
 
@@ -2080,7 +2030,7 @@ describe('Feature: Personal User Profile & Account Settings', () => {
       403
     );
 
-    // 5. Business Admin cannot delete higher role (Owner/Sub-Owner) or cross-tenant user
+    // 5. Business Admin cannot delete higher role (Owner) or cross-tenant user
     assert.equal(
       (await env.req('/users/u_alpha_owner', { method: 'DELETE', token: baToken })).status,
       403
@@ -2101,31 +2051,339 @@ describe('Feature: Personal User Profile & Account Settings', () => {
       false
     );
 
-    // 7. Sub-Owner Admin CAN delete lower-ranked Business Admin
-    const delBa = await env.req(`/users/${baUserId}`, { method: 'DELETE', token: soa1Token });
+    // 7. Owner Admin CAN delete lower-ranked Business Admin
+    const delBa = await env.req(`/users/${baUserId}`, { method: 'DELETE', token: oa1Token });
     assert.equal(delBa.status, 200);
     assert.equal((await env.req('/contacts', { token: baToken })).status, 401);
 
-    // 8. Sub-Owner CAN delete their own Sub-Owner Admin
-    const delSoa2 = await env.req(`/admins/${soa2Res.data.admin.id}`, { method: 'DELETE', token: subToken });
-    assert.equal(delSoa2.status, 200);
-
-    // 9. Root Owner CAN delete Owner Admin (and immediately revokes their session)
+    // 8. Root Owner CAN delete Owner Admin (and immediately revokes their session)
     assert.equal((await env.req('/auth/me', { token: oa1Token })).status, 200);
     const delOa1 = await env.req(`/admins/${oa1Res.data.admin.id}`, { method: 'DELETE', token: rootToken });
     assert.equal(delOa1.status, 200);
     assert.equal((await env.req('/auth/me', { token: oa1Token })).status, 401);
+  });
 
-    // 10. Owner Admin cannot delete Sub-Owner? No, Owner Admin (5) > Sub-Owner (4) -> allowed!
-    // Verify oa2 (rank 5) can delete sub-owner (rank 4)
-    const oa2Token = (
+  it('23. Restricts Business Profile & Social Media connection management strictly to business_admin (blocks Owner, Owner Admin, Editor)', async () => {
+    resetSocialStoreForTests();
+    resetSocialOAuthStatesForTests();
+    process.env.WA_AUTH_ENCRYPTION_KEY = crypto.randomBytes(32).toString('hex');
+    process.env.META_APP_ID = 'meta_app_test';
+    process.env.META_APP_SECRET = 'meta_secret_test_0123456789';
+
+    const env = await startTestServer();
+    cleanupQueue.push(() => {
+      resetSocialStoreForTests();
+      resetSocialOAuthStatesForTests();
+      return env.close();
+    });
+
+    const setupRes = await env.req('/auth/setup', {
+      method: 'POST',
+      body: {
+        name: 'Root Owner',
+        email: 'owner@autorebh.test',
+        password: 'RootPassword#2026',
+        setupSecret: TEST_BOOTSTRAP_SECRET,
+        tenantId: 't_alpha',
+      },
+    });
+    assert.equal(setupRes.status, 201);
+    const rootToken = setupRes.data.token as string;
+
+    const oaRes = await env.req('/admins', {
+      method: 'POST',
+      token: rootToken,
+      body: {
+        scopeType: 'owner',
+        scopeId: 'owner',
+        name: 'Owner Admin',
+        email: 'oa@autorebh.test',
+        password: 'Password#2026',
+      },
+    });
+    assert.equal(oaRes.status, 201);
+    const oaToken = (
       await env.req('/auth/login', {
         method: 'POST',
-        body: { email: 'oa2@autorebh.test', password: 'Password#2026' },
+        body: { email: 'oa@autorebh.test', password: 'Password#2026' },
       })
     ).data.token as string;
-    const delSub = await env.req(`/sub-owners/${subId}`, { method: 'DELETE', token: oa2Token });
-    assert.equal(delSub.status, 200);
+
+    const baRes = await env.req('/users', {
+      method: 'POST',
+      token: rootToken,
+      body: {
+        name: 'Alpha Business Admin',
+        email: 'ba@alpha.test',
+        role: 'Admin',
+        password: 'Password#2026',
+      },
+    });
+    assert.equal(baRes.status, 201);
+    const baToken = (
+      await env.req('/auth/login', {
+        method: 'POST',
+        body: { email: 'ba@alpha.test', password: 'Password#2026' },
+      })
+    ).data.token as string;
+
+    const edRes = await env.req('/users', {
+      method: 'POST',
+      token: baToken,
+      body: {
+        name: 'Alpha Editor',
+        email: 'ed@alpha.test',
+        role: 'Agent',
+        password: 'Password#2026',
+      },
+    });
+    assert.equal(edRes.status, 201);
+    const edToken = (
+      await env.req('/auth/login', {
+        method: 'POST',
+        body: { email: 'ed@alpha.test', password: 'Password#2026' },
+      })
+    ).data.token as string;
+
+    // 1. Business Profile & Build edits blocked (403) for Root Owner, Owner Admin, Editor
+    for (const [label, tok] of [
+      ['root_owner', rootToken],
+      ['owner_admin', oaToken],
+      ['editor', edToken],
+    ] as const) {
+      const patchCurrent = await env.req('/tenants/current', {
+        method: 'PATCH',
+        token: tok,
+        body: { name: `Illegal Rename by ${label}` },
+      });
+      assert.equal(patchCurrent.status, 403, `Expected 403 on PATCH /tenants/current for ${label}`);
+
+      const patchBuild = await env.req('/tenants/t_alpha/build', {
+        method: 'PATCH',
+        token: tok,
+        body: { industry: 'Illegal Change' },
+      });
+      assert.equal(patchBuild.status, 403, `Expected 403 on PATCH /tenants/t_alpha/build for ${label}`);
+
+      const startSocial = await env.req('/social/oauth/start/facebook', {
+        method: 'POST',
+        token: tok,
+        body: {},
+      });
+      assert.equal(startSocial.status, 403, `Expected 403 on POST /social/oauth/start/facebook for ${label}`);
+
+      const overview = await env.req('/social/overview', { token: tok });
+      if (label === 'editor') {
+        assert.equal(overview.status, 403, 'Expected 403 on GET /social/overview for editor');
+      } else {
+        assert.equal(overview.status, 200);
+        assert.equal(overview.data.canManageConnections, false, `Expected canManageConnections=false for ${label}`);
+      }
+    }
+
+    // 2. Business Admin CAN update Business Profile, Business Build, and start Social OAuth
+    const baProfile = await env.req('/tenants/current', {
+      method: 'PATCH',
+      token: baToken,
+      body: { name: 'Alpha Verified Profile', currency: 'USD', website: 'https://alpha.example' },
+    });
+    assert.equal(baProfile.status, 200);
+    assert.equal(baProfile.data.tenant.name, 'Alpha Verified Profile');
+    assert.equal(baProfile.data.tenant.currency, 'USD');
+
+    const baBuild = await env.req('/tenants/t_alpha/build', {
+      method: 'PATCH',
+      token: baToken,
+      body: { industry: 'E-Commerce', aiTone: 'Friendly & Concise' },
+    });
+    assert.equal(baBuild.status, 200);
+    assert.equal(baBuild.data.tenant.industry, 'E-Commerce');
+
+    const baOverview = await env.req('/social/overview', { token: baToken });
+    assert.equal(baOverview.status, 200);
+    assert.equal(baOverview.data.canManageConnections, true);
+
+    const baStartOauth = await env.req('/social/oauth/start/facebook', {
+      method: 'POST',
+      token: baToken,
+      body: {},
+    });
+    assert.equal(baStartOauth.status, 200);
+    assert.ok(String(baStartOauth.data.url).includes('facebook.com'));
+  });
+
+  it('24. Activates ONLY user-selected Meta Social Media pages, enforces business_admin on page mutations, and permanently removes deleted pages', async () => {
+    resetSocialStoreForTests();
+    resetSocialOAuthStatesForTests();
+    process.env.WA_AUTH_ENCRYPTION_KEY = crypto.randomBytes(32).toString('hex');
+    process.env.META_APP_ID = 'meta_app_test';
+    process.env.META_APP_SECRET = 'meta_secret_test_0123456789';
+
+    const env = await startTestServer();
+    cleanupQueue.push(() => {
+      resetSocialStoreForTests();
+      resetSocialOAuthStatesForTests();
+      return env.close();
+    });
+
+    const setupRes = await env.req('/auth/setup', {
+      method: 'POST',
+      body: {
+        name: 'Root Owner',
+        email: 'owner@autorebh.test',
+        password: 'RootPassword#2026',
+        setupSecret: TEST_BOOTSTRAP_SECRET,
+        tenantId: 't_alpha',
+      },
+    });
+    assert.equal(setupRes.status, 201);
+    const rootToken = setupRes.data.token as string;
+
+    const baRes24 = await env.req('/users', {
+      method: 'POST',
+      token: rootToken,
+      body: {
+        name: 'Alpha Business Admin',
+        email: 'ba@alpha.test',
+        role: 'Admin',
+        password: 'Password#2026',
+      },
+    });
+    assert.equal(baRes24.status, 201);
+    const baAuthId = baRes24.data.authAccount.id as string;
+    const baToken = (
+      await env.req('/auth/login', {
+        method: 'POST',
+        body: { email: 'ba@alpha.test', password: 'Password#2026' },
+      })
+    ).data.token as string;
+
+    // Stage 3 discovered Facebook pages without activating any of them yet
+    const staged = createPendingSocialSelection({
+      tenantId: 't_alpha',
+      userId: baAuthId,
+      userName: 'Alpha Business Admin',
+      platform: 'facebook',
+      flow: 'facebook',
+      candidates: [
+        {
+          candidateId: 'pg_one',
+          providerAccountId: 'pg_one',
+          accountName: 'Alpha Main Store',
+          accountType: 'facebook_page',
+          accessTokenEnc: encryptSocialToken('page_tok_1'),
+          userTokenEnc: encryptSocialToken('user_tok_alpha'),
+          permissions: [{ scope: 'pages_show_list', label: 'Pages', granted: true }],
+          providerIdentifiers: { pageId: 'pg_one' },
+          scope: 'pages_show_list,pages_messaging',
+          alreadyConnected: false,
+        },
+        {
+          candidateId: 'pg_two',
+          providerAccountId: 'pg_two',
+          accountName: 'Alpha Unused Page',
+          accountType: 'facebook_page',
+          accessTokenEnc: encryptSocialToken('page_tok_2'),
+          userTokenEnc: encryptSocialToken('user_tok_alpha'),
+          permissions: [{ scope: 'pages_show_list', label: 'Pages', granted: true }],
+          providerIdentifiers: { pageId: 'pg_two' },
+          scope: 'pages_show_list,pages_messaging',
+          alreadyConnected: false,
+        },
+        {
+          candidateId: 'pg_three',
+          providerAccountId: 'pg_three',
+          accountName: 'Alpha VIP Outlet',
+          accountType: 'facebook_page',
+          accessTokenEnc: encryptSocialToken('page_tok_3'),
+          userTokenEnc: encryptSocialToken('user_tok_alpha'),
+          permissions: [{ scope: 'pages_show_list', label: 'Pages', granted: true }],
+          providerIdentifiers: { pageId: 'pg_three' },
+          scope: 'pages_show_list,pages_messaging',
+          alreadyConnected: false,
+        },
+      ],
+    });
+
+    // Zero accounts are saved/active before confirmation
+    assert.equal(listSocialAccounts('t_alpha').length, 0);
+
+    // Root Owner cannot inspect or confirm pending page selection (403)
+    assert.equal((await env.req(`/social/oauth/selection/${staged.id}`, { token: rootToken })).status, 403);
+    assert.equal(
+      (
+        await env.req(`/social/oauth/selection/${staged.id}/confirm`, {
+          method: 'POST',
+          token: rootToken,
+          body: { selectedIds: ['pg_one'] },
+        })
+      ).status,
+      403
+    );
+
+    // Business Admin inspects candidates (token secrets never exposed)
+    const inspectRes = await env.req(`/social/oauth/selection/${staged.id}`, { token: baToken });
+    assert.equal(inspectRes.status, 200);
+    assert.equal(inspectRes.data.candidates.length, 3);
+    assert.equal(JSON.stringify(inspectRes.data).includes('page_tok_'), false);
+
+    // Business Admin confirms ONLY pg_one and pg_three (omitting pg_two)
+    const confirmRes = await env.req(`/social/oauth/selection/${staged.id}/confirm`, {
+      method: 'POST',
+      token: baToken,
+      body: { selectedIds: ['pg_one', 'pg_three'] },
+    });
+    assert.equal(confirmRes.status, 200);
+    assert.equal(confirmRes.data.connectedCount, 2);
+    assert.equal(confirmRes.data.accounts.length, 2);
+
+    const saved = listSocialAccounts('t_alpha');
+    assert.equal(saved.length, 2);
+    assert.deepEqual(
+      saved.map((a) => a.providerAccountId).sort(),
+      ['pg_one', 'pg_three']
+    );
+    assert.equal(saved.every((a) => a.enabled && a.status === 'connected'), true);
+    assert.equal(saved.some((a) => a.providerAccountId === 'pg_two'), false);
+
+    // Root Owner blocked from toggling, disconnecting, or deleting pages (403)
+    const accOneId = saved.find((a) => a.providerAccountId === 'pg_one')!.id;
+    const accThreeId = saved.find((a) => a.providerAccountId === 'pg_three')!.id;
+    assert.equal(
+      (await env.req(`/social/accounts/${accOneId}/toggle`, { method: 'PATCH', token: rootToken, body: { enabled: false } })).status,
+      403
+    );
+    assert.equal(
+      (await env.req(`/social/accounts/${accThreeId}`, { method: 'DELETE', token: rootToken })).status,
+      403
+    );
+
+    // Disabling pg_one removes it from active webhook lookup and blocks publishing
+    const toggleOff = await env.req(`/social/accounts/${accOneId}/toggle`, {
+      method: 'PATCH',
+      token: baToken,
+      body: { enabled: false },
+    });
+    assert.equal(toggleOff.status, 200);
+    assert.equal(findSocialAccountsForWebhook('facebook', 'pg_one').length, 0);
+
+    const disabledPub = await env.req(`/social/accounts/${accOneId}/publish`, {
+      method: 'POST',
+      token: baToken,
+      body: { caption: 'Should fail while disabled', mediaType: 'text' },
+    });
+    assert.equal(disabledPub.status, 400);
+
+    // Business Admin permanently removes pg_three
+    const delThree = await env.req(`/social/accounts/${accThreeId}`, {
+      method: 'DELETE',
+      token: baToken,
+    });
+    assert.equal(delThree.status, 200);
+    assert.equal(delThree.data.deleted, true);
+    assert.equal(listSocialAccounts('t_alpha').some((a) => a.id === accThreeId), false);
+    assert.equal(findSocialAccountsForWebhook('facebook', 'pg_three').length, 0);
   });
 });
+
 

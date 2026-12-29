@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Archive,
   ArrowDown,
   ArrowLeft,
   ArrowRight,
@@ -9,10 +10,12 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  Download,
   GitBranch,
   Globe,
   KeyRound,
   Loader2,
+  Lock,
   Mail,
   MessageSquareQuote,
   Plug,
@@ -44,7 +47,7 @@ import type {
   UsageMetrics,
   WhatsAppSession,
 } from '../types.ts';
-import { api } from '../lib/api.ts';
+import { api, type TenantArchiveMetadata } from '../lib/api.ts';
 import { PLAN_TIERS, getPlanActionLimit, type AIActionLimit } from '../lib/aiCatalog.ts';
 import { formatCurrency, formatRelativeTime } from '../lib/format.ts';
 import type { Lang } from '../lib/i18n.ts';
@@ -80,6 +83,7 @@ interface SettingsPageProps {
   onUpdateTenant: (body: Partial<Tenant>) => Promise<void>;
   onCreateTenant: (body: Partial<Tenant>) => Promise<void>;
   onSelectTenant: (tenantId: string) => void;
+  onTenantDeleted?: (deletedTenantId: string, nextTenantId: string) => Promise<void>;
   onConnectWA: (forceReplace?: boolean) => Promise<void>;
   onRequestPairingCodeWA?: (phoneNumber: string) => Promise<void>;
   onSessionUpdated?: (session: WhatsAppSession) => void;
@@ -167,6 +171,7 @@ export function SettingsPage({
   onUpdateTenant,
   onCreateTenant,
   onSelectTenant,
+  onTenantDeleted,
   onConnectWA,
   onRequestPairingCodeWA,
   onSessionUpdated,
@@ -208,7 +213,11 @@ export function SettingsPage({
   onOpenSocialWorkspace,
 }: SettingsPageProps) {
   const isAr = lang === 'ar';
-  const [internalTab, setInternalTab] = useState<SettingsTab>(initialTab || (isBusinessUser ? 'profile' : 'whatsapp'));
+  const isPlatformScope = currentUser?.platformScope === 'platform';
+  const isRootOwner = isPlatformScope && currentUser?.actorRole === 'owner';
+  const isBusinessAdmin = currentUser?.hierarchyRole === 'business_admin';
+  const isRestrictedEditor = isBusinessUser || (!isPlatformScope && !isBusinessAdmin);
+  const [internalTab, setInternalTab] = useState<SettingsTab>(initialTab || (isRestrictedEditor ? 'profile' : 'company'));
   const [internalIntegrationsSubTab, setInternalIntegrationsSubTab] = useState<'ghl' | 'social' | 'google'>('ghl');
 
   const tab = activeTab ?? internalTab;
@@ -229,6 +238,12 @@ export function SettingsPage({
   const [companyName, setCompanyName] = useState(tenant.name);
   const [industry, setIndustry] = useState(tenant.industry);
   const [timezone, setTimezone] = useState(tenant.timezone);
+  const [currency, setCurrency] = useState(tenant.currency || 'EGP');
+  const [contactEmail, setContactEmail] = useState(tenant.contactEmail || '');
+  const [contactPhone, setContactPhone] = useState(tenant.contactPhone || '');
+  const [website, setWebsite] = useState(tenant.website || '');
+  const [address, setAddress] = useState(tenant.address || '');
+  const [description, setDescription] = useState(tenant.description || '');
   const [pairPhone, setPairPhone] = useState('');
   const [requestingCode, setRequestingCode] = useState(false);
   const [startingLiveWA, setStartingLiveWA] = useState(false);
@@ -262,6 +277,16 @@ export function SettingsPage({
   const [newTenantName, setNewTenantName] = useState('');
   const [newTenantIndustry, setNewTenantIndustry] = useState('');
 
+  // Root Owner-only tenant archive & deletion state
+  const [archives, setArchives] = useState<TenantArchiveMetadata[]>([]);
+  const [archivesLoading, setArchivesLoading] = useState(false);
+  const [archivingTenantId, setArchivingTenantId] = useState<string | null>(null);
+  const [downloadingArchiveId, setDownloadingArchiveId] = useState<string | null>(null);
+  const [deletingArchiveId, setDeletingArchiveId] = useState<string | null>(null);
+  const [deleteTenantModal, setDeleteTenantModal] = useState<Tenant | null>(null);
+  const [archiveBeforeDelete, setArchiveBeforeDelete] = useState(true);
+  const [deletingTenant, setDeletingTenant] = useState(false);
+
   // Row Add menu & modal (targets any tenant row in Tenants & Usage / Opportunities)
   const [rowMenuTenantId, setRowMenuTenantId] = useState<string | null>(null);
 
@@ -294,7 +319,24 @@ export function SettingsPage({
     setCompanyName(tenant.name);
     setIndustry(tenant.industry);
     setTimezone(tenant.timezone);
-  }, [tenant.id, tenant.name, tenant.industry, tenant.timezone]);
+    setCurrency(tenant.currency || 'EGP');
+    setContactEmail(tenant.contactEmail || '');
+    setContactPhone(tenant.contactPhone || '');
+    setWebsite(tenant.website || '');
+    setAddress(tenant.address || '');
+    setDescription(tenant.description || '');
+  }, [
+    tenant.id,
+    tenant.name,
+    tenant.industry,
+    tenant.timezone,
+    tenant.currency,
+    tenant.contactEmail,
+    tenant.contactPhone,
+    tenant.website,
+    tenant.address,
+    tenant.description,
+  ]);
 
   useEffect(() => {
     if (session?.phoneNumber && session.phoneNumber !== 'Not linked yet') {
@@ -493,25 +535,48 @@ export function SettingsPage({
   const activePipeline = pipelines.find((p) => p.id === activePipelineId) || pipelines[0];
   const modalSelectedPipeline = modalPipelines.find((p) => p.id === mPipelineId) || modalPipelines[0];
 
+  const refreshArchives = async () => {
+    if (!isRootOwner) return;
+    setArchivesLoading(true);
+    try {
+      const res = await api.listTenantArchives();
+      setArchives(res.archives || []);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : isAr ? 'تعذر تحميل الأرشيفات.' : 'Failed to load archives.', 'err');
+    } finally {
+      setArchivesLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (tab === 'platform' && isRootOwner) {
+      refreshArchives();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab, isRootOwner]);
+
+  const formatBytes = (bytes: number) => {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  };
+
+  const canSeeBusinessMgmt = isPlatformScope || isBusinessAdmin;
   const settingsTabs: ReadonlyArray<readonly [SettingsTab, string, boolean]> = [
+    ['company', isAr ? 'ملف البزنس' : 'Business Profile', canSeeBusinessMgmt],
+    ['team', isAr ? 'الفريق والصلاحيات' : 'Team & Roles', canSeeBusinessMgmt],
+    ['schema', isAr ? 'التاجات والبايب لاين' : 'Tags & Pipeline', isPlatformScope],
     ['profile', isAr ? 'الملف الشخصي' : 'My Profile', true],
     ['snippets', isAr ? 'القوالب السريعة' : 'Snippets', true],
-    ['whatsapp', isAr ? 'جلسة واتساب' : 'WhatsApp Session', !isBusinessUser],
-    ['social', isAr ? 'التواصل الاجتماعي' : 'Social Media', !isBusinessUser],
-    ['integrations', isAr ? 'التكاملات' : 'Integrations', !isBusinessUser],
-    ['company', isAr ? 'الشركة' : 'Company', !isBusinessUser],
-    [
-      'team',
-      isAr ? 'الفريق والصلاحيات' : 'Team & Roles',
-      !isBusinessUser || currentUser?.hierarchyRole === 'business_admin',
-    ],
-    ['schema', isAr ? 'التاجات والبايب لاين' : 'Tags & Pipeline', !isBusinessUser],
-    ['ai', isAr ? 'إعدادات الذكاء الاصطناعي' : 'AI Settings', !isBusinessUser],
-    ['platform', isAr ? 'حسابات الشركات' : 'Tenants & Usage', !isBusinessUser],
-    ['audit', isAr ? 'سجل التدقيق' : 'Audit Logs', !isBusinessUser],
+    ['whatsapp', isAr ? 'جلسة واتساب' : 'WhatsApp Session', isPlatformScope],
+    ['social', isAr ? 'التواصل الاجتماعي' : 'Social Media', canSeeBusinessMgmt],
+    ['integrations', isAr ? 'التكاملات' : 'Integrations', isPlatformScope],
+    ['ai', isAr ? 'إعدادات الذكاء الاصطناعي' : 'AI Settings', isPlatformScope],
+    ['platform', isAr ? 'حسابات الشركات' : 'Tenants & Usage', isPlatformScope],
+    ['audit', isAr ? 'سجل التدقيق' : 'Audit Logs', isPlatformScope],
   ];
   const currentTabLabel = settingsTabs.find(([k]) => k === tab)?.[1] || (isAr ? 'الإعدادات' : 'Settings');
-  const defaultTab: SettingsTab = isBusinessUser ? 'profile' : 'whatsapp';
+  const defaultTab: SettingsTab = isRestrictedEditor ? 'profile' : 'company';
 
   return (
     <div className="p-4 sm:p-6 max-w-[1160px] mx-auto space-y-5">
@@ -1186,45 +1251,195 @@ export function SettingsPage({
         <form
           onSubmit={async (e) => {
             e.preventDefault();
-            await onUpdateTenant({ name: companyName, industry, timezone });
+            if (!isBusinessAdmin) return;
+            try {
+              await onUpdateTenant({
+                name: companyName,
+                industry,
+                timezone,
+                currency,
+                contactEmail,
+                contactPhone,
+                website,
+                address,
+                description,
+              });
+            } catch (err) {
+              onToast(
+                err instanceof Error ? err.message : isAr ? 'تعذر حفظ بيانات البزنس.' : 'Failed to update business profile.',
+                'err'
+              );
+            }
           }}
           className="ar-surface rounded-xl p-6 max-w-2xl space-y-4"
         >
-          <h3 className="font-display font-semibold text-base" style={{ color: 'var(--ar-text)' }}>
-            {isAr ? 'ملف الشركة' : 'Company Profile'}
-          </h3>
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <h3 className="font-display font-semibold text-base" style={{ color: 'var(--ar-text)' }}>
+              {isAr ? 'ملف البزنس' : 'Business Profile'}
+            </h3>
+            {!isBusinessAdmin && (
+              <span
+                className="inline-flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-1 rounded-lg border"
+                style={{
+                  backgroundColor: 'var(--ar-warning-soft)',
+                  borderColor: 'var(--ar-border)',
+                  color: 'var(--ar-warning)',
+                }}
+              >
+                <Lock className="w-3.5 h-3.5" />
+                {isAr ? 'للقراءة فقط — محصور على أدمن البزنس' : 'Read-Only — Business Admin Only'}
+              </span>
+            )}
+          </div>
+
+          {!isBusinessAdmin && (
+            <div
+              className="rounded-lg p-3 border flex items-start gap-2.5 text-xs"
+              style={{
+                backgroundColor: 'var(--ar-surface-muted)',
+                borderColor: 'var(--ar-border)',
+                color: 'var(--ar-text-secondary)',
+              }}
+            >
+              <Lock className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--ar-warning)' }} />
+              <span>
+                {isAr
+                  ? 'إضافة أو تعديل بيانات البزنس محصورة حصرياً على أدمن البزنس المعيّن لهذا الحساب فقط، ولا يمكن للأونر أو لأي دور آخر التعديل هنا.'
+                  : 'Adding or modifying Business Profile data is strictly restricted to this workspace’s Business Admin. Platform Owners and other roles have read-only access.'}
+              </span>
+            </div>
+          )}
+
           <div className="space-y-3">
             <div>
               <label className="block text-xs font-medium mb-1" style={{ color: 'var(--ar-text-secondary)' }}>
-                {isAr ? 'اسم الشركة' : 'Company Name'}
+                {isAr ? 'اسم الشركة / البزنس' : 'Business Name'}
               </label>
-              <input value={companyName} onChange={(e) => setCompanyName(e.target.value)} className="ar-input w-full rounded-lg px-3 py-2 text-sm" />
+              <input
+                value={companyName}
+                onChange={(e) => setCompanyName(e.target.value)}
+                disabled={!isBusinessAdmin}
+                className="ar-input w-full rounded-lg px-3 py-2 text-sm disabled:opacity-60"
+              />
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
                 <label className="block text-xs font-medium mb-1" style={{ color: 'var(--ar-text-secondary)' }}>
                   {isAr ? 'النشاط' : 'Industry'}
                 </label>
-                <input value={industry} onChange={(e) => setIndustry(e.target.value)} className="ar-input w-full rounded-lg px-3 py-2 text-sm" />
+                <input
+                  value={industry}
+                  onChange={(e) => setIndustry(e.target.value)}
+                  disabled={!isBusinessAdmin}
+                  className="ar-input w-full rounded-lg px-3 py-2 text-sm disabled:opacity-60"
+                />
               </div>
               <div>
                 <label className="block text-xs font-medium mb-1" style={{ color: 'var(--ar-text-secondary)' }}>
                   {isAr ? 'المنطقة الزمنية' : 'Timezone'}
                 </label>
-                <select value={timezone} onChange={(e) => setTimezone(e.target.value)} className="ar-input w-full rounded-lg px-3 py-2 text-sm">
+                <select
+                  value={timezone}
+                  onChange={(e) => setTimezone(e.target.value)}
+                  disabled={!isBusinessAdmin}
+                  className="ar-input w-full rounded-lg px-3 py-2 text-sm disabled:opacity-60"
+                >
                   <option>Africa/Cairo</option>
                   <option>Asia/Riyadh</option>
                   <option>Asia/Dubai</option>
                   <option>UTC</option>
                 </select>
               </div>
+              <div>
+                <label className="block text-xs font-medium mb-1" style={{ color: 'var(--ar-text-secondary)' }}>
+                  {isAr ? 'العملة' : 'Currency'}
+                </label>
+                <select
+                  value={currency}
+                  onChange={(e) => setCurrency(e.target.value)}
+                  disabled={!isBusinessAdmin}
+                  className="ar-input w-full rounded-lg px-3 py-2 text-sm disabled:opacity-60"
+                >
+                  <option value="EGP">EGP</option>
+                  <option value="SAR">SAR</option>
+                  <option value="AED">AED</option>
+                  <option value="USD">USD</option>
+                  <option value="EUR">EUR</option>
+                </select>
+              </div>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium mb-1" style={{ color: 'var(--ar-text-secondary)' }}>
+                  {isAr ? 'البريد الرسمي للبزنس' : 'Business Email'}
+                </label>
+                <input
+                  type="email"
+                  value={contactEmail}
+                  onChange={(e) => setContactEmail(e.target.value)}
+                  disabled={!isBusinessAdmin}
+                  dir="ltr"
+                  className="ar-input w-full rounded-lg px-3 py-2 text-sm text-start disabled:opacity-60"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium mb-1" style={{ color: 'var(--ar-text-secondary)' }}>
+                  {isAr ? 'هاتف البزنس' : 'Business Phone'}
+                </label>
+                <input
+                  value={contactPhone}
+                  onChange={(e) => setContactPhone(e.target.value)}
+                  disabled={!isBusinessAdmin}
+                  dir="ltr"
+                  className="ar-input w-full rounded-lg px-3 py-2 text-sm text-start disabled:opacity-60"
+                />
+              </div>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium mb-1" style={{ color: 'var(--ar-text-secondary)' }}>
+                  {isAr ? 'الموقع الإلكتروني' : 'Website'}
+                </label>
+                <input
+                  value={website}
+                  onChange={(e) => setWebsite(e.target.value)}
+                  disabled={!isBusinessAdmin}
+                  dir="ltr"
+                  className="ar-input w-full rounded-lg px-3 py-2 text-sm text-start disabled:opacity-60"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium mb-1" style={{ color: 'var(--ar-text-secondary)' }}>
+                  {isAr ? 'العنوان' : 'Address'}
+                </label>
+                <input
+                  value={address}
+                  onChange={(e) => setAddress(e.target.value)}
+                  disabled={!isBusinessAdmin}
+                  className="ar-input w-full rounded-lg px-3 py-2 text-sm disabled:opacity-60"
+                />
+              </div>
+            </div>
+            <div>
+              <label className="block text-xs font-medium mb-1" style={{ color: 'var(--ar-text-secondary)' }}>
+                {isAr ? 'وصف البزنس' : 'Description'}
+              </label>
+              <textarea
+                rows={2}
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                disabled={!isBusinessAdmin}
+                className="ar-input w-full rounded-lg px-3 py-2 text-sm disabled:opacity-60"
+              />
             </div>
           </div>
-          <div className="pt-2">
-            <button type="submit" className="ar-btn-primary px-4 py-2 rounded-lg text-xs font-medium cursor-pointer">
-              {isAr ? 'حفظ بيانات الشركة' : 'Save Company Profile'}
-            </button>
-          </div>
+          {isBusinessAdmin && (
+            <div className="pt-2">
+              <button type="submit" className="ar-btn-primary px-4 py-2 rounded-lg text-xs font-medium cursor-pointer">
+                {isAr ? 'حفظ بيانات البزنس' : 'Save Business Profile'}
+              </button>
+            </div>
+          )}
         </form>
       )}
 
@@ -1891,6 +2106,72 @@ export function SettingsPage({
                         ? isAr ? 'الشركة النشطة' : 'Active Workspace'
                         : isAr ? 'تبديل' : 'Switch Tenant'}
                     </button>
+
+                    {isRootOwner && (
+                      <>
+                        <button
+                          type="button"
+                          disabled={archivingTenantId === ten.id}
+                          onClick={async () => {
+                            setArchivingTenantId(ten.id);
+                            try {
+                              const res = await api.archiveTenant(ten.id);
+                              setArchives((prev) => [res.archive, ...prev]);
+                              onToast(
+                                isAr
+                                  ? `تم حفظ نسخة كاملة من بيانات "${ten.name}" على السيرفر.`
+                                  : `Archived full data for "${ten.name}" on server.`
+                              );
+                            } catch (err) {
+                              onToast(
+                                err instanceof Error
+                                  ? err.message
+                                  : isAr ? 'فشل حفظ النسخة.' : 'Failed to archive business.',
+                                'err'
+                              );
+                            } finally {
+                              setArchivingTenantId(null);
+                            }
+                          }}
+                          title={isAr ? 'حفظ نسخة كاملة من بيانات البزنس على السيرفر' : 'Archive full business data on server'}
+                          className="ar-btn-secondary inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-medium cursor-pointer disabled:opacity-50"
+                        >
+                          {archivingTenantId === ten.id ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Archive className="w-3.5 h-3.5" />
+                          )}
+                          <span>{isAr ? 'أرشفة البيانات' : 'Archive Data'}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          disabled={tenants.length <= 1}
+                          onClick={() => {
+                            setArchiveBeforeDelete(true);
+                            setDeleteTenantModal(ten);
+                          }}
+                          title={
+                            tenants.length <= 1
+                              ? isAr
+                                ? 'لا يمكن حذف آخر بزنس بروفايل متبقي'
+                                : 'Cannot delete the last remaining business profile'
+                              : isAr
+                                ? 'حذف البزنس بروفايل بالكامل (للأونر فقط)'
+                                : 'Delete business profile (Owner only)'
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-medium border cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                          style={{
+                            borderColor: 'var(--ar-danger)',
+                            color: 'var(--ar-danger)',
+                            backgroundColor: 'var(--ar-danger-soft)',
+                          }}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>{isAr ? 'حذف' : 'Delete'}</span>
+                        </button>
+                      </>
+                    )}
                   </div>
                 </div>
                 );
@@ -1925,6 +2206,142 @@ export function SettingsPage({
               </button>
             </form>
           </div>
+
+          {isRootOwner && (
+            <div className="ar-surface rounded-xl p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="font-display font-semibold text-sm flex items-center gap-2" style={{ color: 'var(--ar-text)' }}>
+                    <Archive className="w-4 h-4" style={{ color: 'var(--ar-primary)' }} />
+                    <span>
+                      {isAr
+                        ? 'أرشيف بيانات البزنس المحفوظة على السيرفر (للأونر فقط)'
+                        : 'Saved Server Business Archives (Owner Only)'}
+                    </span>
+                  </h3>
+                  <p className="text-xs mt-1" style={{ color: 'var(--ar-text-muted)' }}>
+                    {isAr
+                      ? 'يمكنك سحب وتحميل البيانات الكاملة لأي بزنس محفوظة على السيرفر في أي وقت بصيغة JSON.'
+                      : 'Download complete sanitized business data snapshots stored on the server anytime as JSON.'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={refreshArchives}
+                  disabled={archivesLoading}
+                  className="ar-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${archivesLoading ? 'animate-spin' : ''}`} />
+                  <span>{isAr ? 'تحديث' : 'Refresh'}</span>
+                </button>
+              </div>
+
+              {archivesLoading && archives.length === 0 ? (
+                <div className="py-6 flex items-center justify-center gap-2 text-xs" style={{ color: 'var(--ar-text-muted)' }}>
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  <span>{isAr ? 'جاري تحميل الأرشيفات...' : 'Loading archives...'}</span>
+                </div>
+              ) : archives.length === 0 ? (
+                <div
+                  className="rounded-lg border border-dashed p-6 text-center text-xs"
+                  style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-text-muted)' }}
+                >
+                  {isAr
+                    ? 'لا توجد نسخ محفوظة بعد. اضغط "أرشفة البيانات" بجانب أي بزنس لحفظ نسخة كاملة على السيرفر.'
+                    : 'No saved archives yet. Click "Archive Data" next to any business to store a full snapshot on the server.'}
+                </div>
+              ) : (
+                <div className="divide-y" style={{ borderColor: 'var(--ar-border-subtle)' }}>
+                  {archives.map((arch) => (
+                    <div key={arch.id} className="flex flex-wrap items-center justify-between py-3 gap-3">
+                      <div className="space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-medium text-sm" style={{ color: 'var(--ar-text)' }}>
+                            {arch.tenantName}
+                          </span>
+                          <span
+                            className="text-[11px] font-medium px-2 py-0.5 rounded"
+                            style={{
+                              backgroundColor:
+                                arch.reason === 'pre_delete' ? 'var(--ar-danger-soft)' : 'var(--ar-surface-muted)',
+                              color:
+                                arch.reason === 'pre_delete' ? 'var(--ar-danger)' : 'var(--ar-text-secondary)',
+                            }}
+                          >
+                            {arch.reason === 'pre_delete'
+                              ? isAr ? 'نسخة قبل الحذف' : 'Pre-Delete Backup'
+                              : isAr ? 'أرشيف يدوي' : 'Manual Archive'}
+                          </span>
+                        </div>
+                        <div className="text-xs tabular-nums" style={{ color: 'var(--ar-text-muted)' }}>
+                          {new Date(arch.createdAt).toLocaleString(isAr ? 'ar-EG' : 'en-US')} · {formatBytes(arch.sizeBytes)} ·{' '}
+                          {isAr
+                            ? `${arch.counts.contacts} عميل · ${arch.counts.conversations} محادثة · ${arch.counts.messages} رسالة · ${arch.counts.opportunities} فرصة · ${arch.counts.socialAccounts} حساب سوشيال`
+                            : `${arch.counts.contacts} contacts · ${arch.counts.conversations} convs · ${arch.counts.messages} msgs · ${arch.counts.opportunities} opps · ${arch.counts.socialAccounts} social`}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={downloadingArchiveId === arch.id}
+                          onClick={async () => {
+                            setDownloadingArchiveId(arch.id);
+                            try {
+                              await api.downloadTenantArchive(arch.id, `marka-business-${arch.tenantSlug}.json`);
+                              onToast(isAr ? 'بدأ تحميل ملف البيانات.' : 'Archive download started.');
+                            } catch (err) {
+                              onToast(
+                                err instanceof Error
+                                  ? err.message
+                                  : isAr ? 'تعذر تحميل الملف.' : 'Failed to download archive.',
+                                'err'
+                              );
+                            } finally {
+                              setDownloadingArchiveId(null);
+                            }
+                          }}
+                          className="ar-btn-primary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium cursor-pointer disabled:opacity-50"
+                        >
+                          {downloadingArchiveId === arch.id ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Download className="w-3.5 h-3.5" />
+                          )}
+                          <span>{isAr ? 'سحب / تحميل' : 'Download JSON'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={deletingArchiveId === arch.id}
+                          onClick={async () => {
+                            setDeletingArchiveId(arch.id);
+                            try {
+                              await api.deleteTenantArchive(arch.id);
+                              setArchives((prev) => prev.filter((a) => a.id !== arch.id));
+                              onToast(isAr ? 'تم حذف نسخة الأرشيف.' : 'Archive removed.');
+                            } catch (err) {
+                              onToast(
+                                err instanceof Error
+                                  ? err.message
+                                  : isAr ? 'فشل حذف الأرشيف.' : 'Failed to delete archive.',
+                                'err'
+                              );
+                            } finally {
+                              setDeletingArchiveId(null);
+                            }
+                          }}
+                          className="ar-btn-secondary p-1.5 rounded-md cursor-pointer disabled:opacity-50"
+                          title={isAr ? 'حذف هذه النسخة' : 'Delete archive'}
+                          style={{ color: 'var(--ar-danger)' }}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -2404,6 +2821,122 @@ export function SettingsPage({
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {deleteTenantModal && isRootOwner && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50"
+          onClick={() => !deletingTenant && setDeleteTenantModal(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="ar-surface w-full max-w-md rounded-2xl p-6 space-y-4 border shadow-xl"
+            style={{ borderColor: 'var(--ar-danger)' }}
+          >
+            <div className="flex items-start gap-3">
+              <div
+                className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0"
+                style={{ backgroundColor: 'var(--ar-danger-soft)', color: 'var(--ar-danger)' }}
+              >
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="font-display text-base font-semibold" style={{ color: 'var(--ar-text)' }}>
+                  {isAr ? 'حذف البزنس بروفايل بالكامل' : 'Delete Business Profile'}
+                </h3>
+                <p className="text-xs mt-1 leading-relaxed" style={{ color: 'var(--ar-text-muted)' }}>
+                  {isAr
+                    ? `أنت على وشك حذف "${deleteTenantModal.name}" وجميع بياناته المرتبطة (العملاء، المحادثات، الرسائل، الصفقات، الأتمتة، حسابات السوشيال).`
+                    : `You are about to permanently delete "${deleteTenantModal.name}" and all of its isolated workspace data (contacts, conversations, messages, deals, workflows, social accounts).`}
+                </p>
+              </div>
+            </div>
+
+            {deleteTenantModal.id === tenant.id && (
+              <div
+                className="rounded-lg px-3 py-2 text-xs border"
+                style={{
+                  backgroundColor: 'var(--ar-danger-soft)',
+                  borderColor: 'var(--ar-danger)',
+                  color: 'var(--ar-danger)',
+                }}
+              >
+                {isAr
+                  ? 'هذا هو البزنس النشط حالياً؛ سيتم نقلك تلقائياً إلى بزنس آخر بعد الحذف.'
+                  : 'This is your active workspace. You will be switched automatically to another business after deletion.'}
+              </div>
+            )}
+
+            <label className="flex items-start gap-2.5 p-3 rounded-lg border cursor-pointer" style={{ borderColor: 'var(--ar-border)' }}>
+              <input
+                type="checkbox"
+                checked={archiveBeforeDelete}
+                onChange={(e) => setArchiveBeforeDelete(e.target.checked)}
+                className="mt-0.5 w-4 h-4 rounded"
+              />
+              <span className="text-xs leading-relaxed" style={{ color: 'var(--ar-text)' }}>
+                {isAr
+                  ? 'حفظ نسخة كاملة من بيانات هذا البزنس على السيرفر قبل الحذف (موصى به — يمكنك سحبها وتحميلها وقت ما تشاء).'
+                  : 'Save a full archive of this business on the server before deleting (recommended — download anytime).'}
+              </span>
+            </label>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={deletingTenant}
+                onClick={() => setDeleteTenantModal(null)}
+                className="ar-btn-secondary px-4 py-2 rounded-lg text-xs font-medium cursor-pointer"
+              >
+                {isAr ? 'إلغاء' : 'Cancel'}
+              </button>
+              <button
+                type="button"
+                disabled={deletingTenant}
+                onClick={async () => {
+                  setDeletingTenant(true);
+                  try {
+                    const res = await api.deleteTenant(deleteTenantModal.id, archiveBeforeDelete);
+                    if (res.archive) {
+                      setArchives((prev) => [res.archive!, ...prev]);
+                    }
+                    const targetName = deleteTenantModal.name;
+                    const deletedId = deleteTenantModal.id;
+                    setDeleteTenantModal(null);
+                    onToast(
+                      res.archive
+                        ? isAr
+                          ? `تم حذف "${targetName}" وحفظ نسخة كاملة على السيرفر.`
+                          : `Deleted "${targetName}" and saved a full server archive.`
+                        : isAr
+                          ? `تم حذف "${targetName}".`
+                          : `Deleted "${targetName}".`
+                    );
+                    if (onTenantDeleted) {
+                      await onTenantDeleted(deletedId, res.nextTenantId);
+                    } else if (onReloadWorkspace) {
+                      await onReloadWorkspace();
+                    }
+                  } catch (err) {
+                    onToast(
+                      err instanceof Error
+                        ? err.message
+                        : isAr ? 'فشل حذف البزنس بروفايل.' : 'Failed to delete business profile.',
+                      'err'
+                    );
+                  } finally {
+                    setDeletingTenant(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold text-white cursor-pointer disabled:opacity-60"
+                style={{ backgroundColor: 'var(--ar-danger)' }}
+              >
+                {deletingTenant && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>{isAr ? 'تأكيد الحذف النهائي' : 'Confirm Permanent Delete'}</span>
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

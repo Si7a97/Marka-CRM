@@ -10,7 +10,7 @@ import {
   YAxis,
 } from 'recharts';
 import { ArrowUpRight, Calendar, Layers } from 'lucide-react';
-import type { DashboardSummary, SubOwner, Tenant } from '../types.ts';
+import type { DashboardSummary, Tenant } from '../types.ts';
 import { getPlanActionLimit } from '../lib/aiCatalog.ts';
 import { formatCurrency } from '../lib/format.ts';
 import { t, type Lang, type PageKey } from '../lib/i18n.ts';
@@ -21,7 +21,6 @@ interface DashboardPageProps {
   loading: boolean;
   currency: string;
   tenant?: Tenant;
-  subOwner?: SubOwner | null;
   lang: Lang;
   onNavigate: (page: PageKey) => void;
 }
@@ -31,7 +30,6 @@ export function DashboardPage({
   loading,
   currency,
   tenant,
-  subOwner,
   lang,
   onNavigate,
 }: DashboardPageProps) {
@@ -274,13 +272,6 @@ export function DashboardPage({
               day: 'numeric',
             })
           : null;
-        const renewalDate = subOwner?.renewalDate
-          ? new Date(subOwner.renewalDate).toLocaleDateString(isAr ? 'ar-EG' : 'en-US', {
-              year: 'numeric',
-              month: 'short',
-              day: 'numeric',
-            })
-          : null;
         const statusLabel =
           tenant.status === 'active'
             ? isAr
@@ -365,22 +356,6 @@ export function DashboardPage({
                     <span className="font-medium" style={{ color: 'var(--ar-text)' }}>
                       {startDate}
                     </span>
-                  </div>
-                )}
-                {renewalDate && (
-                  <div className="flex items-center gap-1.5 tabular-nums">
-                    <Calendar className="w-3.5 h-3.5" style={{ color: 'var(--ar-text-muted)' }} />
-                    <span style={{ color: 'var(--ar-text-muted)' }}>
-                      {isAr ? 'تاريخ التجديد:' : 'Renewal:'}
-                    </span>
-                    <span className="font-medium" style={{ color: 'var(--ar-text)' }}>
-                      {renewalDate}
-                    </span>
-                    {subOwner?.billingCycle && (
-                      <span style={{ color: 'var(--ar-text-muted)' }}>
-                        ({subOwner.billingCycle === 'annual' ? (isAr ? 'سنوي' : 'Annual') : isAr ? 'شهري' : 'Monthly'})
-                      </span>
-                    )}
                   </div>
                 )}
               </div>

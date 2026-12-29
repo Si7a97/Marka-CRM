@@ -10,10 +10,14 @@ import {
   Copy,
   ExternalLink,
   Loader2,
+  Lock,
   RefreshCw,
+  Search,
   ShieldAlert,
   ShieldCheck,
+  Trash2,
   Unlink,
+  X,
   XCircle,
 } from 'lucide-react';
 import type { SocialAccountPublic, SocialPlatform, SocialSyncLogRecord, SocialWebhookEventRecord } from '../types.ts';
@@ -22,6 +26,7 @@ import {
   socialApi,
   type ExtendedSocialOverview,
   type SocialOAuthFlow,
+  type SocialOAuthSelectionPayload,
 } from '../lib/socialApi.ts';
 import { PlatformIcon } from './PlatformBadge.tsx';
 
@@ -66,6 +71,11 @@ export function SocialMediaSettingsPanel({
   const [busyAccountId, setBusyAccountId] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [expandedPermsAccountId, setExpandedPermsAccountId] = useState<string | null>(null);
+  const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
+  const [pendingSelection, setPendingSelection] = useState<SocialOAuthSelectionPayload | null>(null);
+  const [selectedCandidateIds, setSelectedCandidateIds] = useState<string[]>([]);
+  const [selectionSearch, setSelectionSearch] = useState('');
+  const [confirmingSelection, setConfirmingSelection] = useState(false);
 
   const popupRef = useRef<Window | null>(null);
   const pollTimerRef = useRef<number | null>(null);
@@ -100,13 +110,47 @@ export function SocialMediaSettingsPanel({
   }, [tenantId, loadData]);
 
   useEffect(() => {
-    const onMessage = (event: MessageEvent) => {
+    const onMessage = async (event: MessageEvent) => {
       if (event.origin !== window.location.origin) return;
       if (popupRef.current && event.source !== popupRef.current) return;
-      const data = event.data as { type?: string; platform?: SocialPlatform; connectedCount?: number; error?: string };
+      const data = event.data as {
+        type?: string;
+        platform?: SocialPlatform;
+        connectedCount?: number;
+        pendingSelectionId?: string;
+        pendingCount?: number;
+        error?: string;
+      };
       if (!data?.type) return;
       if (data.type === 'SOCIAL_OAUTH_SUCCESS') {
         setConnecting(null);
+        if (data.pendingSelectionId) {
+          try {
+            const sel = await socialApi.getOAuthSelection(data.pendingSelectionId);
+            const preselected = sel.candidates
+              .filter((c) => c.alreadyConnected && c.existingEnabled !== false)
+              .map((c) => c.candidateId);
+            setSelectedCandidateIds(
+              preselected.length > 0
+                ? preselected
+                : sel.candidates.length === 1
+                  ? [sel.candidates[0].candidateId]
+                  : []
+            );
+            setSelectionSearch('');
+            setPendingSelection(sel);
+          } catch (err) {
+            onToast(
+              err instanceof Error
+                ? err.message
+                : isAr
+                  ? 'تعذر تحميل قائمة الصفحات المكتشفة.'
+                  : 'Failed to load discovered pages.',
+              'err'
+            );
+          }
+          return;
+        }
         onToast(
           isAr
             ? `تم ربط ${data.connectedCount || 1} حساب بنجاح.`
@@ -118,9 +162,12 @@ export function SocialMediaSettingsPanel({
         onToast(data.error || (isAr ? 'فشل الربط.' : 'Connection failed.'), 'err');
       }
     };
-    window.addEventListener('message', onMessage);
+    const handler = (event: MessageEvent) => {
+      void onMessage(event);
+    };
+    window.addEventListener('message', handler);
     return () => {
-      window.removeEventListener('message', onMessage);
+      window.removeEventListener('message', handler);
       if (pollTimerRef.current) window.clearInterval(pollTimerRef.current);
     };
   }, [isAr, loadData, onToast]);
@@ -212,7 +259,7 @@ export function SocialMediaSettingsPanel({
 
   const handleAccountAction = async (
     account: SocialAccountPublic,
-    action: 'refresh' | 'sync' | 'subscribe' | 'disconnect'
+    action: 'refresh' | 'sync' | 'subscribe' | 'disconnect' | 'remove'
   ) => {
     setBusyAccountId(account.id);
     try {
@@ -234,6 +281,11 @@ export function SocialMediaSettingsPanel({
               : 'Meta did not confirm webhook subscription.',
           res.subscribed ? 'ok' : 'err'
         );
+      } else if (action === 'remove') {
+        await socialApi.removeAccount(account.id);
+        setConfirmRemoveId(null);
+        if (expandedPermsAccountId === account.id) setExpandedPermsAccountId(null);
+        onToast(isAr ? `تم حذف "${account.accountName}" نهائياً من النظام.` : `Removed "${account.accountName}" from CRM.`);
       } else {
         await socialApi.disconnectAccount(account.id);
         if (expandedPermsAccountId === account.id) setExpandedPermsAccountId(null);
@@ -244,6 +296,30 @@ export function SocialMediaSettingsPanel({
       onToast(err instanceof Error ? err.message : 'Action failed.', 'err');
     } finally {
       setBusyAccountId(null);
+    }
+  };
+
+  const handleConfirmSelection = async () => {
+    if (!pendingSelection) return;
+    if (selectedCandidateIds.length === 0) {
+      onToast(isAr ? 'اختر صفحة واحدة على الأقل لتفعيلها.' : 'Select at least one page to activate.', 'err');
+      return;
+    }
+    setConfirmingSelection(true);
+    try {
+      const res = await socialApi.confirmOAuthSelection(pendingSelection.selectionId, selectedCandidateIds);
+      setPendingSelection(null);
+      setSelectedCandidateIds([]);
+      onToast(
+        isAr
+          ? `تم إضافة وتفعيل ${res.connectedCount} صفحة بنجاح في MARKA CRM.`
+          : `Activated ${res.connectedCount} selected page(s) in MARKA CRM.`
+      );
+      await loadData(true);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Failed to activate selected pages.', 'err');
+    } finally {
+      setConfirmingSelection(false);
     }
   };
 
@@ -279,6 +355,7 @@ export function SocialMediaSettingsPanel({
     );
   }
 
+  const canManageConnections = Boolean(overview.canManageConnections);
   const platformInfo = overview.platforms.find((p) => p.platform === activePlatform)!;
   const platformAccounts = overview.accounts.filter((a) => a.platform === activePlatform);
   const displayCallbackUrl =
@@ -368,6 +445,29 @@ export function SocialMediaSettingsPanel({
         )}
       </div>
 
+      {!canManageConnections && (
+        <div
+          className="rounded-xl p-3.5 border flex items-start gap-2.5 text-xs"
+          style={{
+            backgroundColor: 'var(--ar-warning-soft)',
+            borderColor: 'var(--ar-border)',
+            color: 'var(--ar-text)',
+          }}
+        >
+          <Lock className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--ar-warning)' }} />
+          <div>
+            <div className="font-semibold" style={{ color: 'var(--ar-warning)' }}>
+              {isAr ? 'للقراءة فقط — محصور على أدمن البزنس' : 'Read-Only — Business Admin Only'}
+            </div>
+            <p className="mt-0.5" style={{ color: 'var(--ar-text-secondary)' }}>
+              {isAr
+                ? 'إضافة صفحات التواصل الاجتماعي أو تفعيلها أو فصلها أو حذفها محصورة حصرياً على أدمن البزنس فقط. لا يمكن للأونر أو لأي دور آخر إضافة أو إزالة الصفحات.'
+                : 'Adding, toggling, disconnecting, or removing Social Media pages and accounts is strictly restricted to this workspace’s Business Admin. Platform Owners and other roles have read-only access here.'}
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* 3-Platform Connection Overview Cards */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
         {PLATFORM_ORDER.map((p) => {
@@ -380,7 +480,7 @@ export function SocialMediaSettingsPanel({
           const effectiveConfigured = p === 'instagram' ? Boolean(overview.instagramLoginConfigured) : info.configured;
           const connectFlow: SocialOAuthFlow = p === 'instagram' ? 'instagram_login' : p;
           const canConnect =
-            overview.canManage && effectiveConfigured && overview.encryptionConfigured && connecting !== connectFlow;
+            canManageConnections && effectiveConfigured && overview.encryptionConfigured && connecting !== connectFlow;
           return (
             <div
               key={p}
@@ -776,7 +876,7 @@ export function SocialMediaSettingsPanel({
                 <button
                   type="button"
                   disabled={
-                    !overview.canManage ||
+                    !canManageConnections ||
                     !(activePlatform === 'instagram'
                       ? Boolean(overview.instagramLoginConfigured)
                       : platformInfo.configured) ||
@@ -807,7 +907,7 @@ export function SocialMediaSettingsPanel({
                   <button
                     type="button"
                     disabled={
-                      !overview.canManage || !platformInfo.configured || !overview.encryptionConfigured || connecting !== null
+                      !canManageConnections || !platformInfo.configured || !overview.encryptionConfigured || connecting !== null
                     }
                     onClick={() => void handleConnect('instagram')}
                     className="ar-btn-secondary px-3 py-2 rounded-lg text-[11px] font-medium flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
@@ -1055,7 +1155,7 @@ export function SocialMediaSettingsPanel({
                           </div>
                         </div>
 
-                        {overview.canManage && (
+                        {canManageConnections && (
                           <div className="flex flex-wrap items-center gap-2 shrink-0">
                             {acc.status !== 'disconnected' && (
                               <label
@@ -1136,15 +1236,48 @@ export function SocialMediaSettingsPanel({
                             >
                               {isAr ? 'مزامنة' : 'Sync'}
                             </button>
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => void handleAccountAction(acc, 'disconnect')}
-                              className="px-2.5 py-1.5 rounded-lg text-xs font-medium border cursor-pointer"
-                              style={{ borderColor: 'var(--ar-danger)', color: 'var(--ar-danger)' }}
-                            >
-                              {isAr ? 'فصل' : 'Disconnect'}
-                            </button>
+                            {acc.status !== 'disconnected' && (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleAccountAction(acc, 'disconnect')}
+                                className="ar-btn-secondary px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer"
+                              >
+                                {isAr ? 'فصل' : 'Disconnect'}
+                              </button>
+                            )}
+                            {confirmRemoveId === acc.id ? (
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleAccountAction(acc, 'remove')}
+                                  className="px-2.5 py-1.5 rounded-lg text-xs font-semibold text-white cursor-pointer"
+                                  style={{ backgroundColor: 'var(--ar-danger)' }}
+                                >
+                                  {isAr ? 'تأكيد الحذف' : 'Confirm Remove'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => setConfirmRemoveId(null)}
+                                  className="ar-btn-secondary px-2 py-1.5 rounded-lg text-xs cursor-pointer"
+                                >
+                                  {isAr ? 'إلغاء' : 'Cancel'}
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => setConfirmRemoveId(acc.id)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium border cursor-pointer"
+                                style={{ borderColor: 'var(--ar-danger)', color: 'var(--ar-danger)' }}
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                <span>{isAr ? 'حذف' : 'Remove'}</span>
+                              </button>
+                            )}
                           </div>
                         )}
                       </div>
@@ -1276,6 +1409,196 @@ export function SocialMediaSettingsPanel({
             </div>
           </div>
         </>
+      )}
+
+      {/* Selective Page Activation Modal (Business Admin chooses ONLY specific Meta pages to keep active) */}
+      {pendingSelection && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs">
+          <div
+            className="ar-surface rounded-2xl w-full max-w-lg max-h-[85vh] flex flex-col overflow-hidden border shadow-xl"
+            style={{ borderColor: 'var(--ar-border)' }}
+          >
+            <div
+              className="px-5 py-4 border-b flex items-center justify-between gap-3"
+              style={{ borderColor: 'var(--ar-border)' }}
+            >
+              <div>
+                <h3 className="text-sm font-bold" style={{ color: 'var(--ar-text)' }}>
+                  {isAr
+                    ? 'اختر الصفحات المطلوب تفعيلها في النظام'
+                    : 'Select Pages to Activate in MARKA CRM'}
+                </h3>
+                <p className="text-[11px] mt-0.5" style={{ color: 'var(--ar-text-muted)' }}>
+                  {isAr
+                    ? 'الصفحات المختارة فقط هي التي سيتم ربطها وتفعيلها على الأبلكيشن.'
+                    : 'Only the checked pages/accounts will be connected and active in MARKA CRM.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setPendingSelection(null);
+                  setSelectedCandidateIds([]);
+                }}
+                className="p-1.5 rounded-lg hover:bg-[var(--ar-surface-muted)] cursor-pointer"
+                style={{ color: 'var(--ar-text-muted)' }}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 space-y-3 overflow-y-auto flex-1">
+              {pendingSelection.candidates.length > 4 && (
+                <div className="relative">
+                  <Search
+                    className="w-3.5 h-3.5 absolute top-1/2 -translate-y-1/2 start-3"
+                    style={{ color: 'var(--ar-text-muted)' }}
+                  />
+                  <input
+                    value={selectionSearch}
+                    onChange={(e) => setSelectionSearch(e.target.value)}
+                    placeholder={isAr ? 'ابحث باسم الصفحة...' : 'Search pages...'}
+                    className="ar-input w-full rounded-lg ps-8 pe-3 py-1.5 text-xs"
+                  />
+                </div>
+              )}
+
+              <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--ar-text-muted)' }}>
+                <span>
+                  {isAr
+                    ? `تم اختيار ${selectedCandidateIds.length} من ${pendingSelection.candidates.length}`
+                    : `${selectedCandidateIds.length} of ${pendingSelection.candidates.length} selected`}
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setSelectedCandidateIds(pendingSelection.candidates.map((c) => c.candidateId))
+                    }
+                    className="hover:underline cursor-pointer"
+                    style={{ color: 'var(--ar-primary-ink)' }}
+                  >
+                    {isAr ? 'تحديد الكل' : 'Select All'}
+                  </button>
+                  <span>·</span>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedCandidateIds([])}
+                    className="hover:underline cursor-pointer"
+                    style={{ color: 'var(--ar-text-secondary)' }}
+                  >
+                    {isAr ? 'إلغاء الكل' : 'Clear'}
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                {pendingSelection.candidates
+                  .filter((c) => {
+                    const q = selectionSearch.trim().toLowerCase();
+                    if (!q) return true;
+                    return (
+                      c.accountName.toLowerCase().includes(q) ||
+                      (c.username || '').toLowerCase().includes(q) ||
+                      c.providerAccountId.toLowerCase().includes(q)
+                    );
+                  })
+                  .map((cand) => {
+                    const checked = selectedCandidateIds.includes(cand.candidateId);
+                    return (
+                      <label
+                        key={cand.candidateId}
+                        className="flex items-center justify-between gap-3 p-3 rounded-xl border cursor-pointer transition-colors"
+                        style={{
+                          borderColor: checked ? 'var(--ar-primary)' : 'var(--ar-border-subtle)',
+                          backgroundColor: checked ? 'var(--ar-primary-soft)' : 'var(--ar-surface-muted)',
+                        }}
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() =>
+                              setSelectedCandidateIds((prev) =>
+                                prev.includes(cand.candidateId)
+                                  ? prev.filter((id) => id !== cand.candidateId)
+                                  : [...prev, cand.candidateId]
+                              )
+                            }
+                            className="w-4 h-4 accent-[var(--ar-primary)] shrink-0 cursor-pointer"
+                          />
+                          {cand.avatarUrl ? (
+                            <img
+                              src={cand.avatarUrl}
+                              alt={cand.accountName}
+                              referrerPolicy="no-referrer"
+                              className="w-8 h-8 rounded-full object-cover shrink-0"
+                            />
+                          ) : (
+                            <span
+                              className="w-8 h-8 rounded-full flex items-center justify-center text-white shrink-0"
+                              style={{ backgroundColor: PLATFORM_ACCENT[pendingSelection.platform] }}
+                            >
+                              <PlatformIcon platform={pendingSelection.platform} className="w-4 h-4" />
+                            </span>
+                          )}
+                          <div className="min-w-0">
+                            <div className="text-xs font-semibold truncate" style={{ color: 'var(--ar-text)' }}>
+                              {cand.accountName}
+                            </div>
+                            <div className="text-[11px] font-mono truncate" style={{ color: 'var(--ar-text-muted)' }}>
+                              {cand.username ? `@${cand.username} · ` : ''}ID: {cand.providerAccountId}
+                              {cand.linkedPageName && cand.linkedPageName !== cand.accountName
+                                ? ` · ${cand.linkedPageName}`
+                                : ''}
+                            </div>
+                          </div>
+                        </div>
+                        {cand.alreadyConnected && (
+                          <span
+                            className="text-[10px] font-semibold px-2 py-0.5 rounded shrink-0"
+                            style={{ backgroundColor: 'var(--ar-success-soft)', color: 'var(--ar-success)' }}
+                          >
+                            {isAr ? 'متصل حالياً' : 'Active'}
+                          </span>
+                        )}
+                      </label>
+                    );
+                  })}
+              </div>
+            </div>
+
+            <div
+              className="px-5 py-3.5 border-t flex items-center justify-end gap-2"
+              style={{ borderColor: 'var(--ar-border)' }}
+            >
+              <button
+                type="button"
+                disabled={confirmingSelection}
+                onClick={() => {
+                  setPendingSelection(null);
+                  setSelectedCandidateIds([]);
+                }}
+                className="ar-btn-secondary px-3.5 py-2 rounded-lg text-xs font-medium cursor-pointer"
+              >
+                {isAr ? 'إلغاء' : 'Cancel'}
+              </button>
+              <button
+                type="button"
+                disabled={confirmingSelection || selectedCandidateIds.length === 0}
+                onClick={() => void handleConfirmSelection()}
+                className="ar-btn-primary px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                {confirmingSelection && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>
+                  {isAr
+                    ? `تفعيل الصفحات المختارة (${selectedCandidateIds.length})`
+                    : `Activate Selected Pages (${selectedCandidateIds.length})`}
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

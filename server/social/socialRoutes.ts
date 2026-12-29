@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express, { type Express, type Request, type Response } from 'express';
-import { hasPermission, type AuthService } from '../auth.ts';
+import { hasPermission, isBusinessAdminAuth, resolveHierarchyRole, type AuthService } from '../auth.ts';
 import { createMediaStorage } from '../mediaStorage.ts';
 import { publishRealtimeEvent } from '../realtime.ts';
 import type {
@@ -50,15 +50,19 @@ import {
   buildMetaAuthorizeUrl,
   buildTikTokAuthorizeUrl,
   consumeSocialOAuthState,
+  createPendingSocialSelection,
   createSocialOAuthState,
+  deletePendingSocialSelection,
   exchangeInstagramLoginCodeForLongLivedToken,
   exchangeMetaCodeForLongLivedToken,
   exchangeTikTokCodeForTokens,
+  getPendingSocialSelection,
   parseCookieHeader,
   refreshInstagramLoginLongLivedToken,
   refreshTikTokAccessToken,
   renderSocialOAuthCallbackHtml,
   SOCIAL_OAUTH_NONCE_COOKIE,
+  type PendingSocialSelectionCandidate,
   type SocialOAuthFlow,
 } from './socialOAuth.ts';
 import {
@@ -112,6 +116,7 @@ import {
 import {
   decryptSocialToken,
   deleteContentItem,
+  deleteSocialAccountRecord,
   encryptSocialToken,
   findContactIdentityByExternal,
   findContentItemById,
@@ -371,9 +376,18 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     next();
   };
 
-  const requireSettingsManage = (req: Request, res: Response, next: express.NextFunction) => {
-    if (!hasPermission(req.auth, 'settings:manage')) {
-      return res.status(403).json({ error: 'Forbidden: settings:manage permission required.' });
+  const requireBusinessAdmin = (req: Request, res: Response, next: express.NextFunction) => {
+    if (!isBusinessAdminAuth(req.auth)) {
+      return res.status(403).json({
+        error: 'Forbidden: only the Business Admin can add, configure, toggle, or remove Social Media pages and accounts.',
+      });
+    }
+    next();
+  };
+
+  const requireSocialOperations = (req: Request, res: Response, next: express.NextFunction) => {
+    if (!hasPermission(req.auth, 'settings:manage') && !isBusinessAdminAuth(req.auth)) {
+      return res.status(403).json({ error: 'Forbidden: Social Media management permission required.' });
     }
     next();
   };
@@ -414,7 +428,8 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     } = {
       platforms: getPlatformInfoList(),
       accounts: listSocialAccounts(auth.tenantId).map(toFreshPublicAccount),
-      canManage: hasPermission(auth, 'settings:manage'),
+      canManage: hasPermission(auth, 'settings:manage') || isBusinessAdminAuth(auth),
+      canManageConnections: isBusinessAdminAuth(auth),
       encryptionConfigured: isSocialEncryptionConfigured(),
       webhookBaseUrl: buildSocialWebhookBaseUrl(),
       callbackPaths: {
@@ -526,8 +541,8 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     });
   };
 
-  app.get('/api/v1/social/oauth/start/:platform', requireAuth, requireSettingsManage, handleOAuthStart);
-  app.post('/api/v1/social/oauth/start/:platform', requireAuth, requireSettingsManage, handleOAuthStart);
+  app.get('/api/v1/social/oauth/start/:platform', requireAuth, requireBusinessAdmin, handleOAuthStart);
+  app.post('/api/v1/social/oauth/start/:platform', requireAuth, requireBusinessAdmin, handleOAuthStart);
 
   const handleOAuthCallback = async (req: Request, res: Response) => {
     const flow = String(req.params.platform || '').toLowerCase();
@@ -617,7 +632,27 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       );
     }
 
-    const { tenantId, userName } = verified.payload;
+    const { tenantId, userId, userName } = verified.payload;
+
+    // Enforce Business Admin-only rule even at callback completion
+    const initiatorAuthUser = (storeGetter().authUsers || []).find((u) => u.id === userId);
+    if (
+      !initiatorAuthUser ||
+      initiatorAuthUser.status !== 'active' ||
+      resolveHierarchyRole(
+        initiatorAuthUser.role,
+        initiatorAuthUser.platformScope,
+        initiatorAuthUser.actorRole
+      ) !== 'business_admin'
+    ) {
+      return res.status(403).type('html').send(
+        renderSocialOAuthCallbackHtml({
+          ok: false,
+          platform,
+          error: 'Forbidden: only the Business Admin can connect or modify Social Media pages and accounts.',
+        })
+      );
+    }
 
     try {
       if (!isSocialEncryptionConfigured()) {
@@ -650,6 +685,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
           accountType: 'instagram_login',
           avatarUrl: profile.profilePictureUrl,
           status: 'connected',
+          enabled: true,
           permissions: buildInstagramLoginPermissionGrants(grantedScopes),
           accessTokenEnc: encryptSocialToken(token.accessToken),
           tokenExpiresAt: token.expiresAt,
@@ -720,75 +756,36 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         const grantedScopes = await fetchGrantedMetaPermissions(token.accessToken, fetchFn).catch(() => [] as string[]);
         const pages = await discoverFacebookPages(token.accessToken, fetchFn);
         const userTokenEnc = encryptSocialToken(token.accessToken);
-        let connectedCount = 0;
+        const hasManageMetadata = grantedScopes.includes('pages_manage_metadata');
+        const candidates: PendingSocialSelectionCandidate[] = [];
 
         for (const page of pages) {
           const pageTokenEnc = encryptSocialToken(page.accessToken);
-          const now = new Date().toISOString();
-
           if (platform === 'facebook') {
             const existing = findSocialAccountByProvider('facebook', page.id);
-            const id =
-              existing && existing.tenantId === tenantId
-                ? existing.id
-                : `soc_fb_${crypto.createHash('sha256').update(`${tenantId}:${page.id}`).digest('hex').slice(0, 12)}`;
-            const record: SocialAccountRecord = {
-              id,
-              tenantId,
-              platform: 'facebook',
+            const sameTenantExisting = existing && existing.tenantId === tenantId ? existing : undefined;
+            candidates.push({
+              candidateId: page.id,
               providerAccountId: page.id,
               accountName: page.name,
               username: page.username,
               accountType: 'facebook_page',
               avatarUrl: page.avatarUrl,
-              status: 'connected',
-              permissions: buildPermissionGrants('facebook', grantedScopes),
-              userTokenEnc,
               accessTokenEnc: pageTokenEnc,
+              userTokenEnc,
               tokenExpiresAt: token.expiresAt,
-              refreshSupported: false,
               scope: grantedScopes.join(','),
+              permissions: buildPermissionGrants('facebook', grantedScopes),
               providerIdentifiers: {
                 pageId: page.id,
                 ...(page.instagramBusinessAccount?.id ? { linkedInstagramId: page.instagramBusinessAccount.id } : {}),
               },
-              connectedAt: existing?.connectedAt || now,
-              connectedBy: userName,
-              lastSyncAt: now,
-              lastError: undefined,
-            };
-            saveSocialAccount(record);
-            connectedCount += 1;
-
-            if (grantedScopes.includes('pages_manage_metadata')) {
-              const subscribed = await subscribePageWebhooks(
-                page.id,
-                page.accessToken,
-                ['messages', 'messaging_postbacks', 'message_deliveries', 'message_reads', 'feed'],
-                fetchFn
-              )
-                .then((r) => Boolean(r.success))
-                .catch((err) => {
-                  pushSyncLog({
-                    tenantId,
-                    accountId: id,
-                    platform: 'facebook',
-                    action: 'webhook_subscribe',
-                    status: 'failed',
-                    message: err instanceof Error ? err.message : 'Failed to subscribe Page webhook.',
-                  });
-                  return false;
-                });
-              if (subscribed) {
-                updateSocialAccountTokens(id, {
-                  providerIdentifiers: {
-                    ...record.providerIdentifiers,
-                    webhookSubscribed: 'true',
-                    webhookSubscribedAt: new Date().toISOString(),
-                  },
-                });
-              }
-            }
+              alreadyConnected: Boolean(sameTenantExisting && sameTenantExisting.status !== 'disconnected'),
+              existingEnabled: sameTenantExisting ? sameTenantExisting.enabled !== false : false,
+              linkedPageId: page.id,
+              linkedPageName: page.name,
+              hasManageMetadata,
+            });
           } else if (page.instagramBusinessAccount) {
             const ig = page.instagramBusinessAccount;
             const existing = findSocialAccountByProviderAndType(
@@ -797,62 +794,34 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
               ig.id,
               'instagram_business'
             );
-            const id = existing
-              ? existing.id
-              : `soc_ig_${crypto.createHash('sha256').update(`${tenantId}:${ig.id}`).digest('hex').slice(0, 12)}`;
-            const record: SocialAccountRecord = {
-              id,
-              tenantId,
-              platform: 'instagram',
+            candidates.push({
+              candidateId: ig.id,
               providerAccountId: ig.id,
               accountName: ig.name || ig.username || `Instagram ${ig.id}`,
               username: ig.username,
               accountType: 'instagram_business',
               avatarUrl: ig.profilePictureUrl,
-              status: 'connected',
-              permissions: buildPermissionGrants('instagram', grantedScopes),
-              userTokenEnc,
               accessTokenEnc: pageTokenEnc,
+              userTokenEnc,
               tokenExpiresAt: token.expiresAt,
-              refreshSupported: false,
               scope: grantedScopes.join(','),
+              permissions: buildPermissionGrants('instagram', grantedScopes),
               providerIdentifiers: {
                 authMode: 'facebook_login',
                 igUserId: ig.id,
                 linkedPageId: page.id,
                 linkedPageName: page.name,
               },
-              connectedAt: existing?.connectedAt || now,
-              connectedBy: userName,
-              lastSyncAt: now,
-              lastError: undefined,
-            };
-            saveSocialAccount(record);
-            connectedCount += 1;
-
-            if (grantedScopes.includes('pages_manage_metadata')) {
-              const subscribed = await subscribePageWebhooks(
-                page.id,
-                page.accessToken,
-                ['messages', 'messaging_postbacks', 'message_deliveries', 'message_reads'],
-                fetchFn
-              )
-                .then((r) => Boolean(r.success))
-                .catch(() => false);
-              if (subscribed) {
-                updateSocialAccountTokens(id, {
-                  providerIdentifiers: {
-                    ...record.providerIdentifiers,
-                    webhookSubscribed: 'true',
-                    webhookSubscribedAt: new Date().toISOString(),
-                  },
-                });
-              }
-            }
+              alreadyConnected: Boolean(existing && existing.status !== 'disconnected'),
+              existingEnabled: existing ? existing.enabled !== false : false,
+              linkedPageId: page.id,
+              linkedPageName: page.name,
+              hasManageMetadata,
+            });
           }
         }
 
-        if (connectedCount === 0) {
+        if (candidates.length === 0) {
           const msg =
             platform === 'instagram'
               ? 'No Instagram Professional account linked to a managed Facebook Page was found.'
@@ -863,16 +832,29 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
           );
         }
 
+        const selection = createPendingSocialSelection({
+          tenantId,
+          userId,
+          userName,
+          platform,
+          flow,
+          candidates,
+        });
+
         pushSyncLog({
           tenantId,
           platform,
-          action: 'oauth_connect',
+          action: 'oauth_discover',
           status: 'ok',
-          message: `Connected ${connectedCount} ${PLATFORM_LABELS[platform]} account(s).`,
+          message: `Discovered ${candidates.length} ${PLATFORM_LABELS[platform]} page(s)/account(s) awaiting Business Admin selection.`,
         });
-        auditLogger(tenantId, userName, `Connected ${connectedCount} ${PLATFORM_LABELS[platform]} account(s)`, 'social_account', platform);
         return res.status(200).type('html').send(
-          renderSocialOAuthCallbackHtml({ ok: true, platform, connectedCount })
+          renderSocialOAuthCallbackHtml({
+            ok: true,
+            platform,
+            pendingSelectionId: selection.id,
+            pendingCount: candidates.length,
+          })
         );
       }
 
@@ -900,6 +882,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         accountType: 'tiktok_user',
         avatarUrl: profile.avatarUrl,
         status: 'connected',
+        enabled: true,
         permissions: buildPermissionGrants('tiktok', grantedScopes),
         accessTokenEnc: encryptSocialToken(tok.accessToken),
         refreshTokenEnc: tok.refreshToken ? encryptSocialToken(tok.refreshToken) : undefined,
@@ -943,6 +926,220 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
 
   app.get('/api/v1/social/oauth/callback/:platform', handleOAuthCallback);
   app.get('/api/v1/social/oauth/callback/:platform/', handleOAuthCallback);
+
+  app.get('/api/v1/social/oauth/selection/:selectionId', requireAuth, requireBusinessAdmin, (req, res) => {
+    const selectionId = String(req.params.selectionId || '').trim();
+    const selection = getPendingSocialSelection(selectionId);
+    if (!selection) {
+      return res.status(404).json({
+        error: 'Page selection session expired or not found. Reconnect via OAuth to fetch available pages.',
+      });
+    }
+    if (selection.tenantId !== req.auth!.tenantId || selection.userId !== req.auth!.id) {
+      return res.status(403).json({ error: 'Forbidden: selection session belongs to another user or workspace.' });
+    }
+    return res.json({
+      selectionId: selection.id,
+      platform: selection.platform,
+      flow: selection.flow,
+      candidates: selection.candidates.map((c) => ({
+        candidateId: c.candidateId,
+        providerAccountId: c.providerAccountId,
+        accountName: c.accountName,
+        username: c.username,
+        accountType: c.accountType,
+        avatarUrl: c.avatarUrl,
+        alreadyConnected: c.alreadyConnected,
+        existingEnabled: c.existingEnabled,
+        linkedPageName: c.linkedPageName,
+      })),
+    });
+  });
+
+  app.post('/api/v1/social/oauth/selection/:selectionId/confirm', requireAuth, requireBusinessAdmin, async (req, res) => {
+    const selectionId = String(req.params.selectionId || '').trim();
+    const selection = getPendingSocialSelection(selectionId);
+    if (!selection) {
+      return res.status(404).json({
+        error: 'Page selection session expired or not found. Reconnect via OAuth to fetch available pages.',
+      });
+    }
+    if (selection.tenantId !== req.auth!.tenantId || selection.userId !== req.auth!.id) {
+      return res.status(403).json({ error: 'Forbidden: selection session belongs to another user or workspace.' });
+    }
+
+    const rawIds = (req.body as { selectedIds?: unknown } | undefined)?.selectedIds;
+    const selectedSet = new Set(
+      Array.isArray(rawIds) ? rawIds.map((v) => String(v || '').trim()).filter(Boolean) : []
+    );
+    const chosen = selection.candidates.filter((c) => selectedSet.has(c.candidateId));
+    if (chosen.length === 0) {
+      return res.status(400).json({ error: 'Select at least one page or account to activate in MARKA CRM.' });
+    }
+
+    const now = new Date().toISOString();
+    const savedAccounts: SocialAccountRecord[] = [];
+
+    for (const cand of chosen) {
+      if (cand.accountType === 'facebook_page') {
+        const existing = findSocialAccountByProvider('facebook', cand.providerAccountId);
+        const id =
+          existing && existing.tenantId === selection.tenantId
+            ? existing.id
+            : `soc_fb_${crypto
+                .createHash('sha256')
+                .update(`${selection.tenantId}:${cand.providerAccountId}`)
+                .digest('hex')
+                .slice(0, 12)}`;
+        const record: SocialAccountRecord = {
+          id,
+          tenantId: selection.tenantId,
+          platform: 'facebook',
+          providerAccountId: cand.providerAccountId,
+          accountName: cand.accountName,
+          username: cand.username,
+          accountType: 'facebook_page',
+          avatarUrl: cand.avatarUrl,
+          status: 'connected',
+          enabled: true,
+          permissions: cand.permissions,
+          userTokenEnc: cand.userTokenEnc,
+          accessTokenEnc: cand.accessTokenEnc,
+          tokenExpiresAt: cand.tokenExpiresAt,
+          refreshSupported: false,
+          scope: cand.scope,
+          providerIdentifiers: { ...cand.providerIdentifiers },
+          connectedAt: existing?.connectedAt || now,
+          connectedBy: req.auth!.name,
+          lastSyncAt: now,
+          lastError: undefined,
+        };
+        saveSocialAccount(record);
+
+        if (cand.hasManageMetadata) {
+          try {
+            const pageToken = decryptSocialToken(cand.accessTokenEnc);
+            const subscribed = await subscribePageWebhooks(
+              cand.providerAccountId,
+              pageToken,
+              ['messages', 'messaging_postbacks', 'message_deliveries', 'message_reads', 'feed'],
+              fetchFn
+            )
+              .then((r) => Boolean(r.success))
+              .catch((err) => {
+                pushSyncLog({
+                  tenantId: selection.tenantId,
+                  accountId: id,
+                  platform: 'facebook',
+                  action: 'webhook_subscribe',
+                  status: 'failed',
+                  message: err instanceof Error ? err.message : 'Failed to subscribe Page webhook.',
+                });
+                return false;
+              });
+            if (subscribed) {
+              updateSocialAccountTokens(id, {
+                providerIdentifiers: {
+                  ...record.providerIdentifiers,
+                  webhookSubscribed: 'true',
+                  webhookSubscribedAt: new Date().toISOString(),
+                },
+              });
+            }
+          } catch {
+            // Keep connected even if webhook subscribe cannot be confirmed
+          }
+        }
+        savedAccounts.push(findSocialAccountById(id) || record);
+      } else {
+        const existing = findSocialAccountByProviderAndType(
+          selection.tenantId,
+          'instagram',
+          cand.providerAccountId,
+          'instagram_business'
+        );
+        const id = existing
+          ? existing.id
+          : `soc_ig_${crypto
+              .createHash('sha256')
+              .update(`${selection.tenantId}:${cand.providerAccountId}`)
+              .digest('hex')
+              .slice(0, 12)}`;
+        const record: SocialAccountRecord = {
+          id,
+          tenantId: selection.tenantId,
+          platform: 'instagram',
+          providerAccountId: cand.providerAccountId,
+          accountName: cand.accountName,
+          username: cand.username,
+          accountType: 'instagram_business',
+          avatarUrl: cand.avatarUrl,
+          status: 'connected',
+          enabled: true,
+          permissions: cand.permissions,
+          userTokenEnc: cand.userTokenEnc,
+          accessTokenEnc: cand.accessTokenEnc,
+          tokenExpiresAt: cand.tokenExpiresAt,
+          refreshSupported: false,
+          scope: cand.scope,
+          providerIdentifiers: { ...cand.providerIdentifiers },
+          connectedAt: existing?.connectedAt || now,
+          connectedBy: req.auth!.name,
+          lastSyncAt: now,
+          lastError: undefined,
+        };
+        saveSocialAccount(record);
+
+        if (cand.hasManageMetadata && cand.linkedPageId) {
+          try {
+            const pageToken = decryptSocialToken(cand.accessTokenEnc);
+            const subscribed = await subscribePageWebhooks(
+              cand.linkedPageId,
+              pageToken,
+              ['messages', 'messaging_postbacks', 'message_deliveries', 'message_reads'],
+              fetchFn
+            )
+              .then((r) => Boolean(r.success))
+              .catch(() => false);
+            if (subscribed) {
+              updateSocialAccountTokens(id, {
+                providerIdentifiers: {
+                  ...record.providerIdentifiers,
+                  webhookSubscribed: 'true',
+                  webhookSubscribedAt: new Date().toISOString(),
+                },
+              });
+            }
+          } catch {
+            // Keep connected even if webhook subscribe cannot be confirmed
+          }
+        }
+        savedAccounts.push(findSocialAccountById(id) || record);
+      }
+    }
+
+    deletePendingSocialSelection(selection.id);
+
+    pushSyncLog({
+      tenantId: selection.tenantId,
+      platform: selection.platform,
+      action: 'oauth_connect_selected',
+      status: 'ok',
+      message: `Activated ${savedAccounts.length} selected ${PLATFORM_LABELS[selection.platform]} account(s)/page(s) (${selection.candidates.length - savedAccounts.length} unselected ignored).`,
+    });
+    auditLogger(
+      selection.tenantId,
+      req.auth!.name,
+      `Activated ${savedAccounts.length} selected ${PLATFORM_LABELS[selection.platform]} page(s)/account(s)`,
+      'social_account',
+      selection.platform
+    );
+
+    return res.json({
+      connectedCount: savedAccounts.length,
+      accounts: savedAccounts.map(toFreshPublicAccount),
+    });
+  });
 
   // ==================== ACCOUNT MANAGEMENT ====================
 
@@ -1020,7 +1217,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     }
   }
 
-  app.post('/api/v1/social/accounts/:id/refresh', requireAuth, requireSettingsManage, async (req, res) => {
+  app.post('/api/v1/social/accounts/:id/refresh', requireAuth, requireBusinessAdmin, async (req, res) => {
     const account = resolveOwnedAccount(req, res);
     if (!account) return;
     const now = new Date().toISOString();
@@ -1127,7 +1324,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     }
   });
 
-  app.post('/api/v1/social/accounts/:id/sync', requireAuth, requireSettingsManage, async (req, res) => {
+  app.post('/api/v1/social/accounts/:id/sync', requireAuth, requireBusinessAdmin, async (req, res) => {
     const account = resolveOwnedAccount(req, res);
     if (!account) return;
     if (!account.accessTokenEnc || account.status === 'disconnected') {
@@ -1271,7 +1468,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     }
   });
 
-  app.post('/api/v1/social/accounts/:id/webhook-subscribe', requireAuth, requireSettingsManage, async (req, res) => {
+  app.post('/api/v1/social/accounts/:id/webhook-subscribe', requireAuth, requireBusinessAdmin, async (req, res) => {
     const account = resolveOwnedAccount(req, res);
     if (!account) return;
     if (account.platform === 'tiktok') {
@@ -1369,7 +1566,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     res.json({ account: updated ? toPublicSocialAccount(updated) : null, disconnected: true });
   };
 
-  app.patch('/api/v1/social/accounts/:id/toggle', requireAuth, requireSettingsManage, (req, res) => {
+  app.patch('/api/v1/social/accounts/:id/toggle', requireAuth, requireBusinessAdmin, (req, res) => {
     const account = resolveOwnedAccount(req, res);
     if (!account) return;
     const { enabled } = (req.body || {}) as { enabled?: unknown };
@@ -1396,8 +1593,29 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     return res.json({ account: toFreshPublicAccount(updated) });
   });
 
-  app.post('/api/v1/social/accounts/:id/disconnect', requireAuth, requireSettingsManage, handleDisconnect);
-  app.delete('/api/v1/social/accounts/:id', requireAuth, requireSettingsManage, handleDisconnect);
+  app.post('/api/v1/social/accounts/:id/disconnect', requireAuth, requireBusinessAdmin, handleDisconnect);
+
+  app.delete('/api/v1/social/accounts/:id', requireAuth, requireBusinessAdmin, (req, res) => {
+    const account = resolveOwnedAccount(req, res);
+    if (!account) return;
+    deleteSocialAccountRecord(account.id);
+    pushSyncLog({
+      tenantId: account.tenantId,
+      accountId: account.id,
+      platform: account.platform,
+      action: 'remove_account',
+      status: 'ok',
+      message: `Removed ${account.accountName} from MARKA CRM by ${req.auth!.name}.`,
+    });
+    auditLogger(
+      account.tenantId,
+      req.auth!.name,
+      `Removed ${PLATFORM_LABELS[account.platform]} account ${account.accountName}`,
+      'social_account',
+      account.id
+    );
+    res.json({ deleted: true, id: account.id });
+  });
 
   // ==================== MEDIA UPLOAD (SIGNED PUBLIC FETCH FOR PROVIDERS) ====================
 
@@ -1481,7 +1699,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     '/api/v1/social/media/upload',
     express.json({ limit: '38mb' }),
     requireAuth,
-    requireSettingsManage,
+    requireSocialOperations,
     (req, res) => {
       const auth = req.auth!;
       const { fileName, mimeType, dataBase64 } = (req.body || {}) as {
@@ -1621,7 +1839,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     }
   });
 
-  app.patch('/api/v1/social/accounts/:id/posts/:postId', requireAuth, requireSettingsManage, async (req, res) => {
+  app.patch('/api/v1/social/accounts/:id/posts/:postId', requireAuth, requireSocialOperations, async (req, res) => {
     const account = resolveOwnedAccount(req, res);
     if (!account) return;
     if (!account.accessTokenEnc || account.status === 'disconnected') {
@@ -1659,7 +1877,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     }
   });
 
-  app.delete('/api/v1/social/accounts/:id/posts/:postId', requireAuth, requireSettingsManage, async (req, res) => {
+  app.delete('/api/v1/social/accounts/:id/posts/:postId', requireAuth, requireSocialOperations, async (req, res) => {
     const account = resolveOwnedAccount(req, res);
     if (!account) return;
     if (!account.accessTokenEnc || account.status === 'disconnected') {
@@ -1693,11 +1911,14 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     }
   });
 
-  app.post('/api/v1/social/accounts/:id/publish', requireAuth, requireSettingsManage, async (req, res) => {
+  app.post('/api/v1/social/accounts/:id/publish', requireAuth, requireSocialOperations, async (req, res) => {
     const account = resolveOwnedAccount(req, res);
     if (!account) return;
     if (!account.accessTokenEnc || account.status === 'disconnected') {
       return res.status(400).json({ error: 'Account is not connected.' });
+    }
+    if (account.enabled === false) {
+      return res.status(400).json({ error: 'Account is disabled in Social Media Settings. Enable it before publishing.' });
     }
     const { message, caption, imageUrl, videoUrl, link, mode, privacyLevel } = (req.body || {}) as {
       message?: string;
@@ -1985,7 +2206,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     res.json({ posts: listPublishedPosts(req.auth!.tenantId, limit) });
   });
 
-  app.post('/api/v1/social/publish-multi', requireAuth, requireSettingsManage, async (req, res) => {
+  app.post('/api/v1/social/publish-multi', requireAuth, requireSocialOperations, async (req, res) => {
     const auth = req.auth!;
     const { accountIds, message, caption, imageUrl, videoUrl, link, mode, privacyLevel } = (req.body || {}) as {
       accountIds?: string[];
@@ -2047,8 +2268,11 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         });
         continue;
       }
-      if (!target.accessTokenEnc || target.status !== 'connected') {
-        const msg = 'Account is disconnected or needs re-authentication.';
+      if (!target.accessTokenEnc || target.status !== 'connected' || target.enabled === false) {
+        const msg =
+          target.enabled === false
+            ? 'Account is disabled in Social Media Settings. Enable it before publishing.'
+            : 'Account is disconnected or needs re-authentication.';
         recordPublishedPost({
           tenantId: target.tenantId,
           accountId: target.id,
@@ -2609,7 +2833,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     });
   });
 
-  app.post('/api/v1/social/content', requireAuth, requireSettingsManage, async (req, res) => {
+  app.post('/api/v1/social/content', requireAuth, requireSocialOperations, async (req, res) => {
     const auth = req.auth!;
     const body = (req.body || {}) as {
       action?: 'draft' | 'schedule' | 'publish_now';
@@ -2682,7 +2906,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     return res.status(201).json({ item });
   });
 
-  app.patch('/api/v1/social/content/:id', requireAuth, requireSettingsManage, (req, res) => {
+  app.patch('/api/v1/social/content/:id', requireAuth, requireSocialOperations, (req, res) => {
     const item = findContentItemById(String(req.params.id || ''));
     if (!item || item.tenantId !== req.auth!.tenantId) {
       return res.status(404).json({ error: 'Content item not found.' });
@@ -2757,7 +2981,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     return res.json({ item });
   });
 
-  app.delete('/api/v1/social/content/:id', requireAuth, requireSettingsManage, (req, res) => {
+  app.delete('/api/v1/social/content/:id', requireAuth, requireSocialOperations, (req, res) => {
     const item = findContentItemById(String(req.params.id || ''));
     if (!item || item.tenantId !== req.auth!.tenantId) {
       return res.status(404).json({ error: 'Content item not found.' });
@@ -2769,7 +2993,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     return res.json({ deleted: true, id: item.id });
   });
 
-  app.post('/api/v1/social/content/:id/publish-now', requireAuth, requireSettingsManage, async (req, res) => {
+  app.post('/api/v1/social/content/:id/publish-now', requireAuth, requireSocialOperations, async (req, res) => {
     const item = findContentItemById(String(req.params.id || ''));
     if (!item || item.tenantId !== req.auth!.tenantId) {
       return res.status(404).json({ error: 'Content item not found.' });
@@ -2781,7 +3005,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     return res.status(completed?.status === 'failed' ? 400 : 200).json({ item: completed || item });
   });
 
-  app.post('/api/v1/social/content/:id/retry', requireAuth, requireSettingsManage, async (req, res) => {
+  app.post('/api/v1/social/content/:id/retry', requireAuth, requireSocialOperations, async (req, res) => {
     const item = findContentItemById(String(req.params.id || ''));
     if (!item || item.tenantId !== req.auth!.tenantId) {
       return res.status(404).json({ error: 'Content item not found.' });
@@ -2927,7 +3151,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     }
   });
 
-  app.post('/api/v1/social/accounts/:id/comments/:commentId/reply', requireAuth, requireSettingsManage, async (req, res) => {
+  app.post('/api/v1/social/accounts/:id/comments/:commentId/reply', requireAuth, requireSocialOperations, async (req, res) => {
     const account = resolveOwnedAccount(req, res);
     if (!account) return;
     if (account.platform === 'tiktok') {
@@ -3672,10 +3896,24 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         }
         const matchedAccount =
           (convPlatform === ident.platform && conv.providerAccountId
-            ? accounts.find((a) => a.id === conv.providerAccountId && a.platform === ident.platform && a.status === 'connected')
+            ? accounts.find(
+                (a) =>
+                  a.id === conv.providerAccountId &&
+                  a.platform === ident.platform &&
+                  a.status === 'connected' &&
+                  a.enabled !== false
+              )
             : undefined) ||
-          accounts.find((a) => a.id === ident.sourceAccountId && a.platform === ident.platform && a.status === 'connected') ||
-          accounts.find((a) => a.platform === ident.platform && a.status === 'connected');
+          accounts.find(
+            (a) =>
+              a.id === ident.sourceAccountId &&
+              a.platform === ident.platform &&
+              a.status === 'connected' &&
+              a.enabled !== false
+          ) ||
+          accounts.find(
+            (a) => a.platform === ident.platform && a.status === 'connected' && a.enabled !== false
+          );
         channels.push({
           platform: ident.platform,
           label: PLATFORM_LABELS[ident.platform],
@@ -3759,10 +3997,17 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
           ? findSocialAccountById(conv.providerAccountId)
           : undefined) ||
         findSocialAccountById(ident.sourceAccountId || '') ||
-        listSocialAccounts(tenantId).find((a) => a.platform === normPlatform && a.status === 'connected');
+        listSocialAccounts(tenantId).find(
+          (a) => a.platform === normPlatform && a.status === 'connected' && a.enabled !== false
+        );
 
     if (!account || account.tenantId !== tenantId || account.platform !== normPlatform) {
       return res.status(404).json({ error: `Connected ${PLATFORM_LABELS[normPlatform]} account not found.` });
+    }
+    if (account.enabled === false) {
+      return res.status(400).json({
+        error: `${PLATFORM_LABELS[normPlatform]} account is disabled in Social Media Settings.`,
+      });
     }
     if (account.status !== 'connected' || !account.accessTokenEnc) {
       return res.status(400).json({

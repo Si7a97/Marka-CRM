@@ -26,7 +26,6 @@ import type {
   Pipeline,
   Snippet,
   StoreMigrationRecord,
-  SubOwner,
   Tag,
   Task,
   TeamUser,
@@ -105,7 +104,6 @@ function mapAuthUserRow(u: typeof schema.authUsers.$inferSelect): AuthUserRecord
     tenantId: u.tenantId,
     allowedTenantIds: (u.allowedTenantIdsJson || []) as string[],
     platformScope: u.platformScope as AuthUserRecord['platformScope'],
-    ...(u.subOwnerId ? { subOwnerId: u.subOwnerId } : {}),
     ...(u.teamUserId ? { teamUserId: u.teamUserId } : {}),
     ...(u.avatarUrl ? { avatarUrl: u.avatarUrl } : {}),
     status: u.status as AuthUserRecord['status'],
@@ -147,7 +145,6 @@ function authUserFingerprint(u: AuthUserRecord): string {
     tenantId: u.tenantId,
     allowedTenantIds: u.allowedTenantIds || [],
     platformScope: u.platformScope,
-    subOwnerId: u.subOwnerId ?? null,
     teamUserId: u.teamUserId ?? null,
     avatarUrl: u.avatarUrl ?? null,
     status: u.status,
@@ -489,7 +486,6 @@ export async function loadAppStoreFromPostgres(): Promise<AppStoreData | null> {
       tenantRows,
       ownerProfileRows,
       bootstrapRows,
-      subOwnerRows,
       accountAdminRows,
       authUserRows,
       authIdentityRows,
@@ -523,7 +519,6 @@ export async function loadAppStoreFromPostgres(): Promise<AppStoreData | null> {
       db.select().from(schema.tenants),
       db.select().from(schema.ownerProfile),
       db.select().from(schema.authBootstrap),
-      db.select().from(schema.subOwners),
       db.select().from(schema.accountAdmins),
       db.select().from(schema.authUsers),
       db.select().from(schema.authIdentities),
@@ -622,8 +617,6 @@ export async function loadAppStoreFromPostgres(): Promise<AppStoreData | null> {
           ...(t.aiActionLimit !== null ? { aiActionLimit: t.aiActionLimit as Tenant['aiActionLimit'] } : {}),
           timezone: t.timezone,
           currency: t.currency,
-          ...(t.parentType ? { parentType: t.parentType as Tenant['parentType'] } : {}),
-          ...(t.subOwnerId ? { subOwnerId: t.subOwnerId } : {}),
           ...(t.logoUrl ? { logoUrl: t.logoUrl } : {}),
           ...(t.description ? { description: t.description } : {}),
           ...(t.contactEmail ? { contactEmail: t.contactEmail } : {}),
@@ -635,23 +628,6 @@ export async function loadAppStoreFromPostgres(): Promise<AppStoreData | null> {
       ),
       ...(ownerProfile ? { ownerProfile } : {}),
       ...(authBootstrap ? { authBootstrap } : {}),
-      subOwners: subOwnerRows.map(
-        (s): SubOwner => ({
-          id: s.id,
-          name: s.name,
-          email: s.email,
-          phone: s.phone,
-          companyName: s.companyName,
-          status: s.status as SubOwner['status'],
-          plan: s.plan as SubOwner['plan'],
-          maxBusinesses: s.maxBusinesses,
-          monthlyPriceUsd: s.monthlyPriceUsd,
-          billingCycle: s.billingCycle as SubOwner['billingCycle'],
-          renewalDate: s.renewalDate,
-          permissions: s.permissionsJson as SubOwner['permissions'],
-          createdAt: s.createdAt,
-        })
-      ),
       accountAdmins: accountAdminRows.map(
         (a): AccountAdmin => ({
           id: a.id,
@@ -1151,8 +1127,8 @@ export async function saveAppStoreToPostgres(store: AppStoreData): Promise<void>
             aiActionLimit: t.aiActionLimit ?? null,
             timezone: t.timezone,
             currency: t.currency,
-            parentType: t.parentType ?? null,
-            subOwnerId: t.subOwnerId ?? null,
+            parentType: 'owner',
+            subOwnerId: null,
             logoUrl: t.logoUrl ?? null,
             description: t.description ?? null,
             contactEmail: t.contactEmail ?? null,
@@ -1172,8 +1148,8 @@ export async function saveAppStoreToPostgres(store: AppStoreData): Promise<void>
               aiActionLimit: t.aiActionLimit ?? null,
               timezone: t.timezone,
               currency: t.currency,
-              parentType: t.parentType ?? null,
-              subOwnerId: t.subOwnerId ?? null,
+              parentType: 'owner',
+              subOwnerId: null,
               logoUrl: t.logoUrl ?? null,
               description: t.description ?? null,
               contactEmail: t.contactEmail ?? null,
@@ -1233,49 +1209,7 @@ export async function saveAppStoreToPostgres(store: AppStoreData): Promise<void>
           });
       }
 
-      // 3. Sub-Owners & Account Admins
-      const subOwnersList = store.subOwners || [];
-      for (const s of subOwnersList) {
-        await tx
-          .insert(schema.subOwners)
-          .values({
-            id: s.id,
-            name: s.name,
-            email: s.email,
-            phone: s.phone,
-            companyName: s.companyName,
-            status: s.status,
-            plan: s.plan,
-            maxBusinesses: s.maxBusinesses,
-            monthlyPriceUsd: s.monthlyPriceUsd,
-            billingCycle: s.billingCycle,
-            renewalDate: s.renewalDate,
-            permissionsJson: s.permissions,
-            createdAt: s.createdAt,
-          })
-          .onConflictDoUpdate({
-            target: schema.subOwners.id,
-            set: {
-              name: s.name,
-              email: s.email,
-              phone: s.phone,
-              companyName: s.companyName,
-              status: s.status,
-              plan: s.plan,
-              maxBusinesses: s.maxBusinesses,
-              monthlyPriceUsd: s.monthlyPriceUsd,
-              billingCycle: s.billingCycle,
-              renewalDate: s.renewalDate,
-              permissionsJson: s.permissions,
-            },
-          });
-      }
-      if (subOwnersList.length > 0) {
-        await tx.delete(schema.subOwners).where(notInArray(schema.subOwners.id, subOwnersList.map((x) => x.id)));
-      } else {
-        await tx.delete(schema.subOwners);
-      }
-
+      // 3. Account Admins
       const accountAdminsList = store.accountAdmins || [];
       for (const a of accountAdminsList) {
         await tx
@@ -1344,7 +1278,7 @@ export async function saveAppStoreToPostgres(store: AppStoreData): Promise<void>
             tenantId: u.tenantId,
             allowedTenantIdsJson: u.allowedTenantIds || [],
             platformScope: u.platformScope,
-            subOwnerId: u.subOwnerId ?? null,
+            subOwnerId: null,
             teamUserId: u.teamUserId ?? null,
             avatarUrl: u.avatarUrl ?? null,
             status: u.status,
@@ -1369,7 +1303,7 @@ export async function saveAppStoreToPostgres(store: AppStoreData): Promise<void>
               tenantId: u.tenantId,
               allowedTenantIdsJson: u.allowedTenantIds || [],
               platformScope: u.platformScope,
-              subOwnerId: u.subOwnerId ?? null,
+              subOwnerId: null,
               teamUserId: u.teamUserId ?? null,
               avatarUrl: u.avatarUrl ?? null,
               status: u.status,

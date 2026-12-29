@@ -58,6 +58,25 @@ export interface ExtendedSocialOverview extends SocialOverviewPayload {
   instagramLoginWebhookConfigured?: boolean;
 }
 
+export interface SocialOAuthCandidate {
+  candidateId: string;
+  providerAccountId: string;
+  accountName: string;
+  username?: string;
+  accountType: string;
+  avatarUrl?: string;
+  alreadyConnected: boolean;
+  existingEnabled?: boolean;
+  linkedPageName?: string;
+}
+
+export interface SocialOAuthSelectionPayload {
+  selectionId: string;
+  platform: SocialPlatform;
+  flow: SocialOAuthFlow;
+  candidates: SocialOAuthCandidate[];
+}
+
 export interface MultiPublishResultItem {
   accountId: string;
   accountName: string;
@@ -124,6 +143,15 @@ export const socialApi = {
       { method: 'POST' }
     ),
 
+  getOAuthSelection: (selectionId: string) =>
+    socialRequest<SocialOAuthSelectionPayload>(`/social/oauth/selection/${encodeURIComponent(selectionId)}`),
+
+  confirmOAuthSelection: (selectionId: string, selectedIds: string[]) =>
+    socialRequest<{ connectedCount: number; accounts: SocialAccountPublic[] }>(
+      `/social/oauth/selection/${encodeURIComponent(selectionId)}/confirm`,
+      { method: 'POST', body: JSON.stringify({ selectedIds }) }
+    ),
+
   getAccounts: () => socialRequest<{ accounts: SocialAccountPublic[] }>('/social/accounts'),
 
   refreshAccount: (id: string) =>
@@ -147,6 +175,11 @@ export const socialApi = {
       `/social/accounts/${encodeURIComponent(id)}/disconnect`,
       { method: 'POST' }
     ),
+
+  removeAccount: (id: string) =>
+    socialRequest<{ deleted: boolean; id: string }>(`/social/accounts/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
 
   subscribeAccountWebhooks: (id: string) =>
     socialRequest<{ account: SocialAccountPublic; subscribed: boolean }>(

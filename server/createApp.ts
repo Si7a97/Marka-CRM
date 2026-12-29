@@ -199,6 +199,7 @@ import {
   getTeamUserEffectiveRank,
   hashPassword,
   hasPermission,
+  isBusinessAdminAuth,
   toPublicAuthUser,
   validatePasswordStrength,
   verifyPassword,
@@ -221,7 +222,15 @@ import {
   type EmailMessage,
   type SmsMessage,
 } from './authDelivery.ts';
-import type { VerifiedGoogleIdentity } from './googleIdentity.ts';
+import { isGoogleAuthConfigured, type VerifiedGoogleIdentity } from './googleIdentity.ts';
+import {
+  createTenantArchive,
+  deleteTenantArchive,
+  listTenantArchives,
+  loadTenantArchivePayload,
+  purgeTenantFromStore,
+  sanitizeArchiveFilename,
+} from './tenantArchive.ts';
 import type {
   AIAgent,
   AIProviderConfig,
@@ -244,8 +253,6 @@ import type {
   OwnerProfileRecord,
   RoleName,
   Snippet,
-  SubOwner,
-  SubOwnerPlan,
   Tag,
   TeamUser,
   Tenant,
@@ -260,11 +267,7 @@ import {
   countWords,
   getPlanActionLimit,
 } from '../src/lib/aiCatalog.ts';
-import {
-  DEFAULT_SUB_OWNER_PERMISSIONS,
-  SUB_OWNER_PLANS,
-  isValidLogoUrl,
-} from '../src/lib/hierarchyCatalog.ts';
+import { isValidLogoUrl } from '../src/lib/hierarchyCatalog.ts';
 
 export interface CreateAppDeps {
   getStore?: () => AppStoreData;
@@ -907,7 +910,6 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
 
   function ensureHierarchyData(): {
     ownerProfile: OwnerProfileRecord;
-    subOwners: SubOwner[];
     accountAdmins: AccountAdmin[];
   } {
     const store = storeGetter();
@@ -925,27 +927,14 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       dirty = true;
     }
 
-    if (!Array.isArray(store.subOwners)) {
-      store.subOwners = [];
-      dirty = true;
-    }
-
     if (!Array.isArray(store.accountAdmins)) {
       store.accountAdmins = [];
       dirty = true;
     }
 
-    for (const t of store.tenants) {
-      if (!t.parentType) {
-        t.parentType = 'owner';
-        dirty = true;
-      }
-    }
-
     if (dirty) storeSaver();
     return {
       ownerProfile: store.ownerProfile,
-      subOwners: store.subOwners,
       accountAdmins: store.accountAdmins,
     };
   }
@@ -2555,6 +2544,251 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     }
   });
 
+  app.post('/api/v1/auth/identify-email', async (req, res) => {
+    if (authService.needsInitialSetup()) {
+      return res.status(409).json({
+        error: 'Initial owner setup has not been completed yet.',
+        needsSetup: true,
+      });
+    }
+    const { email } = (req.body || {}) as { email?: string };
+    const emailNorm = (email || '').trim().toLowerCase();
+    if (!emailNorm || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailNorm)) {
+      return res.status(400).json({ error: 'Please enter a valid email address.' });
+    }
+
+    const ip = getClientIp(req);
+    const rlKeys = [`identify:ip:${ip}`, `identify:email:${emailNorm}`];
+    const rateCheck = rateLimiter.checkKeys(rlKeys);
+    if (!rateCheck.allowed) {
+      logSecurityEvent('auth.identify_throttled', { ip, retryAfterMs: rateCheck.retryAfterMs });
+      return sendRateLimited(res, rateCheck.retryAfterMs);
+    }
+
+    if (!deps.getStore && isUsingPostgres()) {
+      try {
+        const freshUser = await loadAuthUserByEmailFromPostgres(emailNorm);
+        const store = storeGetter();
+        const { authUsers } = authService.ensureCollections(store);
+        if (freshUser) {
+          const existingIdx = authUsers.findIndex((u) => u.id === freshUser.id);
+          if (existingIdx >= 0) {
+            authUsers[existingIdx] = freshUser;
+          } else {
+            authUsers.push(freshUser);
+          }
+          markAuthUserHashFromPostgres(freshUser);
+        } else {
+          store.authUsers = authUsers.filter((u) => u.email.trim().toLowerCase() !== emailNorm);
+        }
+      } catch (err) {
+        logSecurityEvent('auth.identify_db_refresh_failed', {
+          ip,
+          error: err instanceof Error ? err.message : 'database_error',
+        });
+        return res.status(503).json({
+          error: 'Authentication database is temporarily unavailable. Please try again.',
+        });
+      }
+    }
+
+    const store = storeGetter();
+    const matched = (store.authUsers || []).find(
+      (u) => u.email.trim().toLowerCase() === emailNorm
+    );
+
+    if (!matched) {
+      rateLimiter.recordFailure(rlKeys);
+      logSecurityEvent('auth.identify_not_found', { ip });
+      return res.json({ status: 'not_found' });
+    }
+
+    if (matched.status === 'disabled') {
+      return res.json({
+        status: 'disabled',
+        error: 'This account has been disabled by your administrator.',
+      });
+    }
+
+    const googleEnabled = isGoogleAuthConfigured();
+    const hasPassword = Boolean(
+      matched.passwordHash &&
+        matched.passwordSalt &&
+        matched.passwordSet !== false
+    );
+
+    if (!hasPassword) {
+      return res.json({
+        status: 'needs_password_setup',
+        email: matched.email,
+        name: matched.name,
+        googleEnabled,
+      });
+    }
+
+    return res.json({
+      status: 'has_password',
+      email: matched.email,
+      name: matched.name,
+      googleEnabled,
+    });
+  });
+
+  app.post('/api/v1/auth/first-login-password', async (req, res) => {
+    if (authService.needsInitialSetup()) {
+      return res.status(409).json({
+        error: 'Initial owner setup has not been completed yet.',
+        needsSetup: true,
+      });
+    }
+    const { email, password, confirmPassword, rememberMe, tenantId } = (req.body || {}) as {
+      email?: string;
+      password?: string;
+      confirmPassword?: string;
+      rememberMe?: boolean;
+      tenantId?: string;
+    };
+    const emailNorm = (email || '').trim().toLowerCase();
+    if (!emailNorm || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailNorm)) {
+      return res.status(400).json({ error: 'Please enter a valid email address.' });
+    }
+    if (!password || !confirmPassword) {
+      return res.status(400).json({ error: 'New password and confirmation are required.' });
+    }
+    if (password !== confirmPassword) {
+      return res.status(400).json({ error: 'Passwords do not match.' });
+    }
+    const pwErr = validatePasswordStrength(password);
+    if (pwErr) {
+      return res.status(400).json({ error: pwErr });
+    }
+
+    const ip = getClientIp(req);
+    const rlKeys = [`first_pw:ip:${ip}`, `first_pw:email:${emailNorm}`];
+    const rateCheck = rateLimiter.checkKeys(rlKeys);
+    if (!rateCheck.allowed) {
+      logSecurityEvent('auth.first_password_throttled', { ip, retryAfterMs: rateCheck.retryAfterMs });
+      return sendRateLimited(res, rateCheck.retryAfterMs);
+    }
+
+    if (!deps.getStore && isUsingPostgres()) {
+      try {
+        const freshUser = await loadAuthUserByEmailFromPostgres(emailNorm);
+        const store = storeGetter();
+        const { authUsers } = authService.ensureCollections(store);
+        if (freshUser) {
+          const existingIdx = authUsers.findIndex((u) => u.id === freshUser.id);
+          if (existingIdx >= 0) {
+            authUsers[existingIdx] = freshUser;
+          } else {
+            authUsers.push(freshUser);
+          }
+          markAuthUserHashFromPostgres(freshUser);
+        }
+      } catch (err) {
+        logSecurityEvent('auth.first_password_db_refresh_failed', {
+          ip,
+          error: err instanceof Error ? err.message : 'database_error',
+        });
+        return res.status(503).json({
+          error: 'Authentication database is temporarily unavailable. Please try again.',
+        });
+      }
+    }
+
+    const store = storeGetter();
+    const user = (store.authUsers || []).find(
+      (u) => u.email.trim().toLowerCase() === emailNorm
+    );
+    if (!user) {
+      rateLimiter.recordFailure(rlKeys);
+      return res.status(404).json({ error: 'Invalid email address.' });
+    }
+    if (user.status === 'disabled') {
+      return res.status(403).json({ error: 'This account has been disabled by your administrator.' });
+    }
+
+    const alreadyHasPassword = Boolean(
+      user.passwordHash && user.passwordSalt && user.passwordSet !== false
+    );
+    if (alreadyHasPassword) {
+      rateLimiter.recordFailure(rlKeys);
+      return res.status(409).json({
+        error: 'A password is already configured for this account. Please sign in normally.',
+      });
+    }
+
+    const { passwordHash, passwordSalt } = hashPassword(password);
+    const nowIso = new Date().toISOString();
+    user.passwordHash = passwordHash;
+    user.passwordSalt = passwordSalt;
+    user.passwordSet = true;
+    user.status = 'active';
+    user.activatedAt = user.activatedAt || nowIso;
+    user.lastLoginAt = nowIso;
+    user.updatedAt = nowIso;
+
+    // Activate matching team user row if present
+    const teamUser = (store.users || []).find(
+      (tu) => (user.teamUserId && tu.id === user.teamUserId) || tu.email.trim().toLowerCase() === emailNorm
+    );
+    if (teamUser) {
+      teamUser.status = 'active';
+    }
+
+    // Mark any pending invitations for this user as accepted
+    if (Array.isArray(store.userInvitations)) {
+      for (const inv of store.userInvitations) {
+        if (inv.userId === user.id && inv.status === 'pending') {
+          inv.status = 'accepted';
+          inv.acceptedAt = nowIso;
+        }
+      }
+    }
+
+    // Record password auth identity if missing
+    if (!Array.isArray(store.authIdentities)) store.authIdentities = [];
+    const hasPwIdentity = store.authIdentities.some(
+      (i) => i.userId === user.id && i.provider === 'password'
+    );
+    if (!hasPwIdentity) {
+      store.authIdentities.push({
+        id: `ident_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+        userId: user.id,
+        provider: 'password',
+        providerSubject: emailNorm,
+        providerEmail: emailNorm,
+        emailVerified: true,
+        linkedAt: nowIso,
+        lastUsedAt: nowIso,
+      });
+    }
+
+    try {
+      const ttlMs = rememberMe ? REMEMBER_ME_SESSION_TTL_MS : STANDARD_SESSION_TTL_MS;
+      const { token, auth } = authService.createSessionForUser(user, tenantId, { ttlMs });
+      rateLimiter.recordSuccess(rlKeys);
+      const tenant = store.tenants.find((t) => t.id === auth.tenantId)!;
+      auditLogger(auth.tenantId, auth.name, 'Completed first-time password setup & signed in', 'auth_user', user.id);
+      storeSaver();
+      if (!deps.getStore && isUsingPostgres()) {
+        await flushStore();
+      }
+      setSessionCookie(req, res, token, ttlMs);
+      return res.json({
+        token,
+        user: auth,
+        tenant: {
+          ...tenant,
+          aiActionLimit: getPlanActionLimit(tenant.plan, tenant.aiActionLimit),
+        },
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to complete sign-in.';
+      return res.status(400).json({ error: msg });
+    }
+  });
+
   app.post('/api/v1/auth/login', async (req, res) => {
     if (authService.needsInitialSetup()) {
       return res.status(409).json({
@@ -3384,10 +3618,153 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     res.json({ tenants: visible });
   });
 
+  // ==================== TENANT ARCHIVES & OWNER-ONLY DELETION ====================
+
+  const requireRootOwner = (req: express.Request, res: express.Response, next: express.NextFunction) => {
+    const auth = req.auth;
+    if (!auth || auth.platformScope !== 'platform' || auth.actorRole !== 'owner') {
+      return res.status(403).json({
+        error: 'Only the Root Owner can archive or delete business profiles.',
+      });
+    }
+    return next();
+  };
+
+  app.get('/api/v1/tenants/archives', requireAuth, requireRootOwner, async (_req, res) => {
+    try {
+      const usePg = !deps.getStore && isUsingPostgres();
+      const archives = await listTenantArchives(usePg);
+      return res.json({ archives });
+    } catch (err) {
+      console.error('[TenantArchive] List failed:', err);
+      return res.status(500).json({ error: 'Unable to load saved business archives.' });
+    }
+  });
+
+  app.get('/api/v1/tenants/archives/:archiveId/download', requireAuth, requireRootOwner, async (req, res) => {
+    try {
+      const archiveId = String(req.params.archiveId || '').trim();
+      const usePg = !deps.getStore && isUsingPostgres();
+      const loaded = await loadTenantArchivePayload(archiveId, usePg);
+      if (!loaded) {
+        return res.status(404).json({ error: 'Business archive not found.' });
+      }
+      const fileName = sanitizeArchiveFilename(loaded.metadata.tenantSlug, loaded.metadata.createdAt);
+      const serialized = JSON.stringify(loaded.payload, null, 2);
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'no-store');
+      return res.status(200).send(serialized);
+    } catch (err) {
+      console.error('[TenantArchive] Download failed:', err);
+      return res.status(500).json({ error: 'Unable to download business archive.' });
+    }
+  });
+
+  app.delete('/api/v1/tenants/archives/:archiveId', requireAuth, requireRootOwner, async (req, res) => {
+    try {
+      const archiveId = String(req.params.archiveId || '').trim();
+      const usePg = !deps.getStore && isUsingPostgres();
+      const deleted = await deleteTenantArchive(archiveId, usePg);
+      if (!deleted) {
+        return res.status(404).json({ error: 'Business archive not found.' });
+      }
+      return res.json({ ok: true, id: archiveId });
+    } catch (err) {
+      console.error('[TenantArchive] Delete archive failed:', err);
+      return res.status(500).json({ error: 'Unable to delete business archive.' });
+    }
+  });
+
+  app.post('/api/v1/tenants/:id/archive', requireAuth, requireRootOwner, async (req, res) => {
+    try {
+      const auth = req.auth!;
+      const targetId = String(req.params.id || '').trim();
+      const store = storeGetter();
+      const target = store.tenants.find((t) => t.id === targetId);
+      if (!target) {
+        return res.status(404).json({ error: 'Business profile not found.' });
+      }
+      const usePg = !deps.getStore && isUsingPostgres();
+      const archive = await createTenantArchive(store, targetId, {
+        reason: 'manual',
+        createdByUserId: auth.id,
+        createdByName: auth.name,
+        usePg,
+      });
+      auditLogger(targetId, auth.name, `Archived business profile data (${target.name})`, 'tenant_archive', archive.id);
+      storeSaver();
+      if (usePg) {
+        await flushStore();
+      }
+      return res.status(201).json({ archive });
+    } catch (err) {
+      console.error('[TenantArchive] Create failed:', err);
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to archive business profile.' });
+    }
+  });
+
+  app.delete('/api/v1/tenants/:id', requireAuth, requireRootOwner, async (req, res) => {
+    try {
+      const auth = req.auth!;
+      const targetId = String(req.params.id || '').trim();
+      const store = storeGetter();
+      const target = store.tenants.find((t) => t.id === targetId);
+      if (!target) {
+        return res.status(404).json({ error: 'Business profile not found.' });
+      }
+      if (store.tenants.length <= 1) {
+        return res.status(400).json({ error: 'Cannot delete the last remaining business profile.' });
+      }
+
+      const rawArchiveFlag = (req.body as { archiveBeforeDelete?: boolean } | undefined)?.archiveBeforeDelete;
+      const archiveBeforeDelete = rawArchiveFlag !== false;
+      const usePg = !deps.getStore && isUsingPostgres();
+
+      let archive = null;
+      if (archiveBeforeDelete) {
+        archive = await createTenantArchive(store, targetId, {
+          reason: 'pre_delete',
+          createdByUserId: auth.id,
+          createdByName: auth.name,
+          usePg,
+        });
+      }
+
+      const purged = purgeTenantFromStore(store, targetId);
+      auditLogger(
+        purged.nextActiveTenantId,
+        auth.name,
+        `Deleted business profile "${purged.removedTenant.name}"${archive ? ` (archived as ${archive.id})` : ''}`,
+        'tenant',
+        targetId
+      );
+      storeSaver();
+      if (usePg) {
+        await flushStore();
+      }
+
+      return res.json({
+        deleted: true,
+        id: targetId,
+        deletedName: purged.removedTenant.name,
+        nextTenantId: purged.nextActiveTenantId,
+        archive,
+        removedUsers: purged.removedUsers,
+        removedAuthUsers: purged.removedAuthUsers,
+        removedSocialRecords: purged.removedSocialRecords,
+      });
+    } catch (err) {
+      console.error('[TenantArchive] Delete business failed:', err);
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to delete business profile.' });
+    }
+  });
+
   app.post('/api/v1/tenants', requireAuth, requirePermission('settings:manage'), (req, res) => {
     const auth = req.auth!;
-    if (auth.platformScope === 'tenant') {
-      return res.status(403).json({ error: 'Tenant-scoped users cannot create new company workspaces.' });
+    if (auth.platformScope !== 'platform') {
+      return res.status(403).json({ error: 'Only the platform Owner or Owner Admin can create new company workspaces.' });
     }
     const store = storeGetter();
     ensureHierarchyData();
@@ -3397,8 +3774,6 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       industry,
       plan,
       currency,
-      parentType,
-      subOwnerId,
       logoUrl,
       description,
       contactEmail,
@@ -3412,38 +3787,6 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     }
     if (!isValidLogoUrl(logoUrl)) {
       return res.status(400).json({ error: 'Invalid logo URL. Use https://, http://, or a PNG/JPG/WebP image upload.' });
-    }
-
-    // Enforce sub-owner ownership server-side (cannot create under another sub-owner or Owner)
-    const resolvedParentType: 'owner' | 'sub_owner' =
-      auth.platformScope === 'sub_owner'
-        ? 'sub_owner'
-        : parentType === 'sub_owner' && subOwnerId
-          ? 'sub_owner'
-          : 'owner';
-
-    const resolvedSubOwnerId =
-      auth.platformScope === 'sub_owner'
-        ? auth.subOwnerId
-        : resolvedParentType === 'sub_owner'
-          ? subOwnerId
-          : undefined;
-
-    if (resolvedParentType === 'sub_owner' && resolvedSubOwnerId) {
-      const sub = (store.subOwners || []).find((s) => s.id === resolvedSubOwnerId);
-      if (!sub) return res.status(404).json({ error: 'Parent sub-owner not found.' });
-      if (sub.status === 'suspended') {
-        return res.status(403).json({ error: 'This sub-owner subscription is suspended.' });
-      }
-      if (auth.platformScope === 'sub_owner' && !sub.permissions.canCreateBusiness) {
-        return res.status(403).json({ error: 'Sub-owner does not have permission to create businesses.' });
-      }
-      const existingCount = store.tenants.filter((t) => t.subOwnerId === sub.id).length;
-      if (existingCount >= sub.maxBusinesses) {
-        return res.status(400).json({
-          error: `Sub-owner reached subscription quota (${sub.maxBusinesses} businesses). Upgrade plan to add more.`,
-        });
-      }
     }
 
     const id = `t_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
@@ -3463,8 +3806,6 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       aiActionLimit: getPlanActionLimit(resolvedPlan, aiActionLimit),
       timezone: 'Africa/Cairo',
       currency: currency || 'USD',
-      parentType: resolvedParentType,
-      subOwnerId: resolvedSubOwnerId,
       logoUrl: logoUrl?.trim() || undefined,
       description: description?.trim() || undefined,
       contactEmail: contactEmail?.trim() || undefined,
@@ -3523,26 +3864,39 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     res.status(201).json({ tenant });
   });
 
-  app.patch('/api/v1/tenants/current', requireAuth, requirePermission('settings:manage'), (req, res) => {
+  app.patch('/api/v1/tenants/current', requireAuth, (req, res) => {
     const auth = req.auth!;
+    if (!isBusinessAdminAuth(auth)) {
+      return res.status(403).json({
+        error: 'Forbidden: only the Business Admin can add or edit business profile data.',
+      });
+    }
     const tenantId = auth.tenantId;
     const store = storeGetter();
     const tenant = store.tenants.find((t) => t.id === tenantId);
     if (!tenant) return res.status(404).json({ error: 'Tenant not found.' });
-    const { name, industry, timezone, currency, plan, aiActionLimit } = req.body as Partial<Tenant>;
-    if (name?.trim()) tenant.name = name.trim();
-    if (industry?.trim()) tenant.industry = industry.trim();
-    if (timezone?.trim()) tenant.timezone = timezone.trim();
-    if (currency?.trim()) tenant.currency = currency.trim();
-    if (plan?.trim() && auth.platformScope !== 'tenant') {
-      tenant.plan = plan.trim();
-      tenant.aiActionLimit = getPlanActionLimit(tenant.plan, aiActionLimit);
-    } else if ((aiActionLimit === 5 || aiActionLimit === 10 || aiActionLimit === 20) && auth.platformScope !== 'tenant') {
-      tenant.aiActionLimit = aiActionLimit;
+    const body = req.body as Partial<Tenant>;
+    if (body.logoUrl !== undefined && !isValidLogoUrl(body.logoUrl)) {
+      return res.status(400).json({ error: 'Invalid logo URL. Use https://, http://, or a PNG/JPG/WebP image.' });
     }
+    if (body.name?.trim()) tenant.name = body.name.trim();
+    if (body.industry?.trim()) tenant.industry = body.industry.trim();
+    if (body.timezone?.trim()) tenant.timezone = body.timezone.trim();
+    if (body.currency?.trim()) tenant.currency = body.currency.trim();
+    if (body.logoUrl !== undefined) tenant.logoUrl = body.logoUrl.trim() || undefined;
+    if (body.description !== undefined) tenant.description = body.description.trim() || undefined;
+    if (body.contactEmail !== undefined) tenant.contactEmail = body.contactEmail.trim() || undefined;
+    if (body.contactPhone !== undefined) tenant.contactPhone = body.contactPhone.trim() || undefined;
+    if (body.website !== undefined) tenant.website = body.website.trim() || undefined;
+    if (body.address !== undefined) tenant.address = body.address.trim() || undefined;
     auditLogger(tenantId, auth.name, 'Updated company profile', 'tenant', tenantId);
     storeSaver();
-    res.json({ tenant });
+    res.json({
+      tenant: {
+        ...tenant,
+        aiActionLimit: getPlanActionLimit(tenant.plan, tenant.aiActionLimit),
+      },
+    });
   });
 
   app.patch('/api/v1/tenants/:id/plan', requireAuth, requirePermission('settings:manage'), (req, res) => {
@@ -3550,8 +3904,8 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     if (!authService.canAccessTenant(auth, req.params.id)) {
       return res.status(403).json({ error: 'Forbidden: cannot modify plan for another company workspace.' });
     }
-    if (auth.platformScope === 'tenant') {
-      return res.status(403).json({ error: 'Only platform or partner owners can modify subscription plans.' });
+    if (auth.platformScope !== 'platform') {
+      return res.status(403).json({ error: 'Only platform owners can modify subscription plans.' });
     }
     const store = storeGetter();
     const tenant = store.tenants.find((t) => t.id === req.params.id);
@@ -3570,22 +3924,20 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     res.json({ tenant });
   });
 
-  app.patch('/api/v1/tenants/:id/build', requireAuth, requirePermission('settings:manage'), (req, res) => {
+  app.patch('/api/v1/tenants/:id/build', requireAuth, (req, res) => {
     const auth = req.auth!;
+    if (!isBusinessAdminAuth(auth)) {
+      return res.status(403).json({
+        error: 'Forbidden: only the Business Admin can add or edit business data and branding.',
+      });
+    }
     if (!authService.canAccessTenant(auth, req.params.id)) {
       return res.status(403).json({ error: 'Forbidden: cannot modify another company workspace.' });
     }
     const store = storeGetter();
-    const { subOwners } = ensureHierarchyData();
+    ensureHierarchyData();
     const tenant = store.tenants.find((t) => t.id === req.params.id);
     if (!tenant) return res.status(404).json({ error: 'Business workspace not found.' });
-
-    if (auth.platformScope === 'sub_owner' && auth.subOwnerId) {
-      const sub = subOwners.find((s) => s.id === auth.subOwnerId);
-      if (!sub || !sub.permissions.canEditBusinessBuild) {
-        return res.status(403).json({ error: 'Sub-owner does not have permission to edit business build details.' });
-      }
-    }
 
     const body = req.body as Partial<Tenant>;
     if (body.logoUrl !== undefined && !isValidLogoUrl(body.logoUrl)) {
@@ -3596,35 +3948,12 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     if (body.industry?.trim()) tenant.industry = body.industry.trim();
     if (body.timezone?.trim()) tenant.timezone = body.timezone.trim();
     if (body.currency?.trim()) tenant.currency = body.currency.trim();
-    if (auth.platformScope !== 'tenant') {
-      if (body.status === 'active' || body.status === 'trial' || body.status === 'suspended') {
-        tenant.status = body.status;
-      }
-      if (body.plan?.trim()) {
-        tenant.plan = body.plan.trim();
-        tenant.aiActionLimit = getPlanActionLimit(tenant.plan, body.aiActionLimit);
-      } else if (body.aiActionLimit === 5 || body.aiActionLimit === 10 || body.aiActionLimit === 20) {
-        tenant.aiActionLimit = body.aiActionLimit;
-      }
-    }
     if (body.logoUrl !== undefined) tenant.logoUrl = body.logoUrl.trim() || undefined;
     if (body.description !== undefined) tenant.description = body.description.trim() || undefined;
     if (body.contactEmail !== undefined) tenant.contactEmail = body.contactEmail.trim() || undefined;
     if (body.contactPhone !== undefined) tenant.contactPhone = body.contactPhone.trim() || undefined;
     if (body.website !== undefined) tenant.website = body.website.trim() || undefined;
     if (body.address !== undefined) tenant.address = body.address.trim() || undefined;
-
-    if (auth.platformScope === 'platform' && (auth.actorRole === 'owner' || auth.actorRole === 'owner_admin')) {
-      if (body.parentType === 'sub_owner' && body.subOwnerId) {
-        const sub = subOwners.find((s) => s.id === body.subOwnerId);
-        if (!sub) return res.status(404).json({ error: 'Selected sub-owner not found.' });
-        tenant.parentType = 'sub_owner';
-        tenant.subOwnerId = sub.id;
-      } else if (body.parentType === 'owner') {
-        tenant.parentType = 'owner';
-        tenant.subOwnerId = undefined;
-      }
-    }
 
     auditLogger(tenant.id, auth.name, `Updated build & branding for ${tenant.name}`, 'tenant', tenant.id);
     storeSaver();
@@ -3640,32 +3969,16 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
 
   app.get('/api/v1/hierarchy', requireAuth, requirePermission('platform:hierarchy'), (req, res) => {
     const auth = req.auth!;
-    const { ownerProfile, subOwners, accountAdmins } = ensureHierarchyData();
+    if (auth.platformScope !== 'platform') {
+      return res.status(403).json({ error: 'Forbidden: hierarchy view is restricted to platform administrators.' });
+    }
+    const { ownerProfile, accountAdmins } = ensureHierarchyData();
     const store = storeGetter();
 
-    if (auth.platformScope === 'platform') {
-      return res.json({
-        ownerProfile: toPublicOwnerProfile(ownerProfile),
-        subOwners,
-        accountAdmins,
-        tenants: store.tenants.map((t) => ({
-          ...t,
-          aiActionLimit: getPlanActionLimit(t.plan, t.aiActionLimit),
-        })),
-      });
-    }
-
-    // Sub-owner sees ONLY their own record, their own businesses, and their own admins
-    const ownTenants = store.tenants.filter((t) => authService.canAccessTenant(auth, t.id));
-    const ownTenantIds = new Set(ownTenants.map((t) => t.id));
     return res.json({
-      subOwners: subOwners.filter((s) => s.id === auth.subOwnerId),
-      accountAdmins: accountAdmins.filter(
-        (a) =>
-          (a.scopeType === 'sub_owner' && a.scopeId === auth.subOwnerId) ||
-          (a.scopeType === 'business' && ownTenantIds.has(a.scopeId))
-      ),
-      tenants: ownTenants.map((t) => ({
+      ownerProfile: toPublicOwnerProfile(ownerProfile),
+      accountAdmins,
+      tenants: store.tenants.map((t) => ({
         ...t,
         aiActionLimit: getPlanActionLimit(t.plan, t.aiActionLimit),
       })),
@@ -3816,158 +4129,16 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     res.json({ ownerProfile: toPublicOwnerProfile(ownerProfile) });
   });
 
-  // Sub-Owners CRUD (strictly platform Owner / Owner Admin)
-  function assertPlatformHierarchyAdmin(req: Request, res: Response): AuthenticatedContext | null {
-    const auth = req.auth!;
-    if (auth.platformScope !== 'platform' || (auth.actorRole !== 'owner' && auth.actorRole !== 'owner_admin')) {
-      res.status(403).json({ error: 'Only the platform Owner or Owner Admin can manage sub-owners.' });
-      return null;
-    }
-    return auth;
-  }
-
-  app.post('/api/v1/sub-owners', requireAuth, requirePermission('platform:hierarchy'), (req, res) => {
-    const auth = assertPlatformHierarchyAdmin(req, res);
-    if (!auth) return;
-    const { subOwners } = ensureHierarchyData();
-    const body = req.body as Partial<SubOwner> & { password?: string };
-    if (!body.name?.trim() || !body.email?.trim()) {
-      return res.status(400).json({ error: 'Sub-owner name and email are required.' });
-    }
-    const planMeta = SUB_OWNER_PLANS.find((p) => p.plan === body.plan) || SUB_OWNER_PLANS[0];
-    const billingCycle = body.billingCycle === 'annual' ? 'annual' : 'monthly';
-    const renewalDays = billingCycle === 'annual' ? 365 : 30;
-    const subOwner: SubOwner = {
-      id: `so_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
-      name: body.name.trim(),
-      email: body.email.trim(),
-      phone: (body.phone || '').trim(),
-      companyName: body.companyName?.trim() || `${body.name.trim()} Partners`,
-      status: body.status === 'suspended' ? 'suspended' : 'active',
-      plan: planMeta.plan,
-      maxBusinesses: Number(body.maxBusinesses) > 0 ? Number(body.maxBusinesses) : planMeta.maxBusinesses,
-      monthlyPriceUsd: planMeta.monthlyPriceUsd,
-      billingCycle,
-      renewalDate: body.renewalDate || new Date(Date.now() + renewalDays * 86_400_000).toISOString().slice(0, 10),
-      permissions: {
-        ...DEFAULT_SUB_OWNER_PERMISSIONS,
-        ...(body.permissions || {}),
-      },
-      createdAt: new Date().toISOString(),
-    };
-
-    if (body.password) {
-      authService.registerAuthUser({
-        email: subOwner.email,
-        name: subOwner.name,
-        password: body.password,
-        role: 'Owner',
-        actorRole: 'sub_owner',
-        tenantId: auth.tenantId,
-        allowedTenantIds: [],
-        platformScope: 'sub_owner',
-        subOwnerId: subOwner.id,
-      });
-    }
-
-    subOwners.push(subOwner);
-    auditLogger(auth.tenantId, auth.name, `Created sub-owner ${subOwner.name} (${subOwner.plan})`, 'sub_owner', subOwner.id);
-    storeSaver();
-    res.status(201).json({ subOwner });
-  });
-
-  app.patch('/api/v1/sub-owners/:id', requireAuth, requirePermission('platform:hierarchy'), (req, res) => {
-    const auth = assertPlatformHierarchyAdmin(req, res);
-    if (!auth) return;
-    const { subOwners } = ensureHierarchyData();
-    const sub = subOwners.find((s) => s.id === req.params.id);
-    if (!sub) return res.status(404).json({ error: 'Sub-owner not found.' });
-    const body = req.body as Partial<SubOwner>;
-    if (body.name?.trim()) sub.name = body.name.trim();
-    if (body.email?.trim()) sub.email = body.email.trim();
-    if (body.phone !== undefined) sub.phone = body.phone.trim();
-    if (body.companyName?.trim()) sub.companyName = body.companyName.trim();
-    if (body.status === 'active' || body.status === 'suspended') {
-      sub.status = body.status;
-      syncLinkedAuthUsersStatus(
-        (u) => u.subOwnerId === sub.id || (u.platformScope === 'sub_owner' && u.email.toLowerCase() === sub.email.toLowerCase()),
-        body.status === 'suspended' ? 'disabled' : 'active'
-      );
-    }
-    if (body.plan) {
-      const planMeta = SUB_OWNER_PLANS.find((p) => p.plan === body.plan);
-      if (planMeta) {
-        sub.plan = planMeta.plan;
-        sub.monthlyPriceUsd = planMeta.monthlyPriceUsd;
-        if (!body.maxBusinesses) sub.maxBusinesses = planMeta.maxBusinesses;
-      }
-    }
-    if (typeof body.maxBusinesses === 'number' && body.maxBusinesses > 0) sub.maxBusinesses = body.maxBusinesses;
-    if (body.billingCycle === 'monthly' || body.billingCycle === 'annual') sub.billingCycle = body.billingCycle;
-    if (body.renewalDate?.trim()) sub.renewalDate = body.renewalDate.trim();
-    if (body.permissions) {
-      sub.permissions = { ...sub.permissions, ...body.permissions };
-    }
-    auditLogger(auth.tenantId, auth.name, `Updated sub-owner ${sub.name} (${sub.status} · ${sub.plan})`, 'sub_owner', sub.id);
-    storeSaver();
-    res.json({ subOwner: sub });
-  });
-
-  app.delete('/api/v1/sub-owners/:id', requireAuth, requirePermission('platform:hierarchy'), async (req, res) => {
-    const auth = assertPlatformHierarchyAdmin(req, res);
-    if (!auth) return;
-    const store = storeGetter();
-    const { subOwners, accountAdmins } = ensureHierarchyData();
-    const idx = subOwners.findIndex((s) => s.id === req.params.id);
-    if (idx === -1) return res.status(404).json({ error: 'Sub-owner not found.' });
-    const [removed] = subOwners.splice(idx, 1);
-    for (const t of store.tenants) {
-      if (t.subOwnerId === removed.id) {
-        t.parentType = 'owner';
-        t.subOwnerId = undefined;
-      }
-    }
-    const removedAdminEmails = new Set(
-      accountAdmins
-        .filter((a) => a.scopeType === 'sub_owner' && a.scopeId === removed.id)
-        .map((a) => a.email.toLowerCase())
-    );
-    store.accountAdmins = accountAdmins.filter(
-      (a) => !(a.scopeType === 'sub_owner' && a.scopeId === removed.id)
-    );
-    syncLinkedAuthUsersStatus(
-      (u) =>
-        u.subOwnerId === removed.id ||
-        (u.platformScope === 'sub_owner' && removedAdminEmails.has(u.email.toLowerCase())),
-      'disabled'
-    );
-    auditLogger(
-      auth.tenantId,
-      auth.name,
-      `Removed sub-owner ${removed.name}; child businesses reassigned to Owner`,
-      'sub_owner',
-      removed.id
-    );
-    storeSaver();
-    await flushStore();
-    res.json({ ok: true, removedId: removed.id });
-  });
-
   // Assistant Admins (strictly scoped by authenticated hierarchy/tenant)
   function canManageAdminTarget(auth: AuthenticatedContext, scopeType: AdminScopeType, scopeId: string): boolean {
     if (auth.platformScope === 'platform') return true;
-    if (auth.platformScope === 'sub_owner') {
-      if (scopeType === 'owner') return false;
-      if (scopeType === 'sub_owner') return scopeId === auth.subOwnerId;
-      return auth.allowedTenantIds.includes(scopeId);
-    }
     return scopeType === 'business' && scopeId === auth.tenantId;
   }
 
   app.post('/api/v1/admins', requireAuth, requirePermission('users:manage'), (req, res) => {
     const auth = req.auth!;
     const store = storeGetter();
-    const { subOwners, accountAdmins } = ensureHierarchyData();
+    const { accountAdmins } = ensureHierarchyData();
 
     const body = req.body as {
       scopeType?: AdminScopeType;
@@ -3978,14 +4149,15 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       title?: string;
       password?: string;
       role?: RoleName;
+      actorRole?: 'owner_admin' | 'business_admin' | 'editor';
     };
     if (!body.name?.trim() || !body.email?.trim()) {
       return res.status(400).json({ error: 'Admin name and email are required.' });
     }
-    const scopeType: AdminScopeType =
-      body.scopeType === 'owner' || body.scopeType === 'sub_owner' || body.scopeType === 'business'
-        ? body.scopeType
-        : 'business';
+    if (body.scopeType && body.scopeType !== 'owner' && body.scopeType !== 'business') {
+      return res.status(400).json({ error: 'Invalid scopeType. Supported scopes are owner and business.' });
+    }
+    const scopeType: AdminScopeType = body.scopeType === 'owner' ? 'owner' : 'business';
     const scopeId = scopeType === 'owner' ? 'owner' : (body.scopeId || auth.tenantId).trim();
     if (!scopeId) return res.status(400).json({ error: 'scopeId is required.' });
 
@@ -3993,19 +4165,33 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       return res.status(403).json({ error: 'Forbidden: cannot add users outside your authorized scope.' });
     }
 
-    if (auth.platformScope === 'sub_owner' && auth.subOwnerId) {
-      const sub = subOwners.find((s) => s.id === auth.subOwnerId);
-      if (!sub || !sub.permissions.canManageAdmins) {
-        return res.status(403).json({ error: 'Sub-owner does not have permission to add admins.' });
-      }
-    }
-
     if (scopeType === 'business' && !store.tenants.some((t) => t.id === scopeId)) {
       return res.status(404).json({ error: 'Business workspace not found.' });
     }
-    if (scopeType === 'sub_owner' && !subOwners.some((s) => s.id === scopeId)) {
-      return res.status(404).json({ error: 'Sub-owner not found.' });
+
+    const wantsBusinessAdmin =
+      scopeType === 'business' && (body.actorRole === 'business_admin' || body.role === 'Admin');
+    if (wantsBusinessAdmin && auth.platformScope !== 'platform') {
+      return res.status(403).json({
+        error: 'Only the platform Owner or Owner Admin can assign a Business Admin.',
+      });
     }
+
+    const resolvedRole: RoleName =
+      scopeType === 'owner'
+        ? 'Admin'
+        : wantsBusinessAdmin
+          ? 'Admin'
+          : body.role && body.role !== 'Owner' && body.role !== 'Admin'
+            ? body.role
+            : 'Agent';
+
+    const resolvedActorRole =
+      scopeType === 'owner'
+        ? 'owner_admin'
+        : wantsBusinessAdmin
+          ? 'business_admin'
+          : 'editor';
 
     const admin: AccountAdmin = {
       id: `adm_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
@@ -4018,8 +4204,8 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
         body.title?.trim() ||
         (scopeType === 'owner'
           ? 'Owner Assistant Admin'
-          : scopeType === 'sub_owner'
-            ? 'Sub-Owner Assistant Admin'
+          : wantsBusinessAdmin
+            ? 'Business Admin'
             : 'Business User'),
       status: 'active',
       createdByName: auth.name,
@@ -4032,18 +4218,11 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
           email: admin.email,
           name: admin.name,
           password: body.password,
-          role: body.role || (scopeType === 'business' ? 'Agent' : 'Admin'),
-          actorRole:
-            scopeType === 'owner'
-              ? 'owner_admin'
-              : scopeType === 'sub_owner'
-                ? 'sub_owner_admin'
-                : 'business_user',
+          role: resolvedRole,
+          actorRole: resolvedActorRole,
           tenantId: scopeType === 'business' ? scopeId : auth.tenantId,
           allowedTenantIds: scopeType === 'business' ? [scopeId] : auth.allowedTenantIds,
-          platformScope:
-            scopeType === 'owner' ? 'platform' : scopeType === 'sub_owner' ? 'sub_owner' : 'tenant',
-          subOwnerId: scopeType === 'sub_owner' ? scopeId : undefined,
+          platformScope: scopeType === 'owner' ? 'platform' : 'tenant',
         });
       } catch (err) {
         return res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to create login credentials.' });
@@ -4151,7 +4330,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     const auth = req.auth!;
     const tenantId = auth.tenantId;
     const store = storeGetter();
-    const { ownerProfile, subOwners, accountAdmins } = ensureHierarchyData();
+    const { ownerProfile, accountAdmins } = ensureHierarchyData();
     const tenant = store.tenants.find((t) => t.id === tenantId)!;
     const session = sanitizeSessionForAuth(auth, tenantId, ensureSingleTenantSession(tenantId));
     const canSeeAI = hasPermission(auth, 'ai:read') || hasPermission(auth, 'ai:use');
@@ -4176,11 +4355,6 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       tenants: visibleTenants,
       ownerProfile:
         canSeeHierarchy && auth.platformScope === 'platform' ? toPublicOwnerProfile(ownerProfile) : undefined,
-      subOwners: canSeeHierarchy
-        ? auth.platformScope === 'platform'
-          ? subOwners
-          : subOwners.filter((s) => s.id === auth.subOwnerId)
-        : [],
       accountAdmins: canSeeUsers
         ? accountAdmins.filter((a) => canManageAdminTarget(auth, a.scopeType, a.scopeId))
         : [],
