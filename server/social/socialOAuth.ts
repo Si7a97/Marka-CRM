@@ -306,6 +306,14 @@ export function buildInstagramLoginAuthorizeUrl(
   if (missing.length > 0) {
     return { ok: false, error: `Instagram Login OAuth is not configured. Missing: ${missing.join(', ')}.` };
   }
+  const normalizedRedirect = cfg.redirectUri.trim().replace(/\/+$/, '');
+  if (normalizedRedirect.endsWith('/api/v1/social/oauth/callback/instagram')) {
+    return {
+      ok: false,
+      error:
+        'INSTAGRAM_REDIRECT_URI must point to /api/v1/social/oauth/callback/instagram_login, not the legacy Facebook callback /api/v1/social/oauth/callback/instagram.',
+    };
+  }
 
   const scopeList = getScopesForOAuthFlow('instagram_login', includeOptionalScopes).filter((s) =>
     s.startsWith('instagram_business_')

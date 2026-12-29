@@ -478,6 +478,21 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       return res.status(400).json({ error: built.error });
     }
 
+    if (flow === 'instagram_login') {
+      const parsed = new URL(built.url);
+      const callbackParam = (parsed.searchParams.get('redirect_uri') || '').trim().replace(/\/+$/, '');
+      if (
+        parsed.host !== 'www.instagram.com' ||
+        parsed.pathname !== '/oauth/authorize' ||
+        callbackParam.endsWith('/api/v1/social/oauth/callback/instagram')
+      ) {
+        return res.status(400).json({
+          error:
+            'Instagram Login OAuth URL validation failed: expected www.instagram.com/oauth/authorize with /api/v1/social/oauth/callback/instagram_login.',
+        });
+      }
+    }
+
     setNonceCookie(res, nonce);
     res.json({
       platform: flow === 'instagram_login' ? 'instagram' : flow,

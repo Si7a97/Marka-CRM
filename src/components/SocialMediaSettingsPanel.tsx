@@ -148,6 +148,21 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
     setConnecting(platform);
     try {
       const res = await socialApi.startOAuth(platform);
+      if (platform === 'instagram_login') {
+        const parsed = new URL(res.url);
+        const cb = (parsed.searchParams.get('redirect_uri') || '').trim().replace(/\/+$/, '');
+        if (
+          parsed.host !== 'www.instagram.com' ||
+          parsed.pathname !== '/oauth/authorize' ||
+          cb.endsWith('/api/v1/social/oauth/callback/instagram')
+        ) {
+          throw new Error(
+            isAr
+              ? 'تم إيقاف الربط لأن الخادم أعاد رابط OAuth غير صحيح لمسار Instagram Login.'
+              : 'Blocked unexpected OAuth redirect: Instagram Login must use www.instagram.com/oauth/authorize with /callback/instagram_login.'
+          );
+        }
+      }
       const popup = window.open(res.url, `marka_oauth_${platform}`, 'width=640,height=720');
       if (!popup) {
         setConnecting(null);
@@ -396,7 +411,7 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
                           ? 'var(--ar-warning)'
                           : connectedCount > 0
                             ? 'var(--ar-success)'
-                            : info.configured
+                            : effectiveConfigured
                               ? 'var(--ar-text-muted)'
                               : 'var(--ar-warning)',
                     }}>
@@ -404,7 +419,7 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
                         ? isAr ? `${needsReauthCount} يتطلب إعادة ربط` : `${needsReauthCount} needs re-auth`
                         : connectedCount > 0
                           ? isAr ? `${connectedCount} متصل` : `${connectedCount} connected`
-                          : info.configured
+                          : effectiveConfigured
                             ? isAr ? 'جاهز للربط' : 'Ready to connect'
                             : isAr ? 'مفاتيح API ناقصة' : 'Config required'}
                     </div>
@@ -427,7 +442,9 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
                 {p === 'facebook'
                   ? isAr ? 'صفحات فيسبوك ورسائل Messenger وتعليقات الصفحة.' : 'Facebook Pages, Messenger DMs, comments, and webhooks.'
                   : p === 'instagram'
-                    ? isAr ? 'حسابات إنستغرام الاحترافية المرتبطة بصفحة فيسبوك.' : 'Instagram Professional DMs, media publishing, and comments.'
+                    ? isAr
+                      ? 'ربط مستقل عبر Instagram Login الرسمي (www.instagram.com/oauth/authorize) بدون الحاجة لصفحة فيسبوك.'
+                      : 'Independent Instagram Login (www.instagram.com/oauth/authorize) — no Facebook Page required.'
                     : isAr ? 'ربط الحساب الرسمي وعرض الملف والفيديوهات فقط (لا يتوفر API للرسائل).' : 'Official Login Kit & video data only (no DM API exposed).'}
               </div>
 
@@ -622,18 +639,28 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
                     <span
                       className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold"
                       style={{
-                        backgroundColor: platformInfo.configured ? 'var(--ar-success-soft)' : 'var(--ar-warning-soft)',
-                        color: platformInfo.configured ? 'var(--ar-success)' : 'var(--ar-warning)',
+                        backgroundColor: (
+                          activePlatform === 'instagram' ? Boolean(overview.instagramLoginConfigured) : platformInfo.configured
+                        ) ? 'var(--ar-success-soft)' : 'var(--ar-warning-soft)',
+                        color: (
+                          activePlatform === 'instagram' ? Boolean(overview.instagramLoginConfigured) : platformInfo.configured
+                        ) ? 'var(--ar-success)' : 'var(--ar-warning)',
                       }}
                     >
-                      {platformInfo.configured ? <ShieldCheck className="w-3 h-3" /> : <ShieldAlert className="w-3 h-3" />}
-                      {platformInfo.configured
+                      {(activePlatform === 'instagram' ? Boolean(overview.instagramLoginConfigured) : platformInfo.configured)
+                        ? <ShieldCheck className="w-3 h-3" />
+                        : <ShieldAlert className="w-3 h-3" />}
+                      {(activePlatform === 'instagram' ? Boolean(overview.instagramLoginConfigured) : platformInfo.configured)
                         ? isAr ? 'بيانات التطبيق مهيأة' : 'App Credentials Ready'
                         : isAr ? 'بانتظار مفاتيح API' : 'Credentials Missing'}
                     </span>
                   </div>
-                  <p dir="ltr" className="text-xs mt-1 text-start" style={{ color: 'var(--ar-text-secondary)' }}>
-                    {platformInfo.description}
+                  <p dir={activePlatform === 'instagram' && isAr ? 'rtl' : 'ltr'} className="text-xs mt-1 text-start" style={{ color: 'var(--ar-text-secondary)' }}>
+                    {activePlatform === 'instagram'
+                      ? isAr
+                        ? 'ربط مستقل عبر Instagram Login الرسمي (www.instagram.com/oauth/authorize) بدون الاعتماد على صفحة Facebook.'
+                        : 'Independent Instagram Login (www.instagram.com/oauth/authorize) — no Facebook Page required.'
+                      : platformInfo.description}
                   </p>
                 </div>
               </div>

@@ -256,6 +256,21 @@ export function SocialMediaPage({ tenantId, lang, onNavigate, onToast }: SocialM
     setConnecting(flow);
     try {
       const res = await socialApi.startOAuth(flow);
+      if (flow === 'instagram_login') {
+        const parsed = new URL(res.url);
+        const cb = (parsed.searchParams.get('redirect_uri') || '').trim().replace(/\/+$/, '');
+        if (
+          parsed.host !== 'www.instagram.com' ||
+          parsed.pathname !== '/oauth/authorize' ||
+          cb.endsWith('/api/v1/social/oauth/callback/instagram')
+        ) {
+          throw new Error(
+            isAr
+              ? 'تم إيقاف الربط لأن الخادم أعاد رابط OAuth غير صحيح لمسار Instagram Login.'
+              : 'Blocked unexpected OAuth redirect: Instagram Login must use www.instagram.com/oauth/authorize with /callback/instagram_login.'
+          );
+        }
+      }
       const popup = window.open(res.url, `marka_oauth_${flow}`, 'width=640,height=740');
       if (!popup) {
         setConnecting(null);
