@@ -142,11 +142,11 @@ export function TeamManagementPanel({
       setLinkModal({
         title: isAr ? 'تم إنشاء الدعوة بنجاح' : 'Invitation Created',
         email: res.user.email,
-        activationUrl: res.activationUrl,
-        expiresAt: res.invitation.expiresAt,
-        delivery: res.delivery,
+        activationUrl: res.activationUrl || '',
+        expiresAt: res.invitation?.expiresAt || '',
+        delivery: res.delivery || { delivered: false, status: 'not_configured', provider: 'none' },
       });
-      if (res.delivery.delivered) {
+      if (res.delivery?.delivered) {
         onToast(
           isAr
             ? `تم إرسال رابط التفعيل إلى ${res.user.email}.`

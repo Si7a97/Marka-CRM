@@ -33,6 +33,7 @@ import {
 import type {
   AIAgent,
   AIProviderConfig,
+  AssignablePlatformUser,
   AuditLog,
   AuthenticatedContext,
   Contact,
@@ -71,6 +72,7 @@ interface SettingsPageProps {
   tenants: Tenant[];
   session: WhatsAppSession | null;
   users: TeamUser[];
+  assignableUsers?: AssignablePlatformUser[];
   tags: Tag[];
   customFields: CustomField[];
   pipelines: Pipeline[];

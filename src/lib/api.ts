@@ -13,6 +13,7 @@ import type {
   AIProviderStatus,
   AccountAdmin,
   AdminScopeType,
+  AssignablePlatformUser,
   AuditLog,
   AuthProviderType,
   AuthPublicUser,
@@ -56,6 +57,7 @@ export interface WorkspacePayload {
   tenants: Tenant[];
   ownerProfile?: OwnerProfilePublic;
   accountAdmins: AccountAdmin[];
+  assignableUsers?: AssignablePlatformUser[];
   users: TeamUser[];
   session: WhatsAppSession | null;
   tags: Tag[];
@@ -345,6 +347,7 @@ export const api = {
     request<{
       users: TeamUser[];
       authAccounts?: EnrichedAuthAccount[];
+      assignableUsers?: AssignablePlatformUser[];
       emailDeliveryConfigured?: boolean;
       emailProvider?: string;
     }>('/users', tenantId),
@@ -355,9 +358,10 @@ export const api = {
     request<{
       user: TeamUser;
       authAccount: AuthPublicUser;
-      invitation: UserInvitationPublic;
-      delivery: DeliveryFeedback;
-      activationUrl: string;
+      existingAccountAssigned?: boolean;
+      invitation?: UserInvitationPublic;
+      delivery?: DeliveryFeedback;
+      activationUrl?: string;
     }>('/users/invite', tenantId, {
       method: 'POST',
       body: JSON.stringify(body),
@@ -414,6 +418,7 @@ export const api = {
       ownerProfile?: OwnerProfilePublic;
       accountAdmins: AccountAdmin[];
       tenants: Tenant[];
+      assignableUsers?: AssignablePlatformUser[];
     }>('/hierarchy', tenantId),
 
   claimOwnerPhone: (tenantId: string, phone: string) =>
@@ -452,7 +457,7 @@ export const api = {
       createdByName?: string;
     }
   ) =>
-    request<{ admin: AccountAdmin }>('/admins', tenantId, {
+    request<{ admin: AccountAdmin; existingAccountAssigned?: boolean }>('/admins', tenantId, {
       method: 'POST',
       body: JSON.stringify(body),
     }),

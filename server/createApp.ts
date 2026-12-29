@@ -16,6 +16,7 @@ import { createStoreBackup, listStoreBackups, verifyStoreBackup } from './backup
 import {
   checkPostgresHealth,
   createPostgresBackupSnapshot,
+  deleteMediaBlobFromPostgres,
   getMediaBlobFromPostgres,
   isPostgresConfigured,
   listPostgresBackups,
@@ -24,6 +25,7 @@ import {
   saveMediaBlobToPostgres,
   verifyPostgresBackup,
 } from './postgresStore.ts';
+import { resolvePersistencePaths } from './persistence.ts';
 import {
   classifyMessageTypeFromMime,
   createMediaStorage,
@@ -201,6 +203,7 @@ import {
   getTeamUserEffectiveRank,
   hashPassword,
   hasPermission,
+  resolveHierarchyRole,
   toPublicAuthUser,
   validatePasswordStrength,
   verifyPassword,
@@ -238,6 +241,7 @@ import type {
   AccountAdmin,
   AdminScopeType,
   AppStoreData,
+  AssignablePlatformUser,
   AuthUserRecord,
   AuthenticatedContext,
   Contact,
@@ -715,7 +719,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     });
   }
 
-  const AVATARS_DIR = path.resolve(process.cwd(), 'server', 'data', 'avatars');
+  const AVATARS_DIR = resolvePersistencePaths().avatarsDir;
   if (!fs.existsSync(AVATARS_DIR)) {
     fs.mkdirSync(AVATARS_DIR, { recursive: true });
   }
@@ -940,12 +944,33 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     };
   }
 
-  function serializeTenantForStore(store: AppStoreData, tenant: Tenant): Tenant {
+  function serializeTenantForStore(store: AppStoreData, tenant: Tenant, auth?: AuthenticatedContext): Tenant {
     return {
       ...tenant,
       aiActionLimit: getPlanActionLimit(tenant.plan, tenant.aiActionLimit),
       isOwnerCompany: tenant.id === getOwnerCompanyTenantId(store),
+      canManageBusiness: auth ? canManageBusinessWorkspace(auth, store, tenant.id) : undefined,
     };
+  }
+
+  function buildAssignablePlatformUsers(store: AppStoreData): AssignablePlatformUser[] {
+    return (store.authUsers || [])
+      .filter((u) => u.status !== 'disabled')
+      .map((u) => ({
+        id: u.id,
+        name: u.name,
+        email: u.email,
+        phone: u.phone,
+        role: u.role,
+        actorRole: u.actorRole,
+        hierarchyRole: resolveHierarchyRole(u.role, u.platformScope, u.actorRole),
+        allowedTenantIds: authService.resolveAllowedTenants(store, u),
+        avatarUrl: u.avatarUrl,
+      }))
+      .sort((a, b) => {
+        const order = { root_owner: 0, owner_admin: 1, business_admin: 2, editor: 3 };
+        return order[a.hierarchyRole] - order[b.hierarchyRole];
+      });
   }
 
   function ensureSingleTenantSession(tenantId: string): WhatsAppSession | null {
@@ -2965,7 +2990,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     const updatedAuth: AuthenticatedContext = { ...auth, tenantId: tenant.id };
     res.json({
       user: updatedAuth,
-      tenant: serializeTenantForStore(store, tenant),
+      tenant: serializeTenantForStore(store, tenant, updatedAuth),
     });
   });
 
@@ -3015,7 +3040,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
 
   // ==================== PERSONAL USER PROFILE & ACCOUNT SETTINGS ====================
 
-  app.get('/api/v1/avatars/:filename', (req, res) => {
+  app.get('/api/v1/avatars/:filename', async (req, res) => {
     const { filename } = req.params;
     if (!filename || !/^[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp)$/i.test(filename)) {
       return res.status(400).json({ error: 'Invalid avatar filename.' });
@@ -3026,18 +3051,39 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       return res.status(403).json({ error: 'Forbidden: path traversal detected.' });
     }
 
-    if (!fs.existsSync(safePath)) {
-      return res.status(404).json({ error: 'Avatar image not found.' });
-    }
-
     const ext = path.extname(filename).toLowerCase();
     const mimeType = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
-    res.setHeader('Content-Type', mimeType);
-    res.setHeader('Cache-Control', 'public, max-age=86400, stale-while-revalidate=604800');
-    res.setHeader('X-Content-Type-Options', 'nosniff');
 
-    const stream = fs.createReadStream(safePath);
-    stream.pipe(res);
+    if (fs.existsSync(safePath)) {
+      res.setHeader('Content-Type', mimeType);
+      res.setHeader('Cache-Control', 'public, max-age=86400, stale-while-revalidate=604800');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      const stream = fs.createReadStream(safePath);
+      stream.pipe(res);
+      return;
+    }
+
+    if (usePostgresMedia) {
+      try {
+        const blob = await getMediaBlobFromPostgres('__avatars__', filename);
+        if (blob && blob.buffer.length > 0) {
+          try {
+            if (!fs.existsSync(AVATARS_DIR)) fs.mkdirSync(AVATARS_DIR, { recursive: true });
+            fs.writeFileSync(safePath, blob.buffer);
+          } catch {
+            // disk cache optional
+          }
+          res.setHeader('Content-Type', blob.mimeType || mimeType);
+          res.setHeader('Cache-Control', 'public, max-age=86400, stale-while-revalidate=604800');
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          return res.send(blob.buffer);
+        }
+      } catch (err) {
+        console.error('[AvatarBlob] Read failed:', err);
+      }
+    }
+
+    return res.status(404).json({ error: 'Avatar image not found.' });
   });
 
   app.get('/api/v1/users/me', requireAuth, (req, res) => {
@@ -3057,16 +3103,11 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       authProviders: getUserAuthProviders(store, user.id),
       emailConfigured: emailStatus.configured,
       smsConfigured: smsStatus.configured,
-      tenant: tenant
-        ? {
-            ...tenant,
-            aiActionLimit: getPlanActionLimit(tenant.plan, tenant.aiActionLimit),
-          }
-        : undefined,
+      tenant: tenant ? serializeTenantForStore(store, tenant, auth) : undefined,
     });
   });
 
-  app.patch('/api/v1/users/me', requireAuth, (req, res) => {
+  app.patch('/api/v1/users/me', requireAuth, async (req, res) => {
     const auth = req.auth!;
     const store = storeGetter();
     const user = (store.authUsers || []).find((u) => u.id === auth.id);
@@ -3081,28 +3122,27 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
         return res.status(400).json({ error: 'Name must be between 2 and 80 characters long.' });
       }
       user.name = trimmed;
-      // Synchronize linked root owner profile if applicable
       if (user.platformScope === 'platform' && user.actorRole === 'owner' && store.ownerProfile) {
         store.ownerProfile.name = trimmed;
       }
-      // Synchronize linked account admin record if applicable
-      const linkedAdmin = (store.accountAdmins || []).find(
-        (a) => a.email.toLowerCase() === user.email.toLowerCase()
-      );
-      if (linkedAdmin) {
-        linkedAdmin.name = trimmed;
+      const userEmailLower = user.email.toLowerCase();
+      for (const adm of store.accountAdmins || []) {
+        if (adm.email.toLowerCase() === userEmailLower) {
+          adm.name = trimmed;
+        }
       }
-      // Synchronize linked team user record if applicable
-      const linkedTeamUser = store.users.find(
-        (u) => (user.teamUserId && u.id === user.teamUserId) || u.email.toLowerCase() === user.email.toLowerCase()
-      );
-      if (linkedTeamUser) {
-        linkedTeamUser.name = trimmed;
+      for (const tu of store.users) {
+        if ((user.teamUserId && tu.id === user.teamUserId) || tu.email.toLowerCase() === userEmailLower) {
+          tu.name = trimmed;
+        }
       }
     }
 
     user.updatedAt = new Date().toISOString();
     storeSaver();
+    if (!deps.getStore && isUsingPostgres()) {
+      await flushStore();
+    }
     auditLogger(auth.tenantId, user.name, 'Updated personal profile', 'auth_user', user.id);
 
     const allowedTenants = authService.resolveAllowedTenants(store, user);
@@ -3111,16 +3151,11 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     res.json({
       ok: true,
       user: publicUser,
-      tenant: tenant
-        ? {
-            ...tenant,
-            aiActionLimit: getPlanActionLimit(tenant.plan, tenant.aiActionLimit),
-          }
-        : undefined,
+      tenant: tenant ? serializeTenantForStore(store, tenant, auth) : undefined,
     });
   });
 
-  app.post('/api/v1/users/me/avatar', requireAuth, (req, res) => {
+  app.post('/api/v1/users/me/avatar', requireAuth, async (req, res) => {
     const auth = req.auth!;
     const store = storeGetter();
     const user = (store.authUsers || []).find((u) => u.id === auth.id);
@@ -3130,7 +3165,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
 
     let base64Data = '';
     if (typeof req.body?.dataUrl === 'string') {
-      const match = req.body.dataUrl.match(/^data:image\/[a-zA-Z0-9+.-]+;base64,(.+)$/);
+      const match = req.body.dataUrl.match(/^data:image\/[a-zA-Z0-9+.-]+;base64,(.+)$/s);
       base64Data = match ? match[1] : req.body.dataUrl;
     } else if (typeof req.body?.imageBase64 === 'string') {
       base64Data = req.body.imageBase64;
@@ -3142,7 +3177,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
 
     let buf: Buffer;
     try {
-      buf = Buffer.from(base64Data, 'base64');
+      buf = Buffer.from(base64Data.replace(/\s+/g, ''), 'base64');
     } catch {
       return res.status(400).json({ error: 'Invalid base64 image data.' });
     }
@@ -3161,6 +3196,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     }
 
     const ext = format === 'png' ? 'png' : format === 'webp' ? 'webp' : 'jpg';
+    const mimeType = format === 'png' ? 'image/png' : format === 'webp' ? 'image/webp' : 'image/jpeg';
     const randomSuffix = crypto.randomBytes(8).toString('hex');
     const safeUserId = auth.id.replace(/[^a-zA-Z0-9_-]/g, '_');
     const filename = `avatar_${safeUserId}_${Date.now()}_${randomSuffix}.${ext}`;
@@ -3170,7 +3206,21 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       return res.status(500).json({ error: 'Could not resolve a safe avatar path.' });
     }
 
-    // Safely remove prior avatar file if one existed
+    // Persist to PostgreSQL first if enabled so stateless restarts never lose the uploaded avatar
+    const nowIso = new Date().toISOString();
+    if (usePostgresMedia) {
+      const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+      await saveMediaBlobToPostgres({
+        assetId: filename,
+        tenantId: '__avatars__',
+        mimeType,
+        buffer: buf,
+        sha256,
+        createdAt: nowIso,
+      });
+    }
+
+    // Safely remove prior avatar file & Postgres blob if one existed
     if (user.avatarUrl && user.avatarUrl.startsWith('/api/v1/avatars/')) {
       const oldFilename = path.basename(user.avatarUrl);
       if (/^[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp)$/i.test(oldFilename)) {
@@ -3182,22 +3232,31 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
             // ignore cleanup error
           }
         }
+        if (usePostgresMedia) {
+          await deleteMediaBlobFromPostgres('__avatars__', oldFilename).catch(() => undefined);
+        }
       }
     }
 
+    if (!fs.existsSync(AVATARS_DIR)) {
+      fs.mkdirSync(AVATARS_DIR, { recursive: true });
+    }
     fs.writeFileSync(targetPath, buf);
     user.avatarUrl = `/api/v1/avatars/${filename}`;
-    user.updatedAt = new Date().toISOString();
+    user.updatedAt = nowIso;
 
-    // Synchronize linked team user avatar if applicable
-    const linkedTeamUser = store.users.find(
-      (u) => (user.teamUserId && u.id === user.teamUserId) || u.email.toLowerCase() === user.email.toLowerCase()
-    );
-    if (linkedTeamUser) {
-      linkedTeamUser.avatarUrl = user.avatarUrl;
+    // Synchronize all linked team user avatars across all workspaces
+    const userEmailLower = user.email.toLowerCase();
+    for (const tu of store.users) {
+      if ((user.teamUserId && tu.id === user.teamUserId) || tu.email.toLowerCase() === userEmailLower) {
+        tu.avatarUrl = user.avatarUrl;
+      }
     }
 
     storeSaver();
+    if (!deps.getStore && isUsingPostgres()) {
+      await flushStore();
+    }
     auditLogger(auth.tenantId, auth.name, 'Updated profile picture', 'auth_user', user.id);
 
     const allowedTenants = authService.resolveAllowedTenants(store, user);
@@ -3209,7 +3268,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     });
   });
 
-  app.delete('/api/v1/users/me/avatar', requireAuth, (req, res) => {
+  app.delete('/api/v1/users/me/avatar', requireAuth, async (req, res) => {
     const auth = req.auth!;
     const store = storeGetter();
     const user = (store.authUsers || []).find((u) => u.id === auth.id);
@@ -3228,20 +3287,26 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
             // ignore cleanup error
           }
         }
+        if (usePostgresMedia) {
+          await deleteMediaBlobFromPostgres('__avatars__', oldFilename).catch(() => undefined);
+        }
       }
     }
 
     delete user.avatarUrl;
     user.updatedAt = new Date().toISOString();
 
-    const linkedTeamUser = store.users.find(
-      (u) => (user.teamUserId && u.id === user.teamUserId) || u.email.toLowerCase() === user.email.toLowerCase()
-    );
-    if (linkedTeamUser) {
-      delete linkedTeamUser.avatarUrl;
+    const userEmailLower = user.email.toLowerCase();
+    for (const tu of store.users) {
+      if ((user.teamUserId && tu.id === user.teamUserId) || tu.email.toLowerCase() === userEmailLower) {
+        delete tu.avatarUrl;
+      }
     }
 
     storeSaver();
+    if (!deps.getStore && isUsingPostgres()) {
+      await flushStore();
+    }
     auditLogger(auth.tenantId, auth.name, 'Removed profile picture', 'auth_user', user.id);
 
     const allowedTenants = authService.resolveAllowedTenants(store, user);
@@ -3354,8 +3419,14 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     const auth = req.auth!;
     const store = storeGetter();
     const teamUsers = store.users.filter((u) => u.tenantId === auth.tenantId);
+    const teamEmails = new Set(teamUsers.map((u) => u.email.toLowerCase()));
     const authAccounts = (store.authUsers || [])
-      .filter((u) => u.tenantId === auth.tenantId || u.allowedTenantIds.includes(auth.tenantId))
+      .filter(
+        (u) =>
+          u.tenantId === auth.tenantId ||
+          u.allowedTenantIds.includes(auth.tenantId) ||
+          teamEmails.has(u.email.toLowerCase())
+      )
       .map((u) => ({
         ...toPublicAuthUser(u, u.allowedTenantIds),
         authProviders: getUserAuthProviders(store, u.id),
@@ -3365,6 +3436,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     res.json({
       users: teamUsers,
       authAccounts,
+      assignableUsers: auth.platformScope === 'platform' ? buildAssignablePlatformUsers(store) : [],
       emailDeliveryConfigured: emailStatus.configured,
       emailProvider: emailStatus.provider,
     });
@@ -3380,7 +3452,12 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       title?: string;
       password?: string;
     };
-    if (!name?.trim() || !email?.trim()) {
+    const emailNorm = (email || '').trim().toLowerCase();
+    const existingAuth = emailNorm
+      ? (store.authUsers || []).find((u) => u.email.toLowerCase() === emailNorm)
+      : undefined;
+
+    if ((!name?.trim() && !existingAuth?.name) || !emailNorm) {
       return res.status(400).json({ error: 'User name and email are required.' });
     }
     const allowedRoles: RoleName[] = ['Owner', 'Admin', 'Manager', 'Agent', 'Viewer'];
@@ -3391,20 +3468,79 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       return res.status(403).json({ error: 'Business Admin can only create Editor accounts within this business.' });
     }
 
-    // Non-root owners/admins cannot create an Owner account
+    // Non-root owners/admins cannot create or assign an Owner role
     if (requestedRole === 'Owner' && auth.role !== 'Owner') {
       return res.status(403).json({ error: 'Only an Owner can assign the Owner role.' });
     }
 
-    const emailNorm = email.trim().toLowerCase();
     if (store.users.some((u) => u.tenantId === auth.tenantId && u.email.toLowerCase() === emailNorm)) {
       return res.status(409).json({ error: 'A team user with this email already exists in this workspace.' });
+    }
+
+    // Assign an already-existing platform Owner or Admin/IT Admin to this business
+    if (existingAuth) {
+      if (auth.platformScope !== 'platform') {
+        return res.status(409).json({ error: 'An account with this email already exists.' });
+      }
+      if (existingAuth.platformScope === 'tenant') {
+        if (!existingAuth.allowedTenantIds.includes(auth.tenantId)) {
+          existingAuth.allowedTenantIds = Array.from(new Set([...existingAuth.allowedTenantIds, auth.tenantId]));
+        }
+        if ((requestedRole === 'Admin' || requestedRole === 'Owner') && existingAuth.actorRole !== 'business_admin') {
+          existingAuth.actorRole = 'business_admin';
+          existingAuth.role = 'Admin';
+        }
+        existingAuth.updatedAt = new Date().toISOString();
+      }
+
+      const teamUser: TeamUser = {
+        id: `u_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+        tenantId: auth.tenantId,
+        name: name?.trim() || existingAuth.name,
+        email: emailNorm,
+        phone: existingAuth.phone,
+        role: requestedRole,
+        title: title?.trim() || (requestedRole === 'Owner' ? 'Owner / Business Admin' : requestedRole === 'Admin' ? 'Business Admin' : requestedRole),
+        avatarUrl: existingAuth.avatarUrl,
+        status: existingAuth.status === 'active' ? 'active' : existingAuth.status === 'disabled' ? 'disabled' : 'invited',
+        activeConversations: 0,
+        avgResponseMinutes: 5,
+      };
+      store.users.push(teamUser);
+
+      if (requestedRole === 'Admin' || requestedRole === 'Owner') {
+        const { accountAdmins } = ensureHierarchyData();
+        if (
+          !accountAdmins.some(
+            (a) => a.scopeType === 'business' && a.scopeId === auth.tenantId && a.email.toLowerCase() === emailNorm
+          )
+        ) {
+          accountAdmins.unshift({
+            id: `adm_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+            scopeType: 'business',
+            scopeId: auth.tenantId,
+            name: teamUser.name,
+            email: emailNorm,
+            phone: existingAuth.phone,
+            title: title?.trim() || (existingAuth.platformScope === 'platform' && existingAuth.actorRole === 'owner' ? 'Owner / Business Admin' : 'Business Admin'),
+            status: existingAuth.status === 'disabled' ? 'suspended' : 'active',
+            createdByName: auth.name,
+            createdAt: new Date().toISOString(),
+          });
+        }
+      }
+
+      const resolvedAllowed = authService.resolveAllowedTenants(store, existingAuth);
+      const authAccount = toPublicAuthUser(existingAuth, resolvedAllowed);
+      auditLogger(auth.tenantId, auth.name, `Assigned existing account ${teamUser.name} (${requestedRole})`, 'user', teamUser.id);
+      storeSaver();
+      return res.status(201).json({ user: teamUser, authAccount, existingAccountAssigned: true });
     }
 
     const teamUser: TeamUser = {
       id: `u_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
       tenantId: auth.tenantId,
-      name: name.trim(),
+      name: name!.trim(),
       email: emailNorm,
       role: requestedRole,
       title: title?.trim() || requestedRole,
@@ -3544,45 +3680,82 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
         a.email.toLowerCase() === target.email.toLowerCase()
     );
 
-    if (linkedAuth && authService.isRootOwnerUserId(linkedAuth.id)) {
+    const ownerCompanyId = getOwnerCompanyTenantId(store);
+    const isTargetRootOwner = Boolean(linkedAuth && authService.isRootOwnerUserId(linkedAuth.id));
+    const isRemovingRootOwnerFromClientBiz = isTargetRootOwner && target.tenantId !== ownerCompanyId;
+
+    if (isTargetRootOwner && !isRemovingRootOwnerFromClientBiz) {
       return res.status(403).json({ error: 'Root Owner account cannot be removed.' });
     }
     if (
-      (linkedAuth && linkedAuth.id === auth.id) ||
-      target.email.toLowerCase() === auth.email.toLowerCase()
+      !isRemovingRootOwnerFromClientBiz &&
+      ((linkedAuth && linkedAuth.id === auth.id) || target.email.toLowerCase() === auth.email.toLowerCase())
     ) {
       return res.status(403).json({ error: 'You cannot remove your own account.' });
     }
 
-    const actorRank = getHierarchyRank(auth.hierarchyRole);
-    const targetRank = getTeamUserEffectiveRank(target.role, linkedAuth, false);
-    if (actorRank <= targetRank) {
-      return res.status(403).json({
-        error: 'Forbidden: you can only remove users with a lower role than yours.',
-      });
+    if (isRemovingRootOwnerFromClientBiz) {
+      if (auth.hierarchyRole !== 'root_owner') {
+        return res.status(403).json({ error: 'Only the Root Owner can manage Root Owner business assignments.' });
+      }
+    } else {
+      const actorRank = getHierarchyRank(auth.hierarchyRole);
+      const targetRank = getTeamUserEffectiveRank(target.role, linkedAuth, false);
+      if (actorRank <= targetRank) {
+        return res.status(403).json({
+          error: 'Forbidden: you can only remove users with a lower role than yours.',
+        });
+      }
     }
 
     store.users.splice(targetIdx, 1);
 
-    if (linkedAuth) {
-      authService.revokeUserSessions(linkedAuth.id);
-      if (store.authSessions) {
-        store.authSessions = store.authSessions.filter((s) => s.userId !== linkedAuth.id);
-      }
-      if (store.authIdentities) {
-        store.authIdentities = store.authIdentities.filter((i) => i.userId !== linkedAuth.id);
-      }
-      if (store.userInvitations) {
-        store.userInvitations = store.userInvitations.filter((i) => i.userId !== linkedAuth.id);
-      }
-      if (store.passwordRecoveryCodes) {
-        store.passwordRecoveryCodes = store.passwordRecoveryCodes.filter((c) => c.userId !== linkedAuth.id);
-      }
-      if (store.phoneVerificationCodes) {
-        store.phoneVerificationCodes = store.phoneVerificationCodes.filter((c) => c.userId !== linkedAuth.id);
-      }
-      if (store.authUsers) {
-        store.authUsers = store.authUsers.filter((u) => u.id !== linkedAuth.id);
+    if (linkedAuth && !isTargetRootOwner) {
+      if (linkedAuth.platformScope === 'platform') {
+        // Removing a platform Owner Admin from one business leaves their platform account intact.
+        if (store.authSessions) {
+          for (const s of store.authSessions) {
+            if (s.userId === linkedAuth.id && s.activeTenantId === target.tenantId && !s.revokedAt) {
+              s.revokedAt = new Date().toISOString();
+            }
+          }
+        }
+      } else {
+        const remainingTenants = linkedAuth.allowedTenantIds.filter((id) => id !== target.tenantId);
+        if (remainingTenants.length > 0) {
+          linkedAuth.allowedTenantIds = remainingTenants;
+          if (linkedAuth.tenantId === target.tenantId) {
+            linkedAuth.tenantId = remainingTenants[0];
+          }
+          linkedAuth.updatedAt = new Date().toISOString();
+          if (store.authSessions) {
+            for (const s of store.authSessions) {
+              if (s.userId === linkedAuth.id && s.activeTenantId === target.tenantId && !s.revokedAt) {
+                s.revokedAt = new Date().toISOString();
+              }
+            }
+          }
+        } else {
+          authService.revokeUserSessions(linkedAuth.id);
+          if (store.authSessions) {
+            store.authSessions = store.authSessions.filter((s) => s.userId !== linkedAuth.id);
+          }
+          if (store.authIdentities) {
+            store.authIdentities = store.authIdentities.filter((i) => i.userId !== linkedAuth.id);
+          }
+          if (store.userInvitations) {
+            store.userInvitations = store.userInvitations.filter((i) => i.userId !== linkedAuth.id);
+          }
+          if (store.passwordRecoveryCodes) {
+            store.passwordRecoveryCodes = store.passwordRecoveryCodes.filter((c) => c.userId !== linkedAuth.id);
+          }
+          if (store.phoneVerificationCodes) {
+            store.phoneVerificationCodes = store.phoneVerificationCodes.filter((c) => c.userId !== linkedAuth.id);
+          }
+          if (store.authUsers) {
+            store.authUsers = store.authUsers.filter((u) => u.id !== linkedAuth.id);
+          }
+        }
       }
     }
 
@@ -3617,10 +3790,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     const store = storeGetter();
     const visible = store.tenants
       .filter((t) => authService.canAccessTenant(auth, t.id))
-      .map((t) => ({
-        ...t,
-        aiActionLimit: getPlanActionLimit(t.plan, t.aiActionLimit),
-      }));
+      .map((t) => serializeTenantForStore(store, t, auth));
     res.json({ tenants: visible });
   });
 
@@ -3867,7 +4037,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     });
     auditLogger(id, auth.name, `Created tenant ${tenant.name}`, 'tenant', id);
     storeSaver();
-    res.status(201).json({ tenant: serializeTenantForStore(store, tenant) });
+    res.status(201).json({ tenant: serializeTenantForStore(store, tenant, auth) });
   });
 
   app.patch('/api/v1/tenants/current', requireAuth, (req, res) => {
@@ -3876,7 +4046,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     if (!canManageBusinessWorkspace(auth, store)) {
       return res.status(403).json({
         error:
-          'Forbidden: only the Business Admin of this business (or the Owner inside the Owner company) can add or edit business profile data.',
+          'Forbidden: only the Business Admin of this business (or the Owner inside the Owner company / assigned businesses) can add or edit business profile data.',
       });
     }
     const tenantId = auth.tenantId;
@@ -3899,7 +4069,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     auditLogger(tenantId, auth.name, 'Updated company profile', 'tenant', tenantId);
     storeSaver();
     res.json({
-      tenant: serializeTenantForStore(store, tenant),
+      tenant: serializeTenantForStore(store, tenant, auth),
     });
   });
 
@@ -3925,7 +4095,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       tenant.id
     );
     storeSaver();
-    res.json({ tenant: serializeTenantForStore(store, tenant) });
+    res.json({ tenant: serializeTenantForStore(store, tenant, auth) });
   });
 
   app.patch('/api/v1/tenants/:id/build', requireAuth, (req, res) => {
@@ -3934,7 +4104,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     if (!canManageBusinessWorkspace(auth, store, req.params.id)) {
       return res.status(403).json({
         error:
-          'Forbidden: only the Business Admin of this business (or the Owner inside the Owner company) can add or edit business data and branding.',
+          'Forbidden: only the Business Admin of this business (or the Owner inside the Owner company / assigned businesses) can add or edit business data and branding.',
       });
     }
     if (!authService.canAccessTenant(auth, req.params.id)) {
@@ -3963,7 +4133,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     auditLogger(tenant.id, auth.name, `Updated build & branding for ${tenant.name}`, 'tenant', tenant.id);
     storeSaver();
     res.json({
-      tenant: serializeTenantForStore(store, tenant),
+      tenant: serializeTenantForStore(store, tenant, auth),
     });
   });
 
@@ -3980,7 +4150,8 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     return res.json({
       ownerProfile: toPublicOwnerProfile(ownerProfile),
       accountAdmins,
-      tenants: store.tenants.map((t) => serializeTenantForStore(store, t)),
+      tenants: store.tenants.map((t) => serializeTenantForStore(store, t, auth)),
+      assignableUsers: buildAssignablePlatformUsers(store),
     });
   });
 
@@ -4150,7 +4321,12 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       role?: RoleName;
       actorRole?: 'owner_admin' | 'business_admin' | 'editor';
     };
-    if (!body.name?.trim() || !body.email?.trim()) {
+    const emailNorm = (body.email || '').trim().toLowerCase();
+    const existingAuth = emailNorm
+      ? (store.authUsers || []).find((u) => u.email.toLowerCase() === emailNorm)
+      : undefined;
+
+    if ((!body.name?.trim() && !existingAuth?.name) || !emailNorm) {
       return res.status(400).json({ error: 'Admin name and email are required.' });
     }
     if (body.scopeType && body.scopeType !== 'owner' && body.scopeType !== 'business') {
@@ -4168,22 +4344,38 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       return res.status(404).json({ error: 'Business workspace not found.' });
     }
 
+    const wantsOwnerRole = scopeType === 'business' && body.role === 'Owner';
+    if (wantsOwnerRole && auth.role !== 'Owner') {
+      return res.status(403).json({ error: 'Only an Owner can assign the Owner role.' });
+    }
+
     const wantsBusinessAdmin =
-      scopeType === 'business' && (body.actorRole === 'business_admin' || body.role === 'Admin');
+      scopeType === 'business' &&
+      (body.actorRole === 'business_admin' || body.role === 'Admin' || body.role === 'Owner');
     if (wantsBusinessAdmin && auth.platformScope !== 'platform') {
       return res.status(403).json({
         error: 'Only the platform Owner or Owner Admin can assign a Business Admin.',
       });
     }
 
+    if (
+      accountAdmins.some(
+        (a) => a.scopeType === scopeType && a.scopeId === scopeId && a.email.toLowerCase() === emailNorm
+      )
+    ) {
+      return res.status(409).json({ error: 'This user is already assigned to this workspace scope.' });
+    }
+
     const resolvedRole: RoleName =
       scopeType === 'owner'
         ? 'Admin'
-        : wantsBusinessAdmin
-          ? 'Admin'
-          : body.role && body.role !== 'Owner' && body.role !== 'Admin'
-            ? body.role
-            : 'Agent';
+        : wantsOwnerRole
+          ? 'Owner'
+          : wantsBusinessAdmin
+            ? 'Admin'
+            : body.role && body.role !== 'Owner' && body.role !== 'Admin'
+              ? body.role
+              : 'Agent';
 
     const resolvedActorRole =
       scopeType === 'owner'
@@ -4192,26 +4384,69 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
           ? 'business_admin'
           : 'editor';
 
+    const displayName = body.name?.trim() || existingAuth?.name || emailNorm;
     const admin: AccountAdmin = {
       id: `adm_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
       scopeType,
       scopeId,
-      name: body.name.trim(),
-      email: body.email.trim(),
-      phone: body.phone?.trim() || undefined,
+      name: displayName,
+      email: emailNorm,
+      phone: body.phone?.trim() || existingAuth?.phone || undefined,
       title:
         body.title?.trim() ||
         (scopeType === 'owner'
           ? 'Owner Assistant Admin'
-          : wantsBusinessAdmin
-            ? 'Business Admin'
-            : 'Business User'),
+          : existingAuth && existingAuth.platformScope === 'platform' && existingAuth.actorRole === 'owner'
+            ? 'Owner / Business Admin'
+            : wantsBusinessAdmin
+              ? 'Business Admin'
+              : 'Business User'),
       status: 'active',
       createdByName: auth.name,
       createdAt: new Date().toISOString(),
     };
 
-    if (body.password) {
+    if (existingAuth) {
+      if (auth.platformScope !== 'platform' && !existingAuth.allowedTenantIds.includes(scopeId)) {
+        return res.status(403).json({
+          error: 'Only platform administrators can assign existing multi-business accounts.',
+        });
+      }
+      if (scopeType === 'owner' && existingAuth.platformScope === 'tenant') {
+        existingAuth.platformScope = 'platform';
+        existingAuth.actorRole = 'owner_admin';
+        existingAuth.role = 'Admin';
+        existingAuth.allowedTenantIds = store.tenants.map((t) => t.id);
+        existingAuth.updatedAt = new Date().toISOString();
+      } else if (scopeType === 'business') {
+        if (existingAuth.platformScope === 'tenant') {
+          if (!existingAuth.allowedTenantIds.includes(scopeId)) {
+            existingAuth.allowedTenantIds = Array.from(new Set([...existingAuth.allowedTenantIds, scopeId]));
+          }
+          if (wantsBusinessAdmin && existingAuth.actorRole !== 'business_admin') {
+            existingAuth.actorRole = 'business_admin';
+            existingAuth.role = 'Admin';
+          }
+          existingAuth.updatedAt = new Date().toISOString();
+        }
+        // Keep TeamUser synchronized in target business so team & build views stay consistent
+        if (!store.users.some((u) => u.tenantId === scopeId && u.email.toLowerCase() === emailNorm)) {
+          store.users.push({
+            id: `u_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+            tenantId: scopeId,
+            name: displayName,
+            email: emailNorm,
+            phone: admin.phone,
+            role: resolvedRole,
+            title: admin.title,
+            avatarUrl: existingAuth.avatarUrl,
+            status: existingAuth.status === 'active' ? 'active' : existingAuth.status === 'disabled' ? 'disabled' : 'invited',
+            activeConversations: 0,
+            avgResponseMinutes: 5,
+          });
+        }
+      }
+    } else if (body.password) {
       try {
         authService.registerAuthUser({
           email: admin.email,
@@ -4232,12 +4467,12 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     auditLogger(
       scopeType === 'business' ? scopeId : auth.tenantId,
       auth.name,
-      `Added ${scopeType} user ${admin.name} (${admin.email})`,
+      `${existingAuth ? 'Assigned existing' : 'Added'} ${scopeType} user ${admin.name} (${admin.email})`,
       'admin',
       admin.id
     );
     storeSaver();
-    res.status(201).json({ admin });
+    res.status(201).json({ admin, existingAccountAssigned: Boolean(existingAuth) });
   });
 
   app.patch('/api/v1/admins/:id', requireAuth, requirePermission('users:manage'), (req, res) => {
@@ -4255,7 +4490,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     if (body.status === 'active' || body.status === 'suspended') {
       admin.status = body.status;
       syncLinkedAuthUsersStatus(
-        (u) => u.email.toLowerCase() === admin.email.toLowerCase(),
+        (u) => u.email.toLowerCase() === admin.email.toLowerCase() && u.platformScope === 'tenant' && u.allowedTenantIds.length <= 1,
         body.status === 'suspended' ? 'disabled' : 'active'
       );
     }
@@ -4276,20 +4511,33 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
 
     const targetEmailLower = target.email.toLowerCase();
     const linkedAuth = (store.authUsers || []).find((u) => u.email.toLowerCase() === targetEmailLower);
+    const ownerCompanyId = getOwnerCompanyTenantId(store);
+    const isTargetRootOwner = Boolean(linkedAuth && authService.isRootOwnerUserId(linkedAuth.id));
+    const isRemovingRootOwnerAssignment =
+      isTargetRootOwner && target.scopeType === 'business' && target.scopeId !== ownerCompanyId;
 
-    if (linkedAuth && authService.isRootOwnerUserId(linkedAuth.id)) {
+    if (isTargetRootOwner && !isRemovingRootOwnerAssignment) {
       return res.status(403).json({ error: 'Root Owner account cannot be removed.' });
     }
-    if ((linkedAuth && linkedAuth.id === auth.id) || targetEmailLower === auth.email.toLowerCase()) {
+    if (
+      !isRemovingRootOwnerAssignment &&
+      ((linkedAuth && linkedAuth.id === auth.id) || targetEmailLower === auth.email.toLowerCase())
+    ) {
       return res.status(403).json({ error: 'You cannot remove your own account.' });
     }
 
-    const actorRank = getHierarchyRank(auth.hierarchyRole);
-    const targetRank = getAccountAdminEffectiveRank(target.scopeType, linkedAuth, false);
-    if (actorRank <= targetRank) {
-      return res.status(403).json({
-        error: 'Forbidden: you can only remove users with a lower role than yours.',
-      });
+    if (isRemovingRootOwnerAssignment) {
+      if (auth.hierarchyRole !== 'root_owner') {
+        return res.status(403).json({ error: 'Only the Root Owner can remove Root Owner business assignments.' });
+      }
+    } else {
+      const actorRank = getHierarchyRank(auth.hierarchyRole);
+      const targetRank = getAccountAdminEffectiveRank(target.scopeType, linkedAuth, false);
+      if (actorRank <= targetRank) {
+        return res.status(403).json({
+          error: 'Forbidden: you can only remove users with a lower role than yours.',
+        });
+      }
     }
 
     accountAdmins.splice(idx, 1);
@@ -4301,13 +4549,48 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       );
     }
 
-    if (linkedAuth && !authService.isRootOwnerUserId(linkedAuth.id)) {
-      authService.revokeUserSessions(linkedAuth.id);
-      if (store.authSessions) {
-        store.authSessions = store.authSessions.filter((s) => s.userId !== linkedAuth.id);
-      }
-      if (store.authUsers) {
-        store.authUsers = store.authUsers.filter((u) => u.id !== linkedAuth.id);
+    if (linkedAuth && !isTargetRootOwner) {
+      if (target.scopeType === 'business' && linkedAuth.platformScope === 'platform') {
+        // Removing a platform Owner Admin from a specific business only revokes that business's active sessions
+        if (store.authSessions) {
+          for (const s of store.authSessions) {
+            if (s.userId === linkedAuth.id && s.activeTenantId === target.scopeId && !s.revokedAt) {
+              s.revokedAt = new Date().toISOString();
+            }
+          }
+        }
+      } else if (target.scopeType === 'business' && linkedAuth.platformScope === 'tenant') {
+        const remainingTenants = linkedAuth.allowedTenantIds.filter((id) => id !== target.scopeId);
+        if (remainingTenants.length > 0) {
+          linkedAuth.allowedTenantIds = remainingTenants;
+          if (linkedAuth.tenantId === target.scopeId) {
+            linkedAuth.tenantId = remainingTenants[0];
+          }
+          linkedAuth.updatedAt = new Date().toISOString();
+          if (store.authSessions) {
+            for (const s of store.authSessions) {
+              if (s.userId === linkedAuth.id && s.activeTenantId === target.scopeId && !s.revokedAt) {
+                s.revokedAt = new Date().toISOString();
+              }
+            }
+          }
+        } else {
+          authService.revokeUserSessions(linkedAuth.id);
+          if (store.authSessions) {
+            store.authSessions = store.authSessions.filter((s) => s.userId !== linkedAuth.id);
+          }
+          if (store.authUsers) {
+            store.authUsers = store.authUsers.filter((u) => u.id !== linkedAuth.id);
+          }
+        }
+      } else {
+        authService.revokeUserSessions(linkedAuth.id);
+        if (store.authSessions) {
+          store.authSessions = store.authSessions.filter((s) => s.userId !== linkedAuth.id);
+        }
+        if (store.authUsers) {
+          store.authUsers = store.authUsers.filter((u) => u.id !== linkedAuth.id);
+        }
       }
     }
 
@@ -4341,16 +4624,18 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
 
     const visibleTenants = store.tenants
       .filter((t) => authService.canAccessTenant(auth, t.id))
-      .map((t) => serializeTenantForStore(store, t));
+      .map((t) => serializeTenantForStore(store, t, auth));
 
     res.json({
-      tenant: serializeTenantForStore(store, tenant),
+      tenant: serializeTenantForStore(store, tenant, auth),
       tenants: visibleTenants,
       ownerProfile:
         canSeeHierarchy && auth.platformScope === 'platform' ? toPublicOwnerProfile(ownerProfile) : undefined,
       accountAdmins: canSeeUsers
         ? accountAdmins.filter((a) => canManageAdminTarget(auth, a.scopeType, a.scopeId))
         : [],
+      assignableUsers:
+        auth.platformScope === 'platform' && canSeeUsers ? buildAssignablePlatformUsers(store) : [],
       users: store.users.filter((u) => u.tenantId === tenantId),
       session,
       tags: store.tags.filter((t) => t.tenantId === tenantId),

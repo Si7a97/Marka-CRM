@@ -278,18 +278,46 @@ export function getOwnerCompanyTenantId(
 
 export function canManageBusinessWorkspace(
   auth: AuthenticatedContext | undefined,
-  store: Pick<AppStoreData, 'authUsers' | 'authBootstrap' | 'tenants'>,
+  store: Pick<AppStoreData, 'authUsers' | 'authBootstrap' | 'tenants' | 'accountAdmins' | 'users'>,
   targetTenantId?: string
 ): boolean {
   if (!auth) return false;
   const effectiveTenantId = targetTenantId || auth.tenantId;
+  const emailNorm = auth.email.toLowerCase();
+
   if (auth.hierarchyRole === 'business_admin') {
+    const bizAdminRow = (store.accountAdmins || []).find(
+      (a) => a.scopeType === 'business' && a.scopeId === effectiveTenantId && a.email.toLowerCase() === emailNorm
+    );
+    if (bizAdminRow && bizAdminRow.status !== 'active') return false;
     return auth.allowedTenantIds.includes(effectiveTenantId);
   }
-  if (auth.hierarchyRole === 'root_owner') {
-    const ownerCompanyId = getOwnerCompanyTenantId(store);
-    return Boolean(ownerCompanyId && effectiveTenantId === ownerCompanyId);
+
+  if (auth.hierarchyRole === 'root_owner' || auth.hierarchyRole === 'owner_admin') {
+    if (auth.hierarchyRole === 'root_owner') {
+      const ownerCompanyId = getOwnerCompanyTenantId(store);
+      if (ownerCompanyId && effectiveTenantId === ownerCompanyId) {
+        return true;
+      }
+    }
+    const assignedInAdmins = (store.accountAdmins || []).some(
+      (a) =>
+        a.scopeType === 'business' &&
+        a.scopeId === effectiveTenantId &&
+        a.status === 'active' &&
+        a.email.toLowerCase() === emailNorm &&
+        (a.title.toLowerCase().includes('admin') || a.title.toLowerCase().includes('owner'))
+    );
+    const assignedInUsers = (store.users || []).some(
+      (u) =>
+        u.tenantId === effectiveTenantId &&
+        u.status !== 'disabled' &&
+        u.email.toLowerCase() === emailNorm &&
+        (u.role === 'Admin' || u.role === 'Owner')
+    );
+    return assignedInAdmins || assignedInUsers;
   }
+
   return false;
 }
 

@@ -428,11 +428,13 @@ export function registerAuthOnboardingRoutes(app: Express, deps: AuthOnboardingD
     const emailNorm = (email || '').trim().toLowerCase();
     const phoneNorm = phone ? normalizePhone(phone) : '';
 
-    if (trimmedName.length < 2 || trimmedName.length > 80) {
-      return res.status(400).json({ error: 'Full name must be between 2 and 80 characters.' });
-    }
     if (!isValidEmail(emailNorm)) {
       return res.status(400).json({ error: 'A valid email address is required.' });
+    }
+    const existingAuth = cols.authUsers.find((u) => u.email.toLowerCase() === emailNorm);
+    const effectiveName = trimmedName || existingAuth?.name || '';
+    if (effectiveName.length < 2 || effectiveName.length > 80) {
+      return res.status(400).json({ error: 'Full name must be between 2 and 80 characters.' });
     }
     if (phoneNorm && phoneNorm.replace(/\D/g, '').length < 7) {
       return res.status(400).json({ error: 'Please provide a valid mobile number or leave it empty.' });
@@ -454,8 +456,145 @@ export function registerAuthOnboardingRoutes(app: Express, deps: AuthOnboardingD
     if (store.users.some((u) => u.tenantId === auth.tenantId && u.email.toLowerCase() === emailNorm)) {
       return res.status(409).json({ error: 'A user with this email already exists in this workspace.' });
     }
-    if (cols.authUsers.some((u) => u.email.toLowerCase() === emailNorm)) {
-      return res.status(409).json({ error: 'An account with this email already exists.' });
+    if (existingAuth) {
+      if (auth.platformScope !== 'platform') {
+        return res.status(409).json({ error: 'An account with this email already exists.' });
+      }
+
+      const nowIso = new Date().toISOString();
+      if (existingAuth.platformScope === 'tenant') {
+        if (!existingAuth.allowedTenantIds.includes(auth.tenantId)) {
+          existingAuth.allowedTenantIds = Array.from(new Set([...existingAuth.allowedTenantIds, auth.tenantId]));
+        }
+        if ((requestedRole === 'Admin' || requestedRole === 'Owner') && existingAuth.actorRole !== 'business_admin') {
+          existingAuth.actorRole = 'business_admin';
+          existingAuth.role = 'Admin';
+        }
+        existingAuth.updatedAt = nowIso;
+      }
+
+      const teamUser: TeamUser = {
+        id: `u_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+        tenantId: auth.tenantId,
+        name: effectiveName,
+        email: emailNorm,
+        phone: phoneNorm || existingAuth.phone || undefined,
+        role: requestedRole,
+        title:
+          (title || '').trim() ||
+          (existingAuth.platformScope === 'platform' && existingAuth.actorRole === 'owner'
+            ? 'Owner / Business Admin'
+            : requestedRole === 'Admin'
+              ? 'Business Admin'
+              : requestedRole),
+        avatarUrl: existingAuth.avatarUrl,
+        status:
+          existingAuth.status === 'active'
+            ? 'active'
+            : existingAuth.status === 'disabled'
+              ? 'disabled'
+              : 'invited',
+        activeConversations: 0,
+        avgResponseMinutes: 0,
+      };
+
+      if (requestedRole === 'Admin' || requestedRole === 'Owner') {
+        if (!Array.isArray(store.accountAdmins)) store.accountAdmins = [];
+        if (
+          !store.accountAdmins.some(
+            (a) => a.scopeType === 'business' && a.scopeId === auth.tenantId && a.email.toLowerCase() === emailNorm
+          )
+        ) {
+          store.accountAdmins.unshift({
+            id: `adm_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+            scopeType: 'business',
+            scopeId: auth.tenantId,
+            name: teamUser.name,
+            email: emailNorm,
+            phone: teamUser.phone,
+            title: teamUser.title,
+            status: existingAuth.status === 'disabled' ? 'suspended' : 'active',
+            createdByName: auth.name,
+            createdAt: nowIso,
+          });
+        }
+      }
+
+      if (usePostgres()) {
+        await db.transaction(async (tx) => {
+          await tx.insert(teamUsers).values({
+            id: teamUser.id,
+            tenantId: teamUser.tenantId,
+            name: teamUser.name,
+            email: teamUser.email,
+            role: teamUser.role,
+            title: teamUser.title,
+            avatarUrl: teamUser.avatarUrl ?? null,
+            status: teamUser.status,
+            activeConversations: teamUser.activeConversations,
+            avgResponseMinutes: teamUser.avgResponseMinutes,
+          });
+          await tx
+            .update(authUsers)
+            .set({
+              role: existingAuth.role,
+              actorRole: existingAuth.actorRole,
+              allowedTenantIdsJson: existingAuth.allowedTenantIds,
+              updatedAt: existingAuth.updatedAt,
+            })
+            .where(eq(authUsers.id, existingAuth.id));
+        });
+        markAuthUserHashFromPostgres(existingAuth);
+      }
+
+      store.users.push(teamUser);
+
+      let invitationPayload:
+        | {
+            invitation: UserInvitationPublic;
+            delivery: DeliveryResult;
+            activationUrl: string;
+          }
+        | undefined;
+
+      if (existingAuth.status === 'pending_activation') {
+        const tenant = store.tenants.find((t) => t.id === auth.tenantId);
+        const issued = await issueInvitationForUser({
+          req,
+          user: existingAuth,
+          createdByUserId: auth.id,
+          createdByName: auth.name,
+          workspaceName: tenant?.name || 'MARKA CRM',
+        });
+        invitationPayload = {
+          invitation: toPublicInvitation(issued.invitation),
+          delivery: issued.delivery,
+          activationUrl: issued.activationUrl,
+        };
+      }
+
+      auditLogger(
+        auth.tenantId,
+        auth.name,
+        `Assigned existing account ${teamUser.name} (${requestedRole})`,
+        'user',
+        teamUser.id
+      );
+      logSecurityEvent('auth.existing_user_assigned_tenant', {
+        actorId: auth.id,
+        targetUserId: existingAuth.id,
+        tenantId: auth.tenantId,
+        role: requestedRole,
+      });
+      storeSaver();
+      if (usePostgres()) await flushStore();
+
+      return res.status(201).json({
+        user: teamUser,
+        authAccount: toPublicAuthUser(existingAuth, authService.resolveAllowedTenants(store, existingAuth)),
+        existingAccountAssigned: true,
+        ...invitationPayload,
+      });
     }
 
     const derivedActorRole =

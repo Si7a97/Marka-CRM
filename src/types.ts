@@ -77,7 +77,21 @@ export interface Tenant {
   address?: string;
   /** Computed server flag indicating this tenant is the Root Owner's own primary company workspace. */
   isOwnerCompany?: boolean;
+  /** Computed per-request flag indicating the authenticated actor can manage this business's profile, build, and social accounts. */
+  canManageBusiness?: boolean;
   createdAt: string;
+}
+
+export interface AssignablePlatformUser {
+  id: string;
+  name: string;
+  email: string;
+  phone?: string;
+  role: RoleName;
+  actorRole: ActorRole;
+  hierarchyRole: HierarchyRole;
+  allowedTenantIds: string[];
+  avatarUrl?: string;
 }
 
 export interface OwnerProfilePublic {

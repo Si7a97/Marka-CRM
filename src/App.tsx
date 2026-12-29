@@ -382,7 +382,9 @@ export default function App() {
   const isBusinessAdmin = Boolean(authUser && authUser.hierarchyRole === 'business_admin');
   const isRestrictedEditor = Boolean(authUser) && !isPlatformScope && !isBusinessAdmin;
   const canManageActiveBusiness = Boolean(
-    isBusinessAdmin || (isRootOwner && Boolean(workspace?.tenant?.isOwnerCompany))
+    typeof workspace?.tenant?.canManageBusiness === 'boolean'
+      ? workspace.tenant.canManageBusiness
+      : isBusinessAdmin || (isRootOwner && Boolean(workspace?.tenant?.isOwnerCompany))
   );
 
   const isPageAllowedForRole = useCallback(
@@ -505,6 +507,9 @@ export default function App() {
         }
         integrationsSubTab={settingsIntegrationsSubTab}
         onSelectSettingsTab={(nextTab, sub) => {
+          if (effectivePage !== 'settings' && effectivePage !== 'ai_agents') {
+            setPrevNonSettingsPage(effectivePage);
+          }
           setSettingsInitialTab(clampSettingsTabForRole(nextTab));
           if (sub) setSettingsIntegrationsSubTab(sub);
           setActivePage('settings');
@@ -893,6 +898,7 @@ export default function App() {
               tenants={workspace.tenants}
               session={workspace.session}
               users={workspace.users}
+              assignableUsers={workspace.assignableUsers || []}
               tags={workspace.tags}
               customFields={workspace.customFields}
               pipelines={workspace.pipelines}
@@ -1299,6 +1305,7 @@ export default function App() {
             <BusinessBuildPage
               tenant={workspace.tenant}
               accountAdmins={workspace.accountAdmins || []}
+              assignableUsers={workspace.assignableUsers || []}
               session={workspace.session}
               activeActor={activeActor}
               isBusinessAdmin={canManageActiveBusiness}
@@ -1332,35 +1339,22 @@ export default function App() {
                   ...body,
                   createdByName: activeActor.name,
                 });
-                setWorkspace((prev) =>
-                  prev
-                    ? { ...prev, accountAdmins: [res.admin, ...(prev.accountAdmins || [])] }
-                    : prev
-                );
+                await loadData(tenantId);
                 showToast(
                   lang === 'ar'
-                    ? `تم إضافة مستخدم البيزنس "${res.admin.name}".`
-                    : `Added business user "${res.admin.name}".`
+                    ? res.existingAccountAssigned
+                      ? `تم تعيين "${res.admin.name}" في "${workspace.tenant.name}" بنجاح.`
+                      : `تم إضافة مستخدم البيزنس "${res.admin.name}".`
+                    : res.existingAccountAssigned
+                      ? `Assigned existing user "${res.admin.name}" to "${workspace.tenant.name}".`
+                      : `Added business user "${res.admin.name}".`
                 );
               }}
               onDeleteAdmin={async (id) => {
                 try {
-                  const removed = (workspace.accountAdmins || []).find((a) => a.id === id);
                   await api.deleteAdmin(tenantId, id);
-                  setWorkspace((prev) =>
-                    prev
-                      ? {
-                          ...prev,
-                          accountAdmins: (prev.accountAdmins || []).filter((a) => a.id !== id),
-                          users: removed
-                            ? prev.users.filter(
-                                (u) => u.email.toLowerCase() !== removed.email.toLowerCase()
-                              )
-                            : prev.users,
-                        }
-                      : prev
-                  );
-                  showToast(lang === 'ar' ? 'تم حذف المستخدم.' : 'User removed.');
+                  await loadData(tenantId);
+                  showToast(lang === 'ar' ? 'تمت إزالة المستخدم من هذه الشركة.' : 'User removed from this business.');
                 } catch (err) {
                   showToast(
                     err instanceof Error

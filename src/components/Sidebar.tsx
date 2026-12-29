@@ -178,9 +178,7 @@ export function Sidebar({
     },
   ];
 
-  const visibleTenants = isPlatformScope
-    ? tenants
-    : tenants.filter((ten) => ten.id === currentTenant.id);
+  const visibleTenants = tenants;
 
   const roleBadgeLabel =
     activeActor.role === 'owner'
@@ -222,7 +220,11 @@ export function Sidebar({
         >
           <div
             onClick={() => {
-              onNavigate('settings');
+              if (onSelectSettingsTab) {
+                onSelectSettingsTab('profile');
+              } else {
+                onNavigate('settings');
+              }
               onCloseMobile();
             }}
             className="flex items-center gap-2 min-w-0 cursor-pointer hover:opacity-85 transition-opacity"
@@ -256,8 +258,8 @@ export function Sidebar({
         </div>
       </div>
 
-      {/* Multi-Tenant Switcher (hidden for single-business users or single authorized workspace) */}
-      {!isBusinessUser && visibleTenants.length > 1 && (
+      {/* Multi-Tenant Switcher (shown whenever the signed-in account has access to multiple businesses) */}
+      {visibleTenants.length > 1 && (
         <div className="px-4 pt-2 pb-2 shrink-0">
           <label className="block text-[11px] font-medium mb-1.5 px-1" style={{ color: 'var(--ar-text-muted)' }}>
             {t('workspace', lang)}

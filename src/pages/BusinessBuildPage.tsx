@@ -14,6 +14,7 @@ import {
 import type {
   AccountAdmin,
   ActiveActor,
+  AssignablePlatformUser,
   RoleName,
   Tenant,
   WhatsAppSession,
@@ -26,6 +27,7 @@ import { MarkaLogo } from '../components/MarkaLogo.tsx';
 interface BusinessBuildPageProps {
   tenant: Tenant;
   accountAdmins: AccountAdmin[];
+  assignableUsers?: AssignablePlatformUser[];
   session: WhatsAppSession | null;
   activeActor: ActiveActor;
   isBusinessAdmin: boolean;
