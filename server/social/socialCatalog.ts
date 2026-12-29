@@ -207,11 +207,11 @@ export function getInstagramLoginRequestedScopes(includeOptional: boolean): stri
 
 /** Extracts scope names from Meta's "Invalid Scopes: a, b, c" error messages. */
 export function parseInvalidScopesFromError(errorText: string): string[] {
-  const match = errorText.match(/invalid\s+scopes?\s*:\s*([^\n.;]+)/i);
+  const match = errorText.match(/invalid\s+scopes?\s*:\s*([^\n;]+)/i);
   if (!match) return [];
   return match[1]
     .split(/[,\s]+/)
-    .map((s) => s.trim())
+    .map((s) => s.trim().replace(/[.)]+$/, ''))
     .filter(Boolean);
 }
 
@@ -223,7 +223,9 @@ export function evaluateOptionalScopeFallback(
   mode: SocialOAuthMode,
   errorText: string
 ): { shouldFallback: boolean; offendingScopes: string[]; requiredConflicts: string[] } {
-  const isInvalidScopeError = /invalid\s+scopes?/i.test(errorText);
+  const isInvalidScopeError =
+    /invalid\s+scopes?/i.test(errorText) ||
+    (mode === 'tiktok' && /invalid_scope|scope_not_authorized|scope_permission_missed/i.test(errorText));
   if (!isInvalidScopeError) {
     return { shouldFallback: false, offendingScopes: [], requiredConflicts: [] };
   }
@@ -280,9 +282,9 @@ export const SOCIAL_CAPABILITIES: Record<SocialPlatform, {
     publishing: true,
     insights: false,
     notes: [
-      'TikTok Login Kit + Display API expose profile, stats and video listing only.',
+      'TikTok Login Kit v2 + Display API expose profile, stats and video listing only (user.info.basic required; profile/stats/video scopes optional).',
       'TikTok does NOT expose direct messaging (inbox) or comment management to this app; no DM capability is simulated.',
-      'Publishing requires video.publish / video.upload after an app audit.',
+      'Content Posting API supports videos and JPEG/WebP photo carousels via PULL_FROM_URL on a verified HTTPS domain; public direct posts require TikTok app audit (otherwise SELF_ONLY or draft).',
     ],
   },
 };

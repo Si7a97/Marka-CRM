@@ -8,7 +8,11 @@ import { TIKTOK_API_BASE } from './socialConfig.ts';
  * - Login Kit Web:         https://developers.tiktok.com/doc/login-kit-web
  * - Display API User Info: https://developers.tiktok.com/doc/tiktok-api-v2-get-user-info
  * - Video List API:        https://developers.tiktok.com/doc/tiktok-api-v2-video-list
- * - Content Posting API:   https://developers.tiktok.com/doc/content-posting-api-reference-direct-post
+ * - Content Posting API:
+ *   - Creator Info:        https://developers.tiktok.com/doc/content-posting-api-reference-query-creator-info
+ *   - Video Direct Post:   https://developers.tiktok.com/doc/content-posting-api-reference-direct-post
+ *   - Photo Post:          https://developers.tiktok.com/doc/content-posting-api-reference-photo-post
+ *   - Status Fetch:        https://developers.tiktok.com/doc/content-posting-api-reference-get-video-status
  *
  * TikTok does NOT expose direct messaging (inbox) or comment reply management via
  * Login Kit / Display API. Those capabilities are explicitly declined — never simulated.
@@ -26,12 +30,21 @@ export class TikTokApiError extends Error {
   }
 }
 
+export type TikTokPrivacyLevel =
+  | 'PUBLIC_TO_EVERYONE'
+  | 'MUTUAL_FOLLOW_FRIENDS'
+  | 'FOLLOWER_OF_CREATOR'
+  | 'SELF_ONLY';
+
 export interface TikTokUserProfile {
   openId: string;
   unionId?: string;
   displayName: string;
   username?: string;
   avatarUrl?: string;
+  bioDescription?: string;
+  profileDeepLink?: string;
+  isVerified?: boolean;
   followerCount?: number;
   followingCount?: number;
   likesCount?: number;
@@ -51,6 +64,68 @@ export interface TikTokVideoSummary {
   shareCount?: number;
 }
 
+export interface TikTokCreatorInfo {
+  creatorAvatarUrl?: string;
+  creatorUsername?: string;
+  creatorNickname?: string;
+  privacyLevelOptions: TikTokPrivacyLevel[];
+  commentDisabled?: boolean;
+  duetDisabled?: boolean;
+  stitchDisabled?: boolean;
+  maxVideoPostDurationSec?: number;
+}
+
+export interface TikTokPublishStatus {
+  status: string;
+  failReason?: string;
+  publiclyAvailablePostIds: string[];
+  uploadedBytes?: number;
+}
+
+export function formatTikTokError(err: unknown): string {
+  if (!(err instanceof TikTokApiError)) {
+    return err instanceof Error ? err.message : 'TikTok request failed.';
+  }
+  const code = (err.code || '').toLowerCase();
+  if (code === 'unaudited_client_can_only_post_to_private_accounts') {
+    return 'TikTok app is not yet audited for public direct posting. Use privacy "SELF_ONLY" or Inbox Draft mode until TikTok approves your Content Posting API audit.';
+  }
+  if (code === 'url_ownership_unverified') {
+    return 'TikTok rejected the media URL because its domain/URL prefix is not verified in TikTok Developer Portal → Manage Apps → Content Posting API → URL properties.';
+  }
+  if (code === 'scope_not_authorized' || code === 'scope_permission_missed') {
+    return `Missing required TikTok scope (${err.message}). Enable the product/scope in TikTok Developer Portal and reconnect this account.`;
+  }
+  if (code === 'access_token_invalid') {
+    return 'TikTok access token is expired or revoked. Refresh or reconnect this account.';
+  }
+  if (code === 'picture_size_check_failed' || code === 'invalid_file_upload') {
+    return `TikTok media validation failed (${err.message}). Photos must be JPEG or WebP (PNG/HEIC are rejected).`;
+  }
+  if (code === 'spam_risk_too_many_pending_share') {
+    return 'TikTok rejected the request because there are too many pending draft uploads for this creator. Open the TikTok app to review pending drafts.';
+  }
+  if (code === 'rate_limit_exceeded') {
+    return 'TikTok API rate limit exceeded. Wait a moment and retry.';
+  }
+  return err.code ? `${err.message} (${err.code})` : err.message;
+}
+
+function buildTikTokUserInfoFields(grantedScopes?: string[]): string {
+  const basic = ['open_id', 'union_id', 'avatar_url', 'display_name'];
+  const profile = ['username', 'bio_description', 'profile_deep_link', 'is_verified'];
+  const stats = ['follower_count', 'following_count', 'likes_count', 'video_count'];
+
+  if (!grantedScopes || grantedScopes.length === 0) {
+    return [...basic, ...profile, ...stats].join(',');
+  }
+  const set = new Set(grantedScopes.map((s) => s.trim().toLowerCase()).filter(Boolean));
+  const fields = [...basic];
+  if (set.has('user.info.profile')) fields.push(...profile);
+  if (set.has('user.info.stats')) fields.push(...stats);
+  return fields.join(',');
+}
+
 async function tiktokFetchJson<T>(
   url: string,
   init: RequestInit,
@@ -68,35 +143,59 @@ async function tiktokFetchJson<T>(
       json.error?.code
     );
   }
-  return (json.data ?? (json as unknown as T));
+  return json.data ?? (json as unknown as T);
 }
 
+/**
+ * Fetches TikTok user profile strictly matching granted scopes.
+ * Automatically falls back to `user.info.basic` fields if optional profile/stats
+ * scopes are rejected with `scope_not_authorized` / `scope_permission_missed`.
+ */
 export async function getTikTokUserInfo(
   accessToken: string,
-  fetchFn: typeof fetch = fetch
+  fetchFn: typeof fetch = fetch,
+  grantedScopes?: string[]
 ): Promise<TikTokUserProfile> {
-  const fields =
-    'open_id,union_id,avatar_url,display_name,username,follower_count,following_count,likes_count,video_count';
-  const data = await tiktokFetchJson<{
-    user?: {
-      open_id?: string;
-      union_id?: string;
-      avatar_url?: string;
-      display_name?: string;
-      username?: string;
-      follower_count?: number;
-      following_count?: number;
-      likes_count?: number;
-      video_count?: number;
-    };
-  }>(
-    `${TIKTOK_API_BASE}/v2/user/info/?fields=${encodeURIComponent(fields)}`,
-    {
-      method: 'GET',
-      headers: { Authorization: `Bearer ${accessToken}` },
-    },
-    fetchFn
-  );
+  const fetchWithFields = (fields: string) =>
+    tiktokFetchJson<{
+      user?: {
+        open_id?: string;
+        union_id?: string;
+        avatar_url?: string;
+        display_name?: string;
+        username?: string;
+        bio_description?: string;
+        profile_deep_link?: string;
+        is_verified?: boolean;
+        follower_count?: number;
+        following_count?: number;
+        likes_count?: number;
+        video_count?: number;
+      };
+    }>(
+      `${TIKTOK_API_BASE}/v2/user/info/?fields=${encodeURIComponent(fields)}`,
+      {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${accessToken}` },
+      },
+      fetchFn
+    );
+
+  const requestedFields = buildTikTokUserInfoFields(grantedScopes);
+  let data;
+  try {
+    data = await fetchWithFields(requestedFields);
+  } catch (err) {
+    if (
+      err instanceof TikTokApiError &&
+      (err.code === 'scope_permission_missed' || err.code === 'scope_not_authorized') &&
+      requestedFields !== 'open_id,union_id,avatar_url,display_name'
+    ) {
+      data = await fetchWithFields('open_id,union_id,avatar_url,display_name');
+    } else {
+      throw err;
+    }
+  }
 
   const u = data.user || {};
   if (!u.open_id) {
@@ -108,6 +207,9 @@ export async function getTikTokUserInfo(
     displayName: u.display_name || u.username || `TikTok ${u.open_id.slice(0, 8)}`,
     username: u.username,
     avatarUrl: u.avatar_url,
+    bioDescription: u.bio_description,
+    profileDeepLink: u.profile_deep_link,
+    isVerified: u.is_verified,
     followerCount: u.follower_count,
     followingCount: u.following_count,
     likesCount: u.likes_count,
@@ -162,14 +264,64 @@ export async function listTikTokVideos(
 }
 
 /**
+ * Queries TikTok Creator Info before initializing a direct post (Content Posting API v2).
+ * Requires `video.publish`.
+ */
+export async function queryTikTokCreatorInfo(
+  accessToken: string,
+  fetchFn: typeof fetch = fetch
+): Promise<TikTokCreatorInfo> {
+  const data = await tiktokFetchJson<{
+    creator_avatar_url?: string;
+    creator_username?: string;
+    creator_nickname?: string;
+    privacy_level_options?: TikTokPrivacyLevel[];
+    comment_disabled?: boolean;
+    duet_disabled?: boolean;
+    stitch_disabled?: boolean;
+    max_video_post_duration_sec?: number;
+  }>(
+    `${TIKTOK_API_BASE}/v2/post/publish/creator_info/query/`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json; charset=UTF-8',
+      },
+      body: '{}',
+    },
+    fetchFn
+  );
+
+  return {
+    creatorAvatarUrl: data.creator_avatar_url,
+    creatorUsername: data.creator_username,
+    creatorNickname: data.creator_nickname,
+    privacyLevelOptions: Array.isArray(data.privacy_level_options) ? data.privacy_level_options : [],
+    commentDisabled: data.comment_disabled,
+    duetDisabled: data.duet_disabled,
+    stitchDisabled: data.stitch_disabled,
+    maxVideoPostDurationSec: data.max_video_post_duration_sec,
+  };
+}
+
+/**
  * Initiates a video publish from a verified HTTPS URL using TikTok Content Posting API v2.
- * Requires the `video.publish` (direct post) or `video.upload` (inbox draft) scope and app audit.
+ * Requires the `video.publish` (direct post) or `video.upload` (inbox draft) scope and app audit for public posts.
  */
 export async function initTikTokVideoPublish(
   accessToken: string,
-  input: { videoUrl: string; title?: string; privacyLevel?: 'PUBLIC_TO_EVERYONE' | 'MUTUAL_FOLLOW_FRIENDS' | 'SELF_ONLY'; mode?: 'direct' | 'draft' },
+  input: {
+    videoUrl: string;
+    title?: string;
+    privacyLevel?: TikTokPrivacyLevel;
+    mode?: 'direct' | 'draft';
+  },
   fetchFn: typeof fetch = fetch
 ): Promise<{ publishId: string }> {
+  if (!input.videoUrl.startsWith('https://')) {
+    throw new TikTokApiError('TikTok PULL_FROM_URL requires a public HTTPS video URL on a verified domain.', 400);
+  }
   const endpoint =
     input.mode === 'draft'
       ? `${TIKTOK_API_BASE}/v2/post/publish/inbox/video/init/`
@@ -180,7 +332,7 @@ export async function initTikTokVideoPublish(
       ? { source_info: { source: 'PULL_FROM_URL', video_url: input.videoUrl } }
       : {
           post_info: {
-            title: (input.title || '').slice(0, 150),
+            title: (input.title || '').slice(0, 2200),
             privacy_level: input.privacyLevel || 'SELF_ONLY',
           },
           source_info: {
@@ -206,6 +358,117 @@ export async function initTikTokVideoPublish(
     throw new TikTokApiError('TikTok did not return a publish_id.', 502);
   }
   return { publishId: data.publish_id };
+}
+
+/**
+ * Initiates a photo post (1–35 JPEG/WebP images) from verified HTTPS URLs via TikTok Content Posting API v2.
+ * Requires `video.publish` (DIRECT_POST) or `video.upload` (MEDIA_UPLOAD draft).
+ */
+export async function initTikTokPhotoPublish(
+  accessToken: string,
+  input: {
+    photoUrls: string[];
+    title?: string;
+    description?: string;
+    privacyLevel?: TikTokPrivacyLevel;
+    mode?: 'direct' | 'draft';
+    coverIndex?: number;
+  },
+  fetchFn: typeof fetch = fetch
+): Promise<{ publishId: string }> {
+  const urls = input.photoUrls.map((u) => u.trim()).filter(Boolean);
+  if (urls.length === 0 || urls.length > 35) {
+    throw new TikTokApiError('TikTok photo posts require between 1 and 35 JPEG/WebP image URLs.', 400);
+  }
+  if (urls.some((u) => !u.startsWith('https://'))) {
+    throw new TikTokApiError('TikTok photo URLs must use https:// on a domain verified in TikTok Developer Portal.', 400);
+  }
+
+  const isDraft = input.mode === 'draft';
+  const body = isDraft
+    ? {
+        media_type: 'PHOTO',
+        post_mode: 'MEDIA_UPLOAD',
+        post_info: {
+          title: (input.title || '').slice(0, 90),
+          description: (input.description || input.title || '').slice(0, 4000),
+        },
+        source_info: {
+          source: 'PULL_FROM_URL',
+          photo_cover_index: input.coverIndex ?? 0,
+          photo_images: urls,
+        },
+      }
+    : {
+        media_type: 'PHOTO',
+        post_mode: 'DIRECT_POST',
+        post_info: {
+          title: (input.title || '').slice(0, 90),
+          description: (input.description || input.title || '').slice(0, 4000),
+          privacy_level: input.privacyLevel || 'SELF_ONLY',
+          auto_add_music: true,
+        },
+        source_info: {
+          source: 'PULL_FROM_URL',
+          photo_cover_index: input.coverIndex ?? 0,
+          photo_images: urls,
+        },
+      };
+
+  const data = await tiktokFetchJson<{ publish_id?: string }>(
+    `${TIKTOK_API_BASE}/v2/post/publish/content/init/`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json; charset=UTF-8',
+      },
+      body: JSON.stringify(body),
+    },
+    fetchFn
+  );
+
+  if (!data.publish_id) {
+    throw new TikTokApiError('TikTok did not return a publish_id for photo post.', 502);
+  }
+  return { publishId: data.publish_id };
+}
+
+/**
+ * Fetches asynchronous publishing status for a TikTok video or photo publish_id.
+ * Status values include: PROCESSING_DOWNLOAD, PROCESSING_UPLOAD, SEND_TO_AUDIT, PUBLISH_COMPLETE, FAILED.
+ */
+export async function getTikTokPublishStatus(
+  accessToken: string,
+  publishId: string,
+  fetchFn: typeof fetch = fetch
+): Promise<TikTokPublishStatus> {
+  const data = await tiktokFetchJson<{
+    status?: string;
+    fail_reason?: string;
+    publicaly_available_post_id?: Array<string | number>;
+    uploaded_bytes?: number;
+  }>(
+    `${TIKTOK_API_BASE}/v2/post/publish/status/fetch/`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json; charset=UTF-8',
+      },
+      body: JSON.stringify({ publish_id: publishId }),
+    },
+    fetchFn
+  );
+
+  return {
+    status: data.status || 'UNKNOWN',
+    failReason: data.fail_reason || undefined,
+    publiclyAvailablePostIds: Array.isArray(data.publicaly_available_post_id)
+      ? data.publicaly_available_post_id.map(String)
+      : [],
+    uploadedBytes: typeof data.uploaded_bytes === 'number' ? data.uploaded_bytes : undefined,
+  };
 }
 
 /**

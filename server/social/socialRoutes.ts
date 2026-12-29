@@ -88,9 +88,13 @@ import {
   type MetaAttachmentType,
 } from './metaAdapter.ts';
 import {
+  formatTikTokError,
+  getTikTokPublishStatus,
   getTikTokUserInfo,
+  initTikTokPhotoPublish,
   initTikTokVideoPublish,
   listTikTokVideos,
+  queryTikTokCreatorInfo,
   TikTokApiError,
   verifyTikTokWebhookSignature,
 } from './tiktokAdapter.ts';
@@ -531,11 +535,11 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
 
     if (providerError) {
       // Single-shot safe fallback: only if CSRF/state passed, this was a 'full' request,
-      // and Meta reported Invalid Scopes strictly for optional (non-required) scopes.
+      // and the provider reported invalid/unauthorized optional (non-required) scopes.
       if (
         verified.ok &&
         verified.payload.scopeTier !== 'required_only' &&
-        (flow === 'facebook' || flow === 'instagram' || flow === 'instagram_login')
+        (flow === 'facebook' || flow === 'instagram' || flow === 'instagram_login' || flow === 'tiktok')
       ) {
         const fallback = evaluateOptionalScopeFallback(flow, providerError);
         if (fallback.shouldFallback) {
@@ -545,12 +549,14 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
             userName: verified.payload.userName,
             platform: flow,
             scopeTier: 'required_only',
-            usePkce: false,
+            usePkce: flow === 'tiktok',
           });
           const retryBuilt =
             flow === 'instagram_login'
               ? buildInstagramLoginAuthorizeUrl(retryState.state, false)
-              : buildMetaAuthorizeUrl(flow, retryState.state, false);
+              : flow === 'tiktok'
+                ? buildTikTokAuthorizeUrl(retryState.state, retryState.codeChallenge!, false)
+                : buildMetaAuthorizeUrl(flow, retryState.state, false);
           if (retryBuilt.ok) {
             setNonceCookie(res, retryState.nonce);
             pushSyncLog({
@@ -855,11 +861,11 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       // TikTok Login Kit v2
       const cfg = getTikTokConfig();
       const tok = await exchangeTikTokCodeForTokens(code, cfg.redirectUri, verified.codeVerifier, fetchFn);
-      const profile = await getTikTokUserInfo(tok.accessToken, fetchFn);
       const grantedScopes = tok.scope
         .split(/[,\s]+/)
         .map((s) => s.trim())
         .filter(Boolean);
+      const profile = await getTikTokUserInfo(tok.accessToken, fetchFn, grantedScopes);
       const existing = findSocialAccountByProvider('tiktok', profile.openId);
       const id =
         existing && existing.tenantId === tenantId
@@ -885,6 +891,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         providerIdentifiers: {
           openId: profile.openId,
           ...(profile.unionId ? { unionId: profile.unionId } : {}),
+          ...(tok.refreshExpiresAt ? { refreshTokenExpiresAt: tok.refreshExpiresAt } : {}),
           ...(typeof profile.followerCount === 'number' ? { followerCount: String(profile.followerCount) } : {}),
           ...(typeof profile.likesCount === 'number' ? { likesCount: String(profile.likesCount) } : {}),
           ...(typeof profile.videoCount === 'number' ? { videoCount: String(profile.videoCount) } : {}),
@@ -934,6 +941,67 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     return account;
   }
 
+  /**
+   * Returns a valid TikTok access token, automatically refreshing via encrypted refresh_token
+   * when expired or within 5 minutes of expiration (TikTok access tokens expire every 24h).
+   */
+  async function ensureFreshTikTokToken(account: SocialAccountRecord): Promise<string> {
+    if (!account.accessTokenEnc) {
+      throw new TikTokApiError('TikTok account is disconnected. Reconnect via OAuth.', 401, 'access_token_invalid');
+    }
+    const expiresMs = account.tokenExpiresAt ? new Date(account.tokenExpiresAt).getTime() : NaN;
+    const isNearExpiry = Number.isFinite(expiresMs) && expiresMs - Date.now() <= 5 * 60 * 1000;
+
+    if (!isNearExpiry || !account.refreshTokenEnc) {
+      return decryptSocialToken(account.accessTokenEnc);
+    }
+
+    try {
+      const refreshTok = decryptSocialToken(account.refreshTokenEnc);
+      const refreshed = await refreshTikTokAccessToken(refreshTok, fetchFn);
+      const granted = refreshed.scope
+        .split(/[,\s]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const now = new Date().toISOString();
+      updateSocialAccountTokens(account.id, {
+        accessTokenEnc: encryptSocialToken(refreshed.accessToken),
+        refreshTokenEnc: refreshed.refreshToken ? encryptSocialToken(refreshed.refreshToken) : account.refreshTokenEnc,
+        tokenExpiresAt: refreshed.expiresAt,
+        lastRefreshAt: now,
+        lastError: undefined,
+        status: 'connected',
+        scope: granted.length ? granted.join(',') : account.scope,
+        permissions: granted.length ? buildPermissionGrants('tiktok', granted) : account.permissions,
+        providerIdentifiers: {
+          ...account.providerIdentifiers,
+          ...(refreshed.refreshExpiresAt ? { refreshTokenExpiresAt: refreshed.refreshExpiresAt } : {}),
+        },
+      });
+      pushSyncLog({
+        tenantId: account.tenantId,
+        accountId: account.id,
+        platform: 'tiktok',
+        action: 'token_auto_refresh',
+        status: 'ok',
+        message: 'TikTok access token refreshed automatically before expiry.',
+      });
+      return refreshed.accessToken;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'TikTok automatic token refresh failed.';
+      setSocialAccountStatus(account.id, 'needs_reauth', msg);
+      pushSyncLog({
+        tenantId: account.tenantId,
+        accountId: account.id,
+        platform: 'tiktok',
+        action: 'token_auto_refresh',
+        status: 'failed',
+        message: msg,
+      });
+      throw new TikTokApiError(msg, 401, 'access_token_invalid');
+    }
+  }
+
   app.post('/api/v1/social/accounts/:id/refresh', requireAuth, requireSettingsManage, async (req, res) => {
     const account = resolveOwnedAccount(req, res);
     if (!account) return;
@@ -959,6 +1027,10 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
           status: 'connected',
           scope: granted.length ? granted.join(',') : account.scope,
           permissions: granted.length ? buildPermissionGrants('tiktok', granted) : account.permissions,
+          providerIdentifiers: {
+            ...account.providerIdentifiers,
+            ...(refreshed.refreshExpiresAt ? { refreshTokenExpiresAt: refreshed.refreshExpiresAt } : {}),
+          },
         });
         pushSyncLog({
           tenantId: account.tenantId,
@@ -1047,7 +1119,12 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     try {
       const token = decryptSocialToken(account.accessTokenEnc);
       if (account.platform === 'tiktok') {
-        const profile = await getTikTokUserInfo(token, fetchFn);
+        const freshTok = await ensureFreshTikTokToken(account);
+        const scopes = (account.scope || '')
+          .split(/[,\s]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const profile = await getTikTokUserInfo(freshTok, fetchFn, scopes);
         const updated = updateSocialAccountTokens(account.id, {
           accountName: profile.displayName,
           username: profile.username,
@@ -1298,11 +1375,11 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
           : await listInstagramMedia(account.providerAccountId, token, limit, fetchFn);
         return res.json({ platform: 'instagram', posts });
       }
-      const posts = await listTikTokVideos(token, limit, fetchFn);
+      const posts = await listTikTokVideos(await ensureFreshTikTokToken(account), limit, fetchFn);
       return res.json({ platform: 'tiktok', posts });
     } catch (err) {
       return res.status(mapProviderErrorStatus(err)).json({
-        error: err instanceof Error ? err.message : 'Failed to load posts.',
+        error: account.platform === 'tiktok' ? formatTikTokError(err) : err instanceof Error ? err.message : 'Failed to load posts.',
       });
     }
   });
@@ -1464,48 +1541,90 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
           return { ok: true, id: created.id, containerId: created.containerId };
         }
 
-        // TikTok
-        if (!input.videoUrl) {
-          return { ok: false, error: 'TikTok publishing requires a public videoUrl (PULL_FROM_URL).', status: 400 };
+        // TikTok (Content Posting API v2 — video + JPEG/WebP photo carousels)
+        const ttToken = await ensureFreshTikTokToken(target);
+        if (input.videoUrl) {
+          const created = await initTikTokVideoPublish(
+            ttToken,
+            {
+              videoUrl: input.videoUrl,
+              title: text || undefined,
+              mode: input.mode === 'draft' ? 'draft' : 'direct',
+              privacyLevel: input.privacyLevel,
+            },
+            fetchFn
+          );
+          pushSyncLog({
+            tenantId: target.tenantId,
+            accountId: target.id,
+            platform: 'tiktok',
+            action: 'publish',
+            status: 'ok',
+            message: `Initialized TikTok video publish (${created.publishId}). Poll publish-status for final state.`,
+          });
+          recordPublishedPost({
+            tenantId: target.tenantId,
+            accountId: target.id,
+            accountName: target.accountName,
+            platform: 'tiktok',
+            accountType: target.accountType,
+            mediaType: 'video',
+            caption: text || undefined,
+            mediaUrl: input.videoUrl,
+            externalPostId: created.publishId,
+            status: 'published',
+            publishedBy,
+          });
+          return { ok: true, id: created.publishId };
         }
-        const created = await initTikTokVideoPublish(
-          token,
-          {
-            videoUrl: input.videoUrl,
-            title: text || undefined,
-            mode: input.mode === 'draft' ? 'draft' : 'direct',
-            privacyLevel: input.privacyLevel,
-          },
-          fetchFn
-        );
-        pushSyncLog({
-          tenantId: target.tenantId,
-          accountId: target.id,
-          platform: 'tiktok',
-          action: 'publish',
-          status: 'ok',
-          message: `Initialized TikTok video publish (${created.publishId}).`,
-        });
-        recordPublishedPost({
-          tenantId: target.tenantId,
-          accountId: target.id,
-          accountName: target.accountName,
-          platform: 'tiktok',
-          accountType: target.accountType,
-          mediaType: 'video',
-          caption: text || undefined,
-          mediaUrl: input.videoUrl,
-          externalPostId: created.publishId,
-          status: 'published',
-          publishedBy,
-        });
-        return { ok: true, id: created.publishId };
+        if (input.imageUrl) {
+          const created = await initTikTokPhotoPublish(
+            ttToken,
+            {
+              photoUrls: [input.imageUrl],
+              title: text ? text.slice(0, 90) : undefined,
+              description: text || undefined,
+              mode: input.mode === 'draft' ? 'draft' : 'direct',
+              privacyLevel: input.privacyLevel,
+            },
+            fetchFn
+          );
+          pushSyncLog({
+            tenantId: target.tenantId,
+            accountId: target.id,
+            platform: 'tiktok',
+            action: 'publish',
+            status: 'ok',
+            message: `Initialized TikTok photo publish (${created.publishId}). Poll publish-status for final state.`,
+          });
+          recordPublishedPost({
+            tenantId: target.tenantId,
+            accountId: target.id,
+            accountName: target.accountName,
+            platform: 'tiktok',
+            accountType: target.accountType,
+            mediaType: 'image',
+            caption: text || undefined,
+            mediaUrl: input.imageUrl,
+            externalPostId: created.publishId,
+            status: 'published',
+            publishedBy,
+          });
+          return { ok: true, id: created.publishId };
+        }
+        return {
+          ok: false,
+          error: 'TikTok publishing requires a public HTTPS videoUrl or JPEG/WebP imageUrl on a verified domain (PULL_FROM_URL).',
+          status: 400,
+        };
       } catch (err) {
         const msg = isInstagramLoginAccount(target)
           ? formatInstagramLoginError(err)
-          : err instanceof Error
-            ? err.message
-            : 'Publishing failed.';
+          : target.platform === 'tiktok'
+            ? formatTikTokError(err)
+            : err instanceof Error
+              ? err.message
+              : 'Publishing failed.';
         if (isTokenExpiredError(err)) {
           setSocialAccountStatus(target.id, 'needs_reauth', msg);
         }
@@ -1679,13 +1798,32 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
           );
           extId = created.id;
         } else {
-          if (!videoUrl) throw new Error('TikTok publishing requires a public video URL (PULL_FROM_URL).');
-          const created = await initTikTokVideoPublish(
-            token,
-            { videoUrl, title: text || undefined, mode: mode === 'draft' ? 'draft' : 'direct', privacyLevel },
-            fetchFn
-          );
-          extId = created.publishId;
+          const ttToken = await ensureFreshTikTokToken(target);
+          if (videoUrl) {
+            const created = await initTikTokVideoPublish(
+              ttToken,
+              { videoUrl, title: text || undefined, mode: mode === 'draft' ? 'draft' : 'direct', privacyLevel },
+              fetchFn
+            );
+            extId = created.publishId;
+          } else if (imageUrl) {
+            const created = await initTikTokPhotoPublish(
+              ttToken,
+              {
+                photoUrls: [imageUrl],
+                title: text ? text.slice(0, 90) : undefined,
+                description: text || undefined,
+                mode: mode === 'draft' ? 'draft' : 'direct',
+                privacyLevel,
+              },
+              fetchFn
+            );
+            extId = created.publishId;
+          } else {
+            throw new Error(
+              'TikTok publishing requires a public HTTPS video URL or JPEG/WebP image URL on a verified domain (PULL_FROM_URL).'
+            );
+          }
         }
 
         pushSyncLog({
@@ -1723,9 +1861,11 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       } catch (err) {
         const msg = isInstagramLoginAccount(target)
           ? formatInstagramLoginError(err)
-          : err instanceof Error
-            ? err.message
-            : 'Publishing failed.';
+          : target.platform === 'tiktok'
+            ? formatTikTokError(err)
+            : err instanceof Error
+              ? err.message
+              : 'Publishing failed.';
         if (isTokenExpiredError(err)) setSocialAccountStatus(target.id, 'needs_reauth', msg);
         pushSyncLog({
           tenantId: target.tenantId,
@@ -1773,7 +1913,12 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     try {
       const token = decryptSocialToken(account.accessTokenEnc);
       if (account.platform === 'tiktok') {
-        const profile = await getTikTokUserInfo(token, fetchFn);
+        const freshTok = await ensureFreshTikTokToken(account);
+        const scopes = (account.scope || '')
+          .split(/[,\s]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const profile = await getTikTokUserInfo(freshTok, fetchFn, scopes);
         return res.json({
           platform: 'tiktok',
           note: 'TikTok Display API exposes account-level totals only (no time-series insights API for Login Kit apps).',
@@ -1808,8 +1953,42 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         });
       }
       return res.status(mapProviderErrorStatus(err)).json({
-        error: err instanceof Error ? err.message : 'Failed to load insights.',
+        error: account.platform === 'tiktok' ? formatTikTokError(err) : err instanceof Error ? err.message : 'Failed to load insights.',
       });
+    }
+  });
+
+  app.get('/api/v1/social/accounts/:id/tiktok/creator-info', requireAuth, requireSettingsView, async (req, res) => {
+    const account = resolveOwnedAccount(req, res);
+    if (!account) return;
+    if (account.platform !== 'tiktok') {
+      return res.status(400).json({ error: 'Creator info query is only available for TikTok accounts.' });
+    }
+    try {
+      const token = await ensureFreshTikTokToken(account);
+      const info = await queryTikTokCreatorInfo(token, fetchFn);
+      return res.json({ creatorInfo: info });
+    } catch (err) {
+      return res.status(mapProviderErrorStatus(err)).json({ error: formatTikTokError(err) });
+    }
+  });
+
+  app.get('/api/v1/social/accounts/:id/tiktok/publish-status', requireAuth, requireSettingsView, async (req, res) => {
+    const account = resolveOwnedAccount(req, res);
+    if (!account) return;
+    if (account.platform !== 'tiktok') {
+      return res.status(400).json({ error: 'Publish status check is only available for TikTok accounts.' });
+    }
+    const publishId = String(req.query.publishId || '').trim();
+    if (!publishId) {
+      return res.status(400).json({ error: 'publishId query parameter is required.' });
+    }
+    try {
+      const token = await ensureFreshTikTokToken(account);
+      const status = await getTikTokPublishStatus(token, publishId, fetchFn);
+      return res.json({ publishId, ...status });
+    } catch (err) {
+      return res.status(mapProviderErrorStatus(err)).json({ error: formatTikTokError(err) });
     }
   });
 

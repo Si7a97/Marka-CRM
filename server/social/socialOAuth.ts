@@ -128,8 +128,12 @@ export function createSocialOAuthState(
   let codeChallenge: string | undefined;
 
   if (input.usePkce) {
-    codeVerifier = crypto.randomBytes(32).toString('base64url');
-    codeChallenge = crypto.createHash('sha256').update(codeVerifier, 'ascii').digest('base64url');
+    // TikTok Login Kit v2 requires unreserved charset [A-Za-z0-9-._~] (43-128 chars)
+    // and HEX-encoded SHA-256 code_challenge (not base64url).
+    const pkceCharset = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~';
+    const bytes = crypto.randomBytes(64);
+    codeVerifier = Array.from(bytes, (b) => pkceCharset[b % pkceCharset.length]).join('');
+    codeChallenge = crypto.createHash('sha256').update(codeVerifier, 'ascii').digest('hex');
   }
 
   const payload: SocialOAuthStatePayload = {
@@ -348,6 +352,18 @@ export function buildTikTokAuthorizeUrl(
   if (missing.length > 0) {
     return { ok: false, error: `TikTok OAuth is not configured. Missing: ${missing.join(', ')}.` };
   }
+  if (cfg.redirectUri.includes('?') || cfg.redirectUri.includes('#')) {
+    return {
+      ok: false,
+      error: 'TIKTOK_REDIRECT_URI must be an absolute static URL with no query parameters or fragments.',
+    };
+  }
+  if (process.env['NODE_ENV'] === 'production' && !cfg.redirectUri.startsWith('https://')) {
+    return {
+      ok: false,
+      error: 'TIKTOK_REDIRECT_URI must use https:// in production.',
+    };
+  }
 
   const scopeList = getScopesForOAuthFlow('tiktok', includeOptionalScopes);
   const url = new URL(`${TIKTOK_AUTH_BASE}/v2/auth/authorize/`);
@@ -547,6 +563,51 @@ export interface TikTokTokenResult {
   scope: string;
   expiresIn?: number;
   expiresAt?: string;
+  refreshExpiresIn?: number;
+  refreshExpiresAt?: string;
+}
+
+interface TikTokRawTokenResponse {
+  access_token?: string;
+  refresh_token?: string;
+  open_id?: string;
+  scope?: string;
+  expires_in?: number;
+  refresh_expires_in?: number;
+  error_description?: string;
+  error?: string | { code?: string; message?: string };
+  data?: {
+    access_token?: string;
+    refresh_token?: string;
+    open_id?: string;
+    scope?: string;
+    expires_in?: number;
+    refresh_expires_in?: number;
+  };
+}
+
+function parseTikTokTokenResponse(json: TikTokRawTokenResponse, status: number, fallbackLabel: string): TikTokTokenResult {
+  const payload = json.access_token ? json : json.data;
+  if (!payload?.access_token) {
+    const errMsg =
+      json.error_description ||
+      (typeof json.error === 'string' ? json.error : json.error?.message) ||
+      `${fallbackLabel} (HTTP ${status}).`;
+    throw new Error(errMsg);
+  }
+  const expiresIn = typeof payload.expires_in === 'number' ? payload.expires_in : undefined;
+  const refreshExpiresIn =
+    typeof payload.refresh_expires_in === 'number' ? payload.refresh_expires_in : undefined;
+  return {
+    accessToken: payload.access_token,
+    refreshToken: payload.refresh_token,
+    openId: payload.open_id,
+    scope: payload.scope || '',
+    expiresIn,
+    expiresAt: expiresIn ? new Date(Date.now() + expiresIn * 1000).toISOString() : undefined,
+    refreshExpiresIn,
+    refreshExpiresAt: refreshExpiresIn ? new Date(Date.now() + refreshExpiresIn * 1000).toISOString() : undefined,
+  };
 }
 
 export async function exchangeTikTokCodeForTokens(
@@ -573,26 +634,15 @@ export async function exchangeTikTokCodeForTokens(
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: body.toString(),
   });
-  const json = (await res.json().catch(() => ({}))) as {
-    access_token?: string;
-    refresh_token?: string;
-    open_id?: string;
-    scope?: string;
-    expires_in?: number;
-    error_description?: string;
-    error?: string;
-  };
-  if (!res.ok || !json.access_token) {
-    throw new Error(json.error_description || json.error || `TikTok token exchange failed (HTTP ${res.status}).`);
+  const json = (await res.json().catch(() => ({}))) as TikTokRawTokenResponse;
+  if (!res.ok) {
+    throw new Error(
+      json.error_description ||
+        (typeof json.error === 'string' ? json.error : json.error?.message) ||
+        `TikTok token exchange failed (HTTP ${res.status}).`
+    );
   }
-  return {
-    accessToken: json.access_token,
-    refreshToken: json.refresh_token,
-    openId: json.open_id,
-    scope: json.scope || '',
-    expiresIn: json.expires_in,
-    expiresAt: typeof json.expires_in === 'number' ? new Date(Date.now() + json.expires_in * 1000).toISOString() : undefined,
-  };
+  return parseTikTokTokenResponse(json, res.status, 'TikTok token exchange failed');
 }
 
 export async function refreshTikTokAccessToken(
@@ -615,25 +665,18 @@ export async function refreshTikTokAccessToken(
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: body.toString(),
   });
-  const json = (await res.json().catch(() => ({}))) as {
-    access_token?: string;
-    refresh_token?: string;
-    open_id?: string;
-    scope?: string;
-    expires_in?: number;
-    error_description?: string;
-    error?: string;
-  };
-  if (!res.ok || !json.access_token) {
-    throw new Error(json.error_description || json.error || `TikTok token refresh failed (HTTP ${res.status}).`);
+  const json = (await res.json().catch(() => ({}))) as TikTokRawTokenResponse;
+  if (!res.ok) {
+    throw new Error(
+      json.error_description ||
+        (typeof json.error === 'string' ? json.error : json.error?.message) ||
+        `TikTok token refresh failed (HTTP ${res.status}).`
+    );
   }
+  const parsed = parseTikTokTokenResponse(json, res.status, 'TikTok token refresh failed');
   return {
-    accessToken: json.access_token,
-    refreshToken: json.refresh_token || refreshToken,
-    openId: json.open_id,
-    scope: json.scope || '',
-    expiresIn: json.expires_in,
-    expiresAt: typeof json.expires_in === 'number' ? new Date(Date.now() + json.expires_in * 1000).toISOString() : undefined,
+    ...parsed,
+    refreshToken: parsed.refreshToken || refreshToken,
   };
 }
 

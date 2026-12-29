@@ -190,6 +190,29 @@ export const socialApi = {
       `/social/accounts/${encodeURIComponent(id)}/insights`
     ),
 
+  getTikTokCreatorInfo: (id: string) =>
+    socialRequest<{
+      creatorInfo: {
+        creatorAvatarUrl?: string;
+        creatorUsername?: string;
+        creatorNickname?: string;
+        privacyLevelOptions: Array<'PUBLIC_TO_EVERYONE' | 'MUTUAL_FOLLOW_FRIENDS' | 'FOLLOWER_OF_CREATOR' | 'SELF_ONLY'>;
+        commentDisabled?: boolean;
+        duetDisabled?: boolean;
+        stitchDisabled?: boolean;
+        maxVideoPostDurationSec?: number;
+      };
+    }>(`/social/accounts/${encodeURIComponent(id)}/tiktok/creator-info`),
+
+  getTikTokPublishStatus: (id: string, publishId: string) =>
+    socialRequest<{
+      publishId: string;
+      status: string;
+      failReason?: string;
+      publiclyAvailablePostIds: string[];
+      uploadedBytes?: number;
+    }>(`/social/accounts/${encodeURIComponent(id)}/tiktok/publish-status?publishId=${encodeURIComponent(publishId)}`),
+
   getComments: (id: string, objectId: string) =>
     socialRequest<{ platform: SocialPlatform; comments: SocialCommentItem[] }>(
       `/social/accounts/${encodeURIComponent(id)}/comments?objectId=${encodeURIComponent(objectId)}`

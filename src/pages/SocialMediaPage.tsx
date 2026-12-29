@@ -392,8 +392,10 @@ export function SocialMediaPage({ tenantId, lang, onNavigate, onToast }: SocialM
   };
 
   const getAccountMediaWarning = (acc: SocialAccountPublic): string | null => {
-    if (acc.platform === 'tiktok' && pubMediaType !== 'video') {
-      return isAr ? 'TikTok يدعم نشر الفيديو (رابط عام) فقط' : 'TikTok supports public video URL only';
+    if (acc.platform === 'tiktok' && pubMediaType !== 'video' && pubMediaType !== 'image') {
+      return isAr
+        ? 'TikTok يدعم نشر الفيديو أو الصور (JPEG/WebP) برابط HTTPS على نطاق موثق'
+        : 'TikTok supports HTTPS video or JPEG/WebP photo URLs on a verified domain';
     }
     if (acc.accountType === 'instagram_business' && pubMediaType !== 'image') {
       return isAr
@@ -1468,34 +1470,41 @@ export function SocialMediaPage({ tenantId, lang, onNavigate, onToast }: SocialM
 
             {/* TikTok Options if selected */}
             {connectedAccounts.some((a) => selectedAccountIds.includes(a.id) && a.platform === 'tiktok') && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-lg p-3 border" style={{ borderColor: 'var(--ar-border)', backgroundColor: 'var(--ar-surface-muted)' }}>
-                <div className="space-y-1">
-                  <label className="text-[11px] font-semibold" style={{ color: 'var(--ar-text)' }}>
-                    {isAr ? 'وضع نشر TikTok' : 'TikTok Publish Mode'}
-                  </label>
-                  <select
-                    value={pubTikTokMode}
-                    onChange={(e) => setPubTikTokMode(e.target.value as 'draft' | 'direct')}
-                    className="ar-input w-full rounded-lg px-2.5 py-1.5 text-xs"
-                  >
-                    <option value="draft">{isAr ? 'مسودة في Inbox (Draft)' : 'Inbox Draft'}</option>
-                    <option value="direct">{isAr ? 'نشر مباشر (Direct Post)' : 'Direct Post'}</option>
-                  </select>
+              <div className="space-y-2.5 rounded-lg p-3 border" style={{ borderColor: 'var(--ar-border)', backgroundColor: 'var(--ar-surface-muted)' }}>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold" style={{ color: 'var(--ar-text)' }}>
+                      {isAr ? 'وضع نشر TikTok' : 'TikTok Publish Mode'}
+                    </label>
+                    <select
+                      value={pubTikTokMode}
+                      onChange={(e) => setPubTikTokMode(e.target.value as 'draft' | 'direct')}
+                      className="ar-input w-full rounded-lg px-2.5 py-1.5 text-xs"
+                    >
+                      <option value="draft">{isAr ? 'مسودة في Inbox (Draft)' : 'Inbox Draft'}</option>
+                      <option value="direct">{isAr ? 'نشر مباشر (Direct Post)' : 'Direct Post'}</option>
+                    </select>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-semibold" style={{ color: 'var(--ar-text)' }}>
+                      {isAr ? 'خصوصية TikTok' : 'TikTok Privacy'}
+                    </label>
+                    <select
+                      value={pubTikTokPrivacy}
+                      onChange={(e) => setPubTikTokPrivacy(e.target.value as typeof pubTikTokPrivacy)}
+                      className="ar-input w-full rounded-lg px-2.5 py-1.5 text-xs"
+                    >
+                      <option value="SELF_ONLY">Self Only</option>
+                      <option value="MUTUAL_FOLLOW_FRIENDS">Friends</option>
+                      <option value="PUBLIC_TO_EVERYONE">Public</option>
+                    </select>
+                  </div>
                 </div>
-                <div className="space-y-1">
-                  <label className="text-[11px] font-semibold" style={{ color: 'var(--ar-text)' }}>
-                    {isAr ? 'خصوصية TikTok' : 'TikTok Privacy'}
-                  </label>
-                  <select
-                    value={pubTikTokPrivacy}
-                    onChange={(e) => setPubTikTokPrivacy(e.target.value as typeof pubTikTokPrivacy)}
-                    className="ar-input w-full rounded-lg px-2.5 py-1.5 text-xs"
-                  >
-                    <option value="SELF_ONLY">Self Only</option>
-                    <option value="MUTUAL_FOLLOW_FRIENDS">Friends</option>
-                    <option value="PUBLIC_TO_EVERYONE">Public</option>
-                  </select>
-                </div>
+                <p className="text-[11px] leading-relaxed" style={{ color: 'var(--ar-text-secondary)' }}>
+                  {isAr
+                    ? 'متطلبات TikTok: رابط الوسائط يجب أن يكون HTTPS على نطاق موثّق في TikTok Developer Portal، والصور بصيغة JPEG/WebP فقط (يُرفض PNG/HEIC). قبل اجتياز مراجعة Content Posting API يُسمح فقط بالنشر الخاص (Self Only) أو المسودة.'
+                    : 'TikTok requirements: media URLs must be HTTPS on a domain verified in TikTok Developer Portal; photos must be JPEG/WebP only (PNG/HEIC rejected). Unaudited apps can only post as SELF_ONLY or Draft.'}
+                </p>
               </div>
             )}
 
