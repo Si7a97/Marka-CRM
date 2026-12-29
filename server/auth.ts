@@ -264,6 +264,35 @@ export function isBusinessAdminAuth(auth: AuthenticatedContext | undefined): boo
   return auth.hierarchyRole === 'business_admin';
 }
 
+export function getOwnerCompanyTenantId(
+  store: Pick<AppStoreData, 'authUsers' | 'authBootstrap' | 'tenants'>
+): string | undefined {
+  const authUsers = store.authUsers || [];
+  const rootId = store.authBootstrap?.rootOwnerUserId;
+  const rootUser =
+    (rootId ? authUsers.find((u) => u.id === rootId) : undefined) ||
+    authUsers.find((u) => u.platformScope === 'platform' && u.actorRole === 'owner');
+  if (rootUser?.tenantId) return rootUser.tenantId;
+  return store.tenants?.[0]?.id;
+}
+
+export function canManageBusinessWorkspace(
+  auth: AuthenticatedContext | undefined,
+  store: Pick<AppStoreData, 'authUsers' | 'authBootstrap' | 'tenants'>,
+  targetTenantId?: string
+): boolean {
+  if (!auth) return false;
+  const effectiveTenantId = targetTenantId || auth.tenantId;
+  if (auth.hierarchyRole === 'business_admin') {
+    return auth.allowedTenantIds.includes(effectiveTenantId);
+  }
+  if (auth.hierarchyRole === 'root_owner') {
+    const ownerCompanyId = getOwnerCompanyTenantId(store);
+    return Boolean(ownerCompanyId && effectiveTenantId === ownerCompanyId);
+  }
+  return false;
+}
+
 export function validatePasswordStrength(password: string): string | null {
   if (typeof password !== 'string' || password.length < 8) {
     return 'Password must be at least 8 characters long.';

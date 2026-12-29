@@ -192,14 +192,15 @@ import {
   startWorkflowGraphExecution,
 } from './workflows/graphEngine.ts';
 import {
+  canManageBusinessWorkspace,
   createAuthRateLimiter,
   createAuthService,
   getAccountAdminEffectiveRank,
   getHierarchyRank,
+  getOwnerCompanyTenantId,
   getTeamUserEffectiveRank,
   hashPassword,
   hasPermission,
-  isBusinessAdminAuth,
   toPublicAuthUser,
   validatePasswordStrength,
   verifyPassword,
@@ -936,6 +937,14 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     return {
       ownerProfile: store.ownerProfile,
       accountAdmins: store.accountAdmins,
+    };
+  }
+
+  function serializeTenantForStore(store: AppStoreData, tenant: Tenant): Tenant {
+    return {
+      ...tenant,
+      aiActionLimit: getPlanActionLimit(tenant.plan, tenant.aiActionLimit),
+      isOwnerCompany: tenant.id === getOwnerCompanyTenantId(store),
     };
   }
 
@@ -2956,10 +2965,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     const updatedAuth: AuthenticatedContext = { ...auth, tenantId: tenant.id };
     res.json({
       user: updatedAuth,
-      tenant: {
-        ...tenant,
-        aiActionLimit: getPlanActionLimit(tenant.plan, tenant.aiActionLimit),
-      },
+      tenant: serializeTenantForStore(store, tenant),
     });
   });
 
@@ -3861,18 +3867,19 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     });
     auditLogger(id, auth.name, `Created tenant ${tenant.name}`, 'tenant', id);
     storeSaver();
-    res.status(201).json({ tenant });
+    res.status(201).json({ tenant: serializeTenantForStore(store, tenant) });
   });
 
   app.patch('/api/v1/tenants/current', requireAuth, (req, res) => {
     const auth = req.auth!;
-    if (!isBusinessAdminAuth(auth)) {
+    const store = storeGetter();
+    if (!canManageBusinessWorkspace(auth, store)) {
       return res.status(403).json({
-        error: 'Forbidden: only the Business Admin can add or edit business profile data.',
+        error:
+          'Forbidden: only the Business Admin of this business (or the Owner inside the Owner company) can add or edit business profile data.',
       });
     }
     const tenantId = auth.tenantId;
-    const store = storeGetter();
     const tenant = store.tenants.find((t) => t.id === tenantId);
     if (!tenant) return res.status(404).json({ error: 'Tenant not found.' });
     const body = req.body as Partial<Tenant>;
@@ -3892,10 +3899,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     auditLogger(tenantId, auth.name, 'Updated company profile', 'tenant', tenantId);
     storeSaver();
     res.json({
-      tenant: {
-        ...tenant,
-        aiActionLimit: getPlanActionLimit(tenant.plan, tenant.aiActionLimit),
-      },
+      tenant: serializeTenantForStore(store, tenant),
     });
   });
 
@@ -3921,20 +3925,21 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       tenant.id
     );
     storeSaver();
-    res.json({ tenant });
+    res.json({ tenant: serializeTenantForStore(store, tenant) });
   });
 
   app.patch('/api/v1/tenants/:id/build', requireAuth, (req, res) => {
     const auth = req.auth!;
-    if (!isBusinessAdminAuth(auth)) {
+    const store = storeGetter();
+    if (!canManageBusinessWorkspace(auth, store, req.params.id)) {
       return res.status(403).json({
-        error: 'Forbidden: only the Business Admin can add or edit business data and branding.',
+        error:
+          'Forbidden: only the Business Admin of this business (or the Owner inside the Owner company) can add or edit business data and branding.',
       });
     }
     if (!authService.canAccessTenant(auth, req.params.id)) {
       return res.status(403).json({ error: 'Forbidden: cannot modify another company workspace.' });
     }
-    const store = storeGetter();
     ensureHierarchyData();
     const tenant = store.tenants.find((t) => t.id === req.params.id);
     if (!tenant) return res.status(404).json({ error: 'Business workspace not found.' });
@@ -3958,10 +3963,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     auditLogger(tenant.id, auth.name, `Updated build & branding for ${tenant.name}`, 'tenant', tenant.id);
     storeSaver();
     res.json({
-      tenant: {
-        ...tenant,
-        aiActionLimit: getPlanActionLimit(tenant.plan, tenant.aiActionLimit),
-      },
+      tenant: serializeTenantForStore(store, tenant),
     });
   });
 
@@ -3978,10 +3980,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     return res.json({
       ownerProfile: toPublicOwnerProfile(ownerProfile),
       accountAdmins,
-      tenants: store.tenants.map((t) => ({
-        ...t,
-        aiActionLimit: getPlanActionLimit(t.plan, t.aiActionLimit),
-      })),
+      tenants: store.tenants.map((t) => serializeTenantForStore(store, t)),
     });
   });
 
@@ -4342,16 +4341,10 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
 
     const visibleTenants = store.tenants
       .filter((t) => authService.canAccessTenant(auth, t.id))
-      .map((t) => ({
-        ...t,
-        aiActionLimit: getPlanActionLimit(t.plan, t.aiActionLimit),
-      }));
+      .map((t) => serializeTenantForStore(store, t));
 
     res.json({
-      tenant: {
-        ...tenant,
-        aiActionLimit: getPlanActionLimit(tenant.plan, tenant.aiActionLimit),
-      },
+      tenant: serializeTenantForStore(store, tenant),
       tenants: visibleTenants,
       ownerProfile:
         canSeeHierarchy && auth.platformScope === 'platform' ? toPublicOwnerProfile(ownerProfile) : undefined,

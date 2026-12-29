@@ -142,8 +142,8 @@ export function BusinessBuildPage({
             </div>
             <p className="mt-0.5" style={{ color: 'var(--ar-text-secondary)' }}>
               {isAr
-                ? 'لا يمكن للأونر أو أدمن الأونر أو المستخدمين إضافة أو تعديل بيانات البيزنس وهويته. يجب أن يقوم أدمن البزنس المعيّن بهذه الشركة بإدخال البيانات وتعديلها.'
-                : 'Root Owner, Owner Admins, and Editors have read-only access here. Only the designated Business Admin can add or update company details and branding.'}
+                ? 'لا يمكن تعديل بيانات حسابات الشركات المضافة إلا عبر أدمن البزنس المعيّن لها، بينما يدير الأونر بيانات شركته الرئيسية بالكامل.'
+                : 'For client businesses, only that company’s designated Business Admin can add or update profile details and branding. Platform Owner manages the Owner HQ workspace directly.'}
             </p>
           </div>
         </div>

@@ -2,7 +2,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express, { type Express, type Request, type Response } from 'express';
-import { hasPermission, isBusinessAdminAuth, resolveHierarchyRole, type AuthService } from '../auth.ts';
+import {
+  canManageBusinessWorkspace,
+  getOwnerCompanyTenantId,
+  hasPermission,
+  resolveHierarchyRole,
+  type AuthService,
+} from '../auth.ts';
 import { createMediaStorage } from '../mediaStorage.ts';
 import { publishRealtimeEvent } from '../realtime.ts';
 import type {
@@ -377,16 +383,17 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
   };
 
   const requireBusinessAdmin = (req: Request, res: Response, next: express.NextFunction) => {
-    if (!isBusinessAdminAuth(req.auth)) {
+    if (!canManageBusinessWorkspace(req.auth, storeGetter())) {
       return res.status(403).json({
-        error: 'Forbidden: only the Business Admin can add, configure, toggle, or remove Social Media pages and accounts.',
+        error:
+          'Forbidden: only the Business Admin of this business (or the Owner inside the Owner company) can add, configure, toggle, or remove Social Media pages and accounts.',
       });
     }
     next();
   };
 
   const requireSocialOperations = (req: Request, res: Response, next: express.NextFunction) => {
-    if (!hasPermission(req.auth, 'settings:manage') && !isBusinessAdminAuth(req.auth)) {
+    if (!hasPermission(req.auth, 'settings:manage') && !canManageBusinessWorkspace(req.auth, storeGetter())) {
       return res.status(403).json({ error: 'Forbidden: Social Media management permission required.' });
     }
     next();
@@ -428,8 +435,8 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     } = {
       platforms: getPlatformInfoList(),
       accounts: listSocialAccounts(auth.tenantId).map(toFreshPublicAccount),
-      canManage: hasPermission(auth, 'settings:manage') || isBusinessAdminAuth(auth),
-      canManageConnections: isBusinessAdminAuth(auth),
+      canManage: hasPermission(auth, 'settings:manage') || canManageBusinessWorkspace(auth, storeGetter()),
+      canManageConnections: canManageBusinessWorkspace(auth, storeGetter()),
       encryptionConfigured: isSocialEncryptionConfigured(),
       webhookBaseUrl: buildSocialWebhookBaseUrl(),
       callbackPaths: {
@@ -634,22 +641,30 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
 
     const { tenantId, userId, userName } = verified.payload;
 
-    // Enforce Business Admin-only rule even at callback completion
-    const initiatorAuthUser = (storeGetter().authUsers || []).find((u) => u.id === userId);
-    if (
-      !initiatorAuthUser ||
-      initiatorAuthUser.status !== 'active' ||
-      resolveHierarchyRole(
-        initiatorAuthUser.role,
-        initiatorAuthUser.platformScope,
-        initiatorAuthUser.actorRole
-      ) !== 'business_admin'
-    ) {
+    // Enforce Business Admin (or Root Owner inside Owner's own company) at callback completion
+    const currentStore = storeGetter();
+    const initiatorAuthUser = (currentStore.authUsers || []).find((u) => u.id === userId);
+    const initiatorHierarchyRole = initiatorAuthUser
+      ? resolveHierarchyRole(
+          initiatorAuthUser.role,
+          initiatorAuthUser.platformScope,
+          initiatorAuthUser.actorRole
+        )
+      : undefined;
+    const ownerCompanyId = getOwnerCompanyTenantId(currentStore);
+    const isAllowedInitiator = Boolean(
+      initiatorAuthUser &&
+        initiatorAuthUser.status === 'active' &&
+        (initiatorHierarchyRole === 'business_admin' ||
+          (initiatorHierarchyRole === 'root_owner' && tenantId === ownerCompanyId))
+    );
+    if (!isAllowedInitiator) {
       return res.status(403).type('html').send(
         renderSocialOAuthCallbackHtml({
           ok: false,
           platform,
-          error: 'Forbidden: only the Business Admin can connect or modify Social Media pages and accounts.',
+          error:
+            'Forbidden: only the Business Admin of this business (or the Owner inside the Owner company) can connect or modify Social Media pages and accounts.',
         })
       );
     }

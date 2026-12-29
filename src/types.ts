@@ -75,6 +75,8 @@ export interface Tenant {
   contactPhone?: string;
   website?: string;
   address?: string;
+  /** Computed server flag indicating this tenant is the Root Owner's own primary company workspace. */
+  isOwnerCompany?: boolean;
   createdAt: string;
 }
 

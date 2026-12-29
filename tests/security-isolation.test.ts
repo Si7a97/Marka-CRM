@@ -2145,9 +2145,8 @@ describe('Feature: Personal User Profile & Account Settings', () => {
       })
     ).data.token as string;
 
-    // 1. Business Profile & Build edits blocked (403) for Root Owner, Owner Admin, Editor
+    // 1. Inside Owner's own primary company (t_alpha): Owner Admin & Editor remain blocked (403)
     for (const [label, tok] of [
-      ['root_owner', rootToken],
       ['owner_admin', oaToken],
       ['editor', edToken],
     ] as const) {
@@ -2181,7 +2180,41 @@ describe('Feature: Personal User Profile & Account Settings', () => {
       }
     }
 
-    // 2. Business Admin CAN update Business Profile, Business Build, and start Social OAuth
+    // 2. Inside Owner's own company (t_alpha, isOwnerCompany === true), Root Owner IS admin and CAN manage Business Profile, Build & Social OAuth
+    const ownerWs = await env.req('/workspace', { token: rootToken });
+    assert.equal(ownerWs.status, 200);
+    assert.equal(ownerWs.data.tenant.isOwnerCompany, true);
+
+    const ownerProfile = await env.req('/tenants/current', {
+      method: 'PATCH',
+      token: rootToken,
+      body: { name: 'Owner HQ Updated', currency: 'USD' },
+    });
+    assert.equal(ownerProfile.status, 200);
+    assert.equal(ownerProfile.data.tenant.name, 'Owner HQ Updated');
+    assert.equal(ownerProfile.data.tenant.isOwnerCompany, true);
+
+    const ownerBuild = await env.req('/tenants/t_alpha/build', {
+      method: 'PATCH',
+      token: rootToken,
+      body: { industry: 'Marketing Tech' },
+    });
+    assert.equal(ownerBuild.status, 200);
+    assert.equal(ownerBuild.data.tenant.industry, 'Marketing Tech');
+
+    const ownerSocialOverview = await env.req('/social/overview', { token: rootToken });
+    assert.equal(ownerSocialOverview.status, 200);
+    assert.equal(ownerSocialOverview.data.canManageConnections, true);
+
+    const ownerStartOauth = await env.req('/social/oauth/start/facebook', {
+      method: 'POST',
+      token: rootToken,
+      body: {},
+    });
+    assert.equal(ownerStartOauth.status, 200);
+    assert.ok(String(ownerStartOauth.data.url).includes('facebook.com'));
+
+    // 3. Business Admin CAN also manage their assigned workspace (t_alpha)
     const baProfile = await env.req('/tenants/current', {
       method: 'PATCH',
       token: baToken,
@@ -2189,27 +2222,82 @@ describe('Feature: Personal User Profile & Account Settings', () => {
     });
     assert.equal(baProfile.status, 200);
     assert.equal(baProfile.data.tenant.name, 'Alpha Verified Profile');
-    assert.equal(baProfile.data.tenant.currency, 'USD');
 
-    const baBuild = await env.req('/tenants/t_alpha/build', {
-      method: 'PATCH',
-      token: baToken,
-      body: { industry: 'E-Commerce', aiTone: 'Friendly & Concise' },
-    });
-    assert.equal(baBuild.status, 200);
-    assert.equal(baBuild.data.tenant.industry, 'E-Commerce');
-
-    const baOverview = await env.req('/social/overview', { token: baToken });
-    assert.equal(baOverview.status, 200);
-    assert.equal(baOverview.data.canManageConnections, true);
-
-    const baStartOauth = await env.req('/social/oauth/start/facebook', {
+    // 4. Inside a client Business workspace (t_beta, isOwnerCompany === false):
+    //    Root Owner & Owner Admin are BLOCKED (403) — ONLY t_beta's Business Admin can manage it!
+    const betaBaRes = await env.req('/admins', {
       method: 'POST',
-      token: baToken,
+      token: rootToken,
+      body: {
+        scopeType: 'business',
+        scopeId: 't_beta',
+        name: 'Beta Business Admin',
+        email: 'ba@beta.test',
+        actorRole: 'business_admin',
+        role: 'Admin',
+        password: 'Password#2026',
+      },
+    });
+    assert.equal(betaBaRes.status, 201);
+    const betaBaToken = (
+      await env.req('/auth/login', {
+        method: 'POST',
+        body: { email: 'ba@beta.test', password: 'Password#2026' },
+      })
+    ).data.token as string;
+
+    const switchToBeta = await env.req('/auth/switch-tenant', {
+      method: 'POST',
+      token: rootToken,
+      body: { tenantId: 't_beta' },
+    });
+    assert.equal(switchToBeta.status, 200);
+    assert.equal(switchToBeta.data.tenant.isOwnerCompany, false);
+
+    assert.equal(
+      (await env.req('/tenants/current', { method: 'PATCH', token: rootToken, body: { name: 'Root Overwrite Beta' } })).status,
+      403
+    );
+    assert.equal(
+      (await env.req('/tenants/t_beta/build', { method: 'PATCH', token: rootToken, body: { industry: 'Root Overwrite' } })).status,
+      403
+    );
+    assert.equal(
+      (await env.req('/social/oauth/start/facebook', { method: 'POST', token: rootToken, body: {} })).status,
+      403
+    );
+    const rootBetaOverview = await env.req('/social/overview', { token: rootToken });
+    assert.equal(rootBetaOverview.status, 200);
+    assert.equal(rootBetaOverview.data.canManageConnections, false);
+
+    // Beta's own Business Admin succeeds (200)
+    const betaBaProfile = await env.req('/tenants/current', {
+      method: 'PATCH',
+      token: betaBaToken,
+      body: { name: 'Beta Verified Profile' },
+    });
+    assert.equal(betaBaProfile.status, 200);
+    assert.equal(betaBaProfile.data.tenant.name, 'Beta Verified Profile');
+
+    const betaBaBuild = await env.req('/tenants/t_beta/build', {
+      method: 'PATCH',
+      token: betaBaToken,
+      body: { industry: 'Retail' },
+    });
+    assert.equal(betaBaBuild.status, 200);
+    assert.equal(betaBaBuild.data.tenant.industry, 'Retail');
+
+    const betaBaOverview = await env.req('/social/overview', { token: betaBaToken });
+    assert.equal(betaBaOverview.status, 200);
+    assert.equal(betaBaOverview.data.canManageConnections, true);
+
+    const betaBaOauth = await env.req('/social/oauth/start/facebook', {
+      method: 'POST',
+      token: betaBaToken,
       body: {},
     });
-    assert.equal(baStartOauth.status, 200);
-    assert.ok(String(baStartOauth.data.url).includes('facebook.com'));
+    assert.equal(betaBaOauth.status, 200);
+    assert.ok(String(betaBaOauth.data.url).includes('facebook.com'));
   });
 
   it('24. Activates ONLY user-selected Meta Social Media pages, enforces business_admin on page mutations, and permanently removes deleted pages', async () => {
@@ -2238,41 +2326,52 @@ describe('Feature: Personal User Profile & Account Settings', () => {
     });
     assert.equal(setupRes.status, 201);
     const rootToken = setupRes.data.token as string;
+    const rootAuthId = setupRes.data.user.id as string;
 
-    const baRes24 = await env.req('/users', {
+    // Create Business Admin specifically for client business t_beta (while t_alpha is Owner's own company)
+    const baRes24 = await env.req('/admins', {
       method: 'POST',
       token: rootToken,
       body: {
-        name: 'Alpha Business Admin',
-        email: 'ba@alpha.test',
+        scopeType: 'business',
+        scopeId: 't_beta',
+        name: 'Beta Business Admin',
+        email: 'ba@beta.test',
+        actorRole: 'business_admin',
         role: 'Admin',
         password: 'Password#2026',
       },
     });
     assert.equal(baRes24.status, 201);
-    const baAuthId = baRes24.data.authAccount.id as string;
+    const betaBaAuthId = (env.store.authUsers || []).find((u) => u.email === 'ba@beta.test')!.id;
     const baToken = (
       await env.req('/auth/login', {
         method: 'POST',
-        body: { email: 'ba@alpha.test', password: 'Password#2026' },
+        body: { email: 'ba@beta.test', password: 'Password#2026' },
       })
     ).data.token as string;
 
-    // Stage 3 discovered Facebook pages without activating any of them yet
+    // Switch Root Owner to client business t_beta (non-owner workspace)
+    assert.equal(
+      (await env.req('/auth/switch-tenant', { method: 'POST', token: rootToken, body: { tenantId: 't_beta' } })).status,
+      200
+    );
+
+    // Stage 3 discovered Facebook pages on client business t_beta without activating any of them yet
     const staged = createPendingSocialSelection({
-      tenantId: 't_alpha',
-      userId: baAuthId,
-      userName: 'Alpha Business Admin',
+      tenantId: 't_beta',
+      userId: betaBaAuthId,
+      userName: 'Beta Business Admin',
       platform: 'facebook',
       flow: 'facebook',
       candidates: [
         {
           candidateId: 'pg_one',
           providerAccountId: 'pg_one',
-          accountName: 'Alpha Main Store',
+          accountName: 'Beta Main Store',
           accountType: 'facebook_page',
           accessTokenEnc: encryptSocialToken('page_tok_1'),
-          userTokenEnc: encryptSocialToken('user_tok_alpha'),
+          userTokenEnc: encryptSocialToken('user_tok_beta'),
           permissions: [{ scope: 'pages_show_list', label: 'Pages', granted: true }],
           providerIdentifiers: { pageId: 'pg_one' },
           scope: 'pages_show_list,pages_messaging',
@@ -2281,10 +2380,10 @@ describe('Feature: Personal User Profile & Account Settings', () => {
         {
           candidateId: 'pg_two',
           providerAccountId: 'pg_two',
-          accountName: 'Alpha Unused Page',
+          accountName: 'Beta Unused Page',
           accountType: 'facebook_page',
           accessTokenEnc: encryptSocialToken('page_tok_2'),
-          userTokenEnc: encryptSocialToken('user_tok_alpha'),
+          userTokenEnc: encryptSocialToken('user_tok_beta'),
           permissions: [{ scope: 'pages_show_list', label: 'Pages', granted: true }],
           providerIdentifiers: { pageId: 'pg_two' },
           scope: 'pages_show_list,pages_messaging',
@@ -2293,10 +2392,10 @@ describe('Feature: Personal User Profile & Account Settings', () => {
         {
           candidateId: 'pg_three',
           providerAccountId: 'pg_three',
-          accountName: 'Alpha VIP Outlet',
+          accountName: 'Beta VIP Outlet',
           accountType: 'facebook_page',
           accessTokenEnc: encryptSocialToken('page_tok_3'),
-          userTokenEnc: encryptSocialToken('user_tok_alpha'),
+          userTokenEnc: encryptSocialToken('user_tok_beta'),
           permissions: [{ scope: 'pages_show_list', label: 'Pages', granted: true }],
           providerIdentifiers: { pageId: 'pg_three' },
           scope: 'pages_show_list,pages_messaging',
@@ -2306,9 +2405,9 @@ describe('Feature: Personal User Profile & Account Settings', () => {
     });
 
     // Zero accounts are saved/active before confirmation
-    assert.equal(listSocialAccounts('t_alpha').length, 0);
+    assert.equal(listSocialAccounts('t_beta').length, 0);
 
-    // Root Owner cannot inspect or confirm pending page selection (403)
+    // Root Owner cannot inspect or confirm pending page selection in client business t_beta (403)
     assert.equal((await env.req(`/social/oauth/selection/${staged.id}`, { token: rootToken })).status, 403);
     assert.equal(
       (
@@ -2321,13 +2420,13 @@ describe('Feature: Personal User Profile & Account Settings', () => {
       403
     );
 
-    // Business Admin inspects candidates (token secrets never exposed)
+    // Beta Business Admin inspects candidates (token secrets never exposed)
     const inspectRes = await env.req(`/social/oauth/selection/${staged.id}`, { token: baToken });
     assert.equal(inspectRes.status, 200);
     assert.equal(inspectRes.data.candidates.length, 3);
     assert.equal(JSON.stringify(inspectRes.data).includes('page_tok_'), false);
 
-    // Business Admin confirms ONLY pg_one and pg_three (omitting pg_two)
+    // Beta Business Admin confirms ONLY pg_one and pg_three (omitting pg_two)
     const confirmRes = await env.req(`/social/oauth/selection/${staged.id}/confirm`, {
       method: 'POST',
       token: baToken,
@@ -2337,7 +2436,7 @@ describe('Feature: Personal User Profile & Account Settings', () => {
     assert.equal(confirmRes.data.connectedCount, 2);
     assert.equal(confirmRes.data.accounts.length, 2);
 
-    const saved = listSocialAccounts('t_alpha');
+    const saved = listSocialAccounts('t_beta');
     assert.equal(saved.length, 2);
     assert.deepEqual(
       saved.map((a) => a.providerAccountId).sort(),
@@ -2346,7 +2445,7 @@ describe('Feature: Personal User Profile & Account Settings', () => {
     assert.equal(saved.every((a) => a.enabled && a.status === 'connected'), true);
     assert.equal(saved.some((a) => a.providerAccountId === 'pg_two'), false);
 
-    // Root Owner blocked from toggling, disconnecting, or deleting pages (403)
+    // Root Owner blocked from toggling or deleting pages in client business t_beta (403)
     const accOneId = saved.find((a) => a.providerAccountId === 'pg_one')!.id;
     const accThreeId = saved.find((a) => a.providerAccountId === 'pg_three')!.id;
     assert.equal(
@@ -2374,15 +2473,64 @@ describe('Feature: Personal User Profile & Account Settings', () => {
     });
     assert.equal(disabledPub.status, 400);
 
-    // Business Admin permanently removes pg_three
+    // Beta Business Admin permanently removes pg_three
     const delThree = await env.req(`/social/accounts/${accThreeId}`, {
       method: 'DELETE',
       token: baToken,
     });
     assert.equal(delThree.status, 200);
     assert.equal(delThree.data.deleted, true);
-    assert.equal(listSocialAccounts('t_alpha').some((a) => a.id === accThreeId), false);
+    assert.equal(listSocialAccounts('t_beta').some((a) => a.id === accThreeId), false);
     assert.equal(findSocialAccountsForWebhook('facebook', 'pg_three').length, 0);
+
+    // Root Owner switches back to Owner's own company (t_alpha) and CAN selectively confirm & delete pages there
+    assert.equal(
+      (await env.req('/auth/switch-tenant', { method: 'POST', token: rootToken, body: { tenantId: 't_alpha' } })).status,
+      200
+    );
+    const ownerStaged = createPendingSocialSelection({
+      tenantId: 't_alpha',
+      userId: rootAuthId,
+      userName: 'Root Owner',
+      platform: 'facebook',
+      flow: 'facebook',
+      candidates: [
+        {
+          candidateId: 'owner_pg_1',
+          providerAccountId: 'owner_pg_1',
+          accountName: 'Marka Official Page',
+          accountType: 'facebook_page',
+          accessTokenEnc: encryptSocialToken('owner_tok_1'),
+          userTokenEnc: encryptSocialToken('owner_user_tok'),
+          permissions: [{ scope: 'pages_show_list', label: 'Pages', granted: true }],
+          providerIdentifiers: { pageId: 'owner_pg_1' },
+          scope: 'pages_show_list',
+          alreadyConnected: false,
+        },
+        {
+          candidateId: 'owner_pg_2',
+          providerAccountId: 'owner_pg_2',
+          accountName: 'Marka Spare Page',
+          accountType: 'facebook_page',
+          accessTokenEnc: encryptSocialToken('owner_tok_2'),
+          userTokenEnc: encryptSocialToken('owner_user_tok'),
+          permissions: [{ scope: 'pages_show_list', label: 'Pages', granted: true }],
+          providerIdentifiers: { pageId: 'owner_pg_2' },
+          scope: 'pages_show_list',
+          alreadyConnected: false,
+        },
+      ],
+    });
+    const ownerConfirm = await env.req(`/social/oauth/selection/${ownerStaged.id}/confirm`, {
+      method: 'POST',
+      token: rootToken,
+      body: { selectedIds: ['owner_pg_1'] },
+    });
+    assert.equal(ownerConfirm.status, 200);
+    assert.equal(ownerConfirm.data.connectedCount, 1);
+    const ownerSaved = listSocialAccounts('t_alpha');
+    assert.equal(ownerSaved.length, 1);
+    assert.equal(ownerSaved[0].providerAccountId, 'owner_pg_1');
   });
 });
 

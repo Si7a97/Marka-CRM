@@ -214,8 +214,10 @@ export function SettingsPage({
 }: SettingsPageProps) {
   const isAr = lang === 'ar';
   const isPlatformScope = currentUser?.platformScope === 'platform';
-  const isRootOwner = isPlatformScope && currentUser?.actorRole === 'owner';
-  const isBusinessAdmin = currentUser?.hierarchyRole === 'business_admin';
+  const isRootOwner = Boolean(isPlatformScope && currentUser?.actorRole === 'owner');
+  const isBusinessAdmin =
+    currentUser?.hierarchyRole === 'business_admin' ||
+    (isRootOwner && Boolean(tenant.isOwnerCompany));
   const isRestrictedEditor = isBusinessUser || (!isPlatformScope && !isBusinessAdmin);
   const [internalTab, setInternalTab] = useState<SettingsTab>(initialTab || (isRestrictedEditor ? 'profile' : 'company'));
   const [internalIntegrationsSubTab, setInternalIntegrationsSubTab] = useState<'ghl' | 'social' | 'google'>('ghl');
@@ -1304,8 +1306,8 @@ export function SettingsPage({
               <Lock className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--ar-warning)' }} />
               <span>
                 {isAr
-                  ? 'إضافة أو تعديل بيانات البزنس محصورة حصرياً على أدمن البزنس المعيّن لهذا الحساب فقط، ولا يمكن للأونر أو لأي دور آخر التعديل هنا.'
-                  : 'Adding or modifying Business Profile data is strictly restricted to this workspace’s Business Admin. Platform Owners and other roles have read-only access.'}
+                  ? 'تعديل بيانات حسابات الشركات الأخرى محصور حصرياً على أدمن البزنس المعيّن لكل شركة فقط، بينما يدير الأونر شركة الأونر الرئيسية الخاصة به بالكامل.'
+                  : 'Modifying client business profile data is strictly restricted to that workspace’s Business Admin. The Owner has full admin control over the Owner company workspace.'}
               </span>
             </div>
           )}

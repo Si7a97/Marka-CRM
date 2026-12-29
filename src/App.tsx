@@ -378,8 +378,12 @@ export default function App() {
       };
 
   const isPlatformScope = Boolean(authUser && authUser.platformScope === 'platform');
+  const isRootOwner = Boolean(isPlatformScope && authUser?.actorRole === 'owner');
   const isBusinessAdmin = Boolean(authUser && authUser.hierarchyRole === 'business_admin');
   const isRestrictedEditor = Boolean(authUser) && !isPlatformScope && !isBusinessAdmin;
+  const canManageActiveBusiness = Boolean(
+    isBusinessAdmin || (isRootOwner && Boolean(workspace?.tenant?.isOwnerCompany))
+  );
 
   const isPageAllowedForRole = useCallback(
     (page: PageKey): boolean => {
@@ -1297,7 +1301,7 @@ export default function App() {
               accountAdmins={workspace.accountAdmins || []}
               session={workspace.session}
               activeActor={activeActor}
-              isBusinessAdmin={isBusinessAdmin}
+              isBusinessAdmin={canManageActiveBusiness}
               lang={lang}
               onSaveBuild={async (body) => {
                 const res = await api.updateBusinessBuild(tenantId, body);

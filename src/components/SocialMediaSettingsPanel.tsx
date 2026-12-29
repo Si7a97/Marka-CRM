@@ -461,8 +461,8 @@ export function SocialMediaSettingsPanel({
             </div>
             <p className="mt-0.5" style={{ color: 'var(--ar-text-secondary)' }}>
               {isAr
-                ? 'إضافة صفحات التواصل الاجتماعي أو تفعيلها أو فصلها أو حذفها محصورة حصرياً على أدمن البزنس فقط. لا يمكن للأونر أو لأي دور آخر إضافة أو إزالة الصفحات.'
-                : 'Adding, toggling, disconnecting, or removing Social Media pages and accounts is strictly restricted to this workspace’s Business Admin. Platform Owners and other roles have read-only access here.'}
+                ? 'إضافة صفحات التواصل الاجتماعي أو تفعيلها أو فصلها أو حذفها في حسابات الشركات المضافة محصورة على أدمن البزنس الخاص بها فقط، بينما يتحكم الأونر في صفحات شركة الأونر الرئيسية بالكامل.'
+                : 'Adding, toggling, disconnecting, or removing Social Media pages inside client businesses is strictly restricted to that workspace’s Business Admin. The Owner has full control inside the Owner HQ workspace.'}
             </p>
           </div>
         </div>
