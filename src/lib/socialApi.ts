@@ -7,6 +7,9 @@ import type {
   Message,
   MessageSourceMetadata,
   SocialAccountPublic,
+  SocialContentItemRecord,
+  SocialContentStatus,
+  SocialMediaAttachment,
   SocialOverviewPayload,
   SocialPlatform,
   SocialPlatformScopeInfo,
@@ -133,6 +136,12 @@ export const socialApi = {
       method: 'POST',
     }),
 
+  toggleAccount: (id: string, enabled: boolean) =>
+    socialRequest<{ account: SocialAccountPublic }>(`/social/accounts/${encodeURIComponent(id)}/toggle`, {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled }),
+    }),
+
   disconnectAccount: (id: string) =>
     socialRequest<{ account: SocialAccountPublic | null; disconnected: boolean }>(
       `/social/accounts/${encodeURIComponent(id)}/disconnect`,
@@ -145,9 +154,27 @@ export const socialApi = {
       { method: 'POST' }
     ),
 
+  uploadMedia: (body: { fileName: string; mimeType: string; dataBase64: string }) =>
+    socialRequest<{ attachment: SocialMediaAttachment }>('/social/media/upload', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
   getPosts: (id: string, limit = 12) =>
     socialRequest<{ platform: SocialPlatform; posts: SocialPostItem[] }>(
       `/social/accounts/${encodeURIComponent(id)}/posts?limit=${limit}`
+    ),
+
+  updatePost: (accountId: string, postId: string, message: string) =>
+    socialRequest<{ updated: boolean; id: string; message: string }>(
+      `/social/accounts/${encodeURIComponent(accountId)}/posts/${encodeURIComponent(postId)}`,
+      { method: 'PATCH', body: JSON.stringify({ message }) }
+    ),
+
+  deletePost: (accountId: string, postId: string) =>
+    socialRequest<{ deleted: boolean; id: string }>(
+      `/social/accounts/${encodeURIComponent(accountId)}/posts/${encodeURIComponent(postId)}`,
+      { method: 'DELETE' }
     ),
 
   publishPost: (
@@ -184,6 +211,79 @@ export const socialApi = {
 
   getPublishedPosts: (limit = 100) =>
     socialRequest<{ posts: SocialPublishedPostRecord[] }>(`/social/published-posts?limit=${limit}`),
+
+  listContent: (params?: { status?: SocialContentStatus | SocialContentStatus[]; platform?: SocialPlatform; limit?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.status) {
+      qs.set('status', Array.isArray(params.status) ? params.status.join(',') : params.status);
+    }
+    if (params?.platform) qs.set('platform', params.platform);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    const q = qs.toString();
+    return socialRequest<{ items: SocialContentItemRecord[] }>(`/social/content${q ? `?${q}` : ''}`);
+  },
+
+  createContent: (body: {
+    action: 'draft' | 'schedule' | 'publish_now';
+    caption?: string;
+    link?: string;
+    media?: SocialMediaAttachment[];
+    targets: Array<{
+      accountId: string;
+      captionOverride?: string;
+      linkOverride?: string;
+      tiktokMode?: 'direct' | 'draft';
+      tiktokPrivacyLevel?: 'PUBLIC_TO_EVERYONE' | 'MUTUAL_FOLLOW_FRIENDS' | 'SELF_ONLY';
+    }>;
+    scheduledFor?: string;
+    timezone?: string;
+    tiktokMode?: 'direct' | 'draft';
+    tiktokPrivacyLevel?: 'PUBLIC_TO_EVERYONE' | 'MUTUAL_FOLLOW_FRIENDS' | 'SELF_ONLY';
+  }) =>
+    socialRequest<{ item: SocialContentItemRecord }>('/social/content', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  updateContent: (
+    id: string,
+    body: {
+      caption?: string;
+      link?: string | null;
+      media?: SocialMediaAttachment[];
+      targets?: Array<{
+        accountId: string;
+        captionOverride?: string;
+        linkOverride?: string;
+        tiktokMode?: 'direct' | 'draft';
+        tiktokPrivacyLevel?: 'PUBLIC_TO_EVERYONE' | 'MUTUAL_FOLLOW_FRIENDS' | 'SELF_ONLY';
+      }>;
+      status?: 'draft' | 'scheduled';
+      scheduledFor?: string | null;
+      timezone?: string;
+      tiktokMode?: 'direct' | 'draft';
+      tiktokPrivacyLevel?: 'PUBLIC_TO_EVERYONE' | 'MUTUAL_FOLLOW_FRIENDS' | 'SELF_ONLY';
+    }
+  ) =>
+    socialRequest<{ item: SocialContentItemRecord }>(`/social/content/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+
+  deleteContent: (id: string) =>
+    socialRequest<{ deleted: boolean; id: string }>(`/social/content/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+
+  publishContentNow: (id: string) =>
+    socialRequest<{ item: SocialContentItemRecord }>(`/social/content/${encodeURIComponent(id)}/publish-now`, {
+      method: 'POST',
+    }),
+
+  retryContentFailed: (id: string) =>
+    socialRequest<{ item: SocialContentItemRecord }>(`/social/content/${encodeURIComponent(id)}/retry`, {
+      method: 'POST',
+    }),
 
   getInsights: (id: string) =>
     socialRequest<{ platform: SocialPlatform; metrics: SocialInsightItem[]; note?: string }>(

@@ -504,6 +504,10 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     if (req.path.startsWith('/api/v1/webhooks/social/')) {
       return next();
     }
+    // Social Media upload endpoint mounts its own higher-limit JSON parser (for base64 videos up to 25MB).
+    if (req.path === '/api/v1/social/media/upload') {
+      return next();
+    }
     return express.json({ limit: '10mb' })(req, res, next);
   });
 

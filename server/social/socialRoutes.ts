@@ -1,6 +1,9 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import express, { type Express, type Request, type Response } from 'express';
 import { hasPermission, type AuthService } from '../auth.ts';
+import { createMediaStorage } from '../mediaStorage.ts';
 import { publishRealtimeEvent } from '../realtime.ts';
 import type {
   AppStoreData,
@@ -10,10 +13,14 @@ import type {
   Conversation,
   Message,
   MessageSourceMetadata,
+  SocialContentItemRecord,
+  SocialContentStatus,
+  SocialMediaAttachment,
   SocialOverviewPayload,
   SocialPermissionGrant,
   SocialPlatform,
   SocialPlatformInfo,
+  SocialPublishTarget,
 } from '../../src/types.ts';
 import {
   evaluateOptionalScopeFallback,
@@ -67,6 +74,7 @@ import {
   subscribeInstagramLoginWebhooks,
 } from './instagramLoginAdapter.ts';
 import {
+  deleteFacebookPagePost,
   discoverFacebookPages,
   fetchGrantedMetaPermissions,
   fetchMetaSenderProfile,
@@ -77,12 +85,15 @@ import {
   listMetaComments,
   MetaApiError,
   parseMetaWebhookPayload,
+  publishFacebookPageMultiPhoto,
   publishFacebookPagePost,
+  publishFacebookPageVideo,
   publishInstagramMedia,
   replyToMetaComment,
   sendFacebookMessage,
   sendInstagramMessage,
   subscribePageWebhooks,
+  updateFacebookPagePost,
   verifyMetaTokenInfo,
   verifyMetaWebhookSignature,
   type MetaAttachmentType,
@@ -100,15 +111,20 @@ import {
 } from './tiktokAdapter.ts';
 import {
   decryptSocialToken,
+  deleteContentItem,
   encryptSocialToken,
   findContactIdentityByExternal,
+  findContentItemById,
   findSocialAccountById,
   findSocialAccountByProvider,
   findSocialAccountByProviderAndType,
   findSocialAccountsByProvider,
   findSocialAccountsForWebhook,
   getMessageSourcesForConversation,
+  isSocialStoreHydrated,
   listContactIdentities,
+  listContentItems,
+  listDueScheduledContentItems,
   listPublishedPosts,
   listSocialAccounts,
   listSyncLogs,
@@ -122,8 +138,10 @@ import {
   recordPublishedPost,
   recordWebhookEvent,
   removeContactIdentity,
+  saveContentItem,
   saveSocialAccount,
   setMessageSource,
+  setSocialAccountEnabled,
   setSocialAccountStatus,
   toPublicSocialAccount,
   touchSocialAccountSync,
@@ -1351,8 +1369,227 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     res.json({ account: updated ? toPublicSocialAccount(updated) : null, disconnected: true });
   };
 
+  app.patch('/api/v1/social/accounts/:id/toggle', requireAuth, requireSettingsManage, (req, res) => {
+    const account = resolveOwnedAccount(req, res);
+    if (!account) return;
+    const { enabled } = (req.body || {}) as { enabled?: unknown };
+    if (typeof enabled !== 'boolean') {
+      return res.status(400).json({ error: 'enabled must be a boolean.' });
+    }
+    const updated = setSocialAccountEnabled(account.id, enabled);
+    if (!updated) return res.status(404).json({ error: 'Account not found.' });
+    pushSyncLog({
+      tenantId: account.tenantId,
+      accountId: account.id,
+      platform: account.platform,
+      action: enabled ? 'enable_account' : 'disable_account',
+      status: 'ok',
+      message: `${enabled ? 'Enabled' : 'Disabled'} ${account.accountName} in CRM by ${req.auth!.name}.`,
+    });
+    auditLogger(
+      account.tenantId,
+      req.auth!.name,
+      `${enabled ? 'Enabled' : 'Disabled'} ${PLATFORM_LABELS[account.platform]} account ${account.accountName} in CRM`,
+      'social_account',
+      account.id
+    );
+    return res.json({ account: toFreshPublicAccount(updated) });
+  });
+
   app.post('/api/v1/social/accounts/:id/disconnect', requireAuth, requireSettingsManage, handleDisconnect);
   app.delete('/api/v1/social/accounts/:id', requireAuth, requireSettingsManage, handleDisconnect);
+
+  // ==================== MEDIA UPLOAD (SIGNED PUBLIC FETCH FOR PROVIDERS) ====================
+
+  const socialMediaStorage = createMediaStorage();
+  const ephemeralMediaSigningKey = crypto.randomBytes(32).toString('hex');
+  const getMediaSigningSecret = (): string =>
+    process.env.SOCIAL_TOKEN_ENCRYPTION_KEY ||
+    process.env.WA_AUTH_ENCRYPTION_KEY ||
+    ephemeralMediaSigningKey;
+
+  const signSocialMediaUrl = (tenantId: string, storageKey: string, expUnixSec: number): string => {
+    return crypto
+      .createHmac('sha256', getMediaSigningSecret())
+      .update(`${tenantId}:${storageKey}:${expUnixSec}`)
+      .digest('hex');
+  };
+
+  const verifySocialMediaSignature = (
+    tenantId: string,
+    storageKey: string,
+    expRaw: string,
+    sigRaw: string
+  ): boolean => {
+    const exp = Number(expRaw);
+    if (!Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000)) return false;
+    if (!/^[a-f0-9]{64}$/i.test(sigRaw)) return false;
+    const expected = signSocialMediaUrl(tenantId, storageKey, exp);
+    try {
+      return crypto.timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(sigRaw, 'hex'));
+    } catch {
+      return false;
+    }
+  };
+
+  const SOCIAL_MEDIA_MIME_EXT_CONTENT_TYPE: Record<string, string> = {
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    png: 'image/png',
+    webp: 'image/webp',
+    gif: 'image/gif',
+    mp4: 'video/mp4',
+    mov: 'video/quicktime',
+    webm: 'video/webm',
+  };
+
+  const ALLOWED_SOCIAL_UPLOAD_MIMES = new Set([
+    'image/jpeg',
+    'image/jpg',
+    'image/png',
+    'image/webp',
+    'image/gif',
+    'video/mp4',
+    'video/quicktime',
+    'video/webm',
+  ]);
+
+  const resolvePublicBaseOrigin = (): string | null => {
+    const raw = (process.env.PUBLIC_APP_URL || process.env.APP_URL || '').trim().replace(/\/+$/, '');
+    if (!raw) return null;
+    return isValidPublicHttpsUrl(raw) ? raw : null;
+  };
+
+  const resolveAbsoluteMediaUrlForProvider = (url: string): string => {
+    if (!url) return url;
+    if (url.startsWith('/api/v1/social/media/')) {
+      const origin = resolvePublicBaseOrigin();
+      if (!origin) {
+        throw new Error(
+          'Uploaded media needs a public HTTPS APP_URL / PUBLIC_APP_URL so Meta and TikTok servers can download it. Set PUBLIC_APP_URL or provide a public HTTPS media URL.'
+        );
+      }
+      return `${origin}${url}`;
+    }
+    if (!isValidPublicHttpsUrl(url)) {
+      throw new Error('Media URL must be a valid public HTTP/HTTPS URL.');
+    }
+    return url;
+  };
+
+  app.post(
+    '/api/v1/social/media/upload',
+    express.json({ limit: '38mb' }),
+    requireAuth,
+    requireSettingsManage,
+    (req, res) => {
+      const auth = req.auth!;
+      const { fileName, mimeType, dataBase64 } = (req.body || {}) as {
+        fileName?: string;
+        mimeType?: string;
+        dataBase64?: string;
+      };
+      const cleanMime = String(mimeType || '').split(';')[0].trim().toLowerCase();
+      if (!ALLOWED_SOCIAL_UPLOAD_MIMES.has(cleanMime)) {
+        return res.status(400).json({
+          error: 'Unsupported media format. Upload JPEG, PNG, WebP, GIF images or MP4, MOV, WebM videos.',
+        });
+      }
+      if (typeof dataBase64 !== 'string' || !dataBase64.trim()) {
+        return res.status(400).json({ error: 'Missing file data.' });
+      }
+      const stripped = dataBase64.replace(/^data:[^;]+;base64,/, '').trim();
+      const maxEncodedLen = Math.ceil((25 * 1024 * 1024 * 4) / 3) + 128;
+      if (stripped.length > maxEncodedLen) {
+        return res.status(413).json({ error: 'Media file exceeds maximum allowed size (25 MB).' });
+      }
+      let buffer: Buffer;
+      try {
+        buffer = Buffer.from(stripped, 'base64');
+      } catch {
+        return res.status(400).json({ error: 'Invalid base64 media payload.' });
+      }
+      if (buffer.length === 0) {
+        return res.status(400).json({ error: 'Uploaded file is empty.' });
+      }
+
+      try {
+        const asset = socialMediaStorage.saveBuffer({
+          tenantId: auth.tenantId,
+          buffer,
+          mimeType: cleanMime,
+          originalFileName: typeof fileName === 'string' ? fileName : undefined,
+          kind: 'message_media',
+          validateStrict: true,
+        });
+        const exp = Math.floor(Date.now() / 1000) + 30 * 24 * 60 * 60; // 30 days for scheduled posts
+        const sig = signSocialMediaUrl(auth.tenantId, asset.storageKey, exp);
+        const relativePath = `/api/v1/social/media/${encodeURIComponent(auth.tenantId)}/${encodeURIComponent(asset.storageKey)}?exp=${exp}&sig=${sig}`;
+        const publicOrigin = resolvePublicBaseOrigin();
+        const mediaType: 'image' | 'video' = cleanMime.startsWith('video/') ? 'video' : 'image';
+        return res.status(201).json({
+          attachment: {
+            id: asset.id,
+            type: mediaType,
+            url: publicOrigin ? `${publicOrigin}${relativePath}` : relativePath,
+            previewUrl: relativePath,
+            storageKey: asset.storageKey,
+            mimeType: cleanMime,
+            fileName: asset.fileName,
+            sizeBytes: asset.sizeBytes,
+            source: 'upload' as const,
+          } satisfies SocialMediaAttachment,
+        });
+      } catch (err) {
+        return res.status(400).json({
+          error: err instanceof Error ? err.message : 'Failed to store uploaded media.',
+        });
+      }
+    }
+  );
+
+  app.get('/api/v1/social/media/:tenantId/:storageKey', (req, res) => {
+    const rawTenant = String(req.params.tenantId || '');
+    const rawKey = String(req.params.storageKey || '');
+    if (!/^[a-zA-Z0-9_-]+$/.test(rawTenant) || !/^[a-zA-Z0-9_-]+\.[a-z0-9]{1,8}$/i.test(rawKey)) {
+      return res.status(400).json({ error: 'Invalid media identifier.' });
+    }
+    const ext = path.extname(rawKey).replace(/^\./, '').toLowerCase();
+    const contentType = SOCIAL_MEDIA_MIME_EXT_CONTENT_TYPE[ext];
+    if (!contentType) {
+      return res.status(404).json({ error: 'Media not found.' });
+    }
+
+    const exp = String(req.query.exp || '');
+    const sig = String(req.query.sig || '');
+    const sigValid = exp && sig ? verifySocialMediaSignature(rawTenant, rawKey, exp, sig) : false;
+
+    const serveFile = () => {
+      const tenantDir = path.resolve(socialMediaStorage.baseDir, rawTenant);
+      const resolved = path.resolve(tenantDir, path.basename(rawKey));
+      if (!resolved.startsWith(tenantDir + path.sep)) {
+        return res.status(403).json({ error: 'Forbidden.' });
+      }
+      if (!fs.existsSync(resolved)) {
+        return res.status(404).json({ error: 'Media file not found.' });
+      }
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'public, max-age=86400');
+      return res.sendFile(resolved);
+    };
+
+    if (sigValid) {
+      return serveFile();
+    }
+
+    return requireAuth(req, res, () => {
+      if (req.auth?.tenantId !== rawTenant) {
+        return res.status(403).json({ error: 'Forbidden.' });
+      }
+      return serveFile();
+    });
+  });
 
   // ==================== POSTS / PUBLISHING / COMMENTS / INSIGHTS ====================
 
@@ -1381,6 +1618,78 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       return res.status(mapProviderErrorStatus(err)).json({
         error: account.platform === 'tiktok' ? formatTikTokError(err) : err instanceof Error ? err.message : 'Failed to load posts.',
       });
+    }
+  });
+
+  app.patch('/api/v1/social/accounts/:id/posts/:postId', requireAuth, requireSettingsManage, async (req, res) => {
+    const account = resolveOwnedAccount(req, res);
+    if (!account) return;
+    if (!account.accessTokenEnc || account.status === 'disconnected') {
+      return res.status(400).json({ error: 'Account is not connected.' });
+    }
+    const postId = String(req.params.postId || '').trim();
+    if (!/^[a-zA-Z0-9_]+$/.test(postId)) {
+      return res.status(400).json({ error: 'Invalid post ID.' });
+    }
+    const message = String((req.body || {}).message ?? '').trim();
+    if (!message) {
+      return res.status(400).json({ error: 'Post message cannot be empty.' });
+    }
+    if (account.platform !== 'facebook') {
+      return res.status(400).json({
+        error: `${PLATFORM_LABELS[account.platform]} does not support editing published posts via official API. Edit the post directly inside ${PLATFORM_LABELS[account.platform]}.`,
+      });
+    }
+    try {
+      const token = decryptSocialToken(account.accessTokenEnc);
+      const result = await updateFacebookPagePost(postId, token, message, fetchFn);
+      pushSyncLog({
+        tenantId: account.tenantId,
+        accountId: account.id,
+        platform: 'facebook',
+        action: 'update_post',
+        status: 'ok',
+        message: `Updated Facebook post ${postId}.`,
+      });
+      return res.json({ updated: result.success, id: postId, message });
+    } catch (err) {
+      const msg = formatMetaMessagingError(err, 'facebook');
+      if (isTokenExpiredError(err)) setSocialAccountStatus(account.id, 'needs_reauth', msg);
+      return res.status(mapProviderErrorStatus(err)).json({ error: msg });
+    }
+  });
+
+  app.delete('/api/v1/social/accounts/:id/posts/:postId', requireAuth, requireSettingsManage, async (req, res) => {
+    const account = resolveOwnedAccount(req, res);
+    if (!account) return;
+    if (!account.accessTokenEnc || account.status === 'disconnected') {
+      return res.status(400).json({ error: 'Account is not connected.' });
+    }
+    const postId = String(req.params.postId || '').trim();
+    if (!/^[a-zA-Z0-9_]+$/.test(postId)) {
+      return res.status(400).json({ error: 'Invalid post ID.' });
+    }
+    if (account.platform !== 'facebook') {
+      return res.status(400).json({
+        error: `${PLATFORM_LABELS[account.platform]} does not support deleting published posts via official API. Delete the post directly inside ${PLATFORM_LABELS[account.platform]}.`,
+      });
+    }
+    try {
+      const token = decryptSocialToken(account.accessTokenEnc);
+      const result = await deleteFacebookPagePost(postId, token, fetchFn);
+      pushSyncLog({
+        tenantId: account.tenantId,
+        accountId: account.id,
+        platform: 'facebook',
+        action: 'delete_post',
+        status: 'ok',
+        message: `Deleted Facebook post ${postId}.`,
+      });
+      return res.json({ deleted: result.success, id: postId });
+    } catch (err) {
+      const msg = formatMetaMessagingError(err, 'facebook');
+      if (isTokenExpiredError(err)) setSocialAccountStatus(account.id, 'needs_reauth', msg);
+      return res.status(mapProviderErrorStatus(err)).json({ error: msg });
     }
   });
 
@@ -1902,6 +2211,587 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
 
     const okCount = results.filter((r) => r.ok).length;
     res.status(okCount > 0 ? 201 : 400).json({ results, okCount, failCount: results.length - okCount });
+  });
+
+  // ==================== DRAFTS, SCHEDULED POSTS & SERVER-SIDE SCHEDULER ====================
+
+  const runningContentIds = new Set<string>();
+
+  const validateMediaArray = (raw: unknown): { ok: true; media: SocialMediaAttachment[] } | { ok: false; error: string } => {
+    if (!Array.isArray(raw)) return { ok: true, media: [] };
+    if (raw.length > 10) return { ok: false, error: 'You can attach up to 10 media items per post.' };
+    const cleaned: SocialMediaAttachment[] = [];
+    for (const item of raw) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Partial<SocialMediaAttachment>;
+      const type: 'image' | 'video' = obj.type === 'video' ? 'video' : 'image';
+      const url = String(obj.url || '').trim();
+      if (!url) continue;
+      const isInternalUpload = url.startsWith('/api/v1/social/media/');
+      if (!isInternalUpload && !isValidPublicHttpsUrl(url)) {
+        return { ok: false, error: `Invalid media URL: ${url.slice(0, 80)}. Use an uploaded file or public HTTP/HTTPS URL.` };
+      }
+      const previewUrl =
+        typeof obj.previewUrl === 'string' && obj.previewUrl.startsWith('/api/v1/social/media/')
+          ? obj.previewUrl
+          : isInternalUpload
+            ? url
+            : undefined;
+      cleaned.push({
+        id: typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : `med_${crypto.randomBytes(6).toString('hex')}`,
+        type,
+        url,
+        ...(previewUrl ? { previewUrl } : {}),
+        ...(typeof obj.storageKey === 'string' ? { storageKey: obj.storageKey } : {}),
+        ...(typeof obj.mimeType === 'string' ? { mimeType: obj.mimeType } : {}),
+        ...(typeof obj.fileName === 'string' ? { fileName: obj.fileName.slice(0, 140) } : {}),
+        ...(typeof obj.sizeBytes === 'number' && Number.isFinite(obj.sizeBytes) ? { sizeBytes: obj.sizeBytes } : {}),
+        source: obj.source === 'upload' || isInternalUpload ? 'upload' : 'url',
+      });
+    }
+    return { ok: true, media: cleaned };
+  };
+
+  const buildTargetsForTenant = (
+    tenantId: string,
+    rawTargets: unknown
+  ): { ok: true; targets: SocialPublishTarget[] } | { ok: false; error: string } => {
+    if (!Array.isArray(rawTargets) || rawTargets.length === 0) {
+      return { ok: false, error: 'Select at least one enabled social account.' };
+    }
+    if (rawTargets.length > 20) {
+      return { ok: false, error: 'You cannot target more than 20 accounts in one post.' };
+    }
+    const seen = new Set<string>();
+    const targets: SocialPublishTarget[] = [];
+    for (const raw of rawTargets) {
+      const accountId = typeof raw === 'string' ? raw.trim() : String((raw as { accountId?: string })?.accountId || '').trim();
+      if (!accountId || seen.has(accountId)) continue;
+      seen.add(accountId);
+      const account = findSocialAccountById(accountId);
+      if (!account || account.tenantId !== tenantId) {
+        return { ok: false, error: `Selected account (${accountId}) was not found in this workspace.` };
+      }
+      if (account.enabled === false) {
+        return { ok: false, error: `${account.accountName} is currently disabled in Social Media Settings.` };
+      }
+      const overrideObj = typeof raw === 'object' && raw !== null ? (raw as Partial<SocialPublishTarget>) : {};
+      const linkOverride = overrideObj.linkOverride ? String(overrideObj.linkOverride).trim() : undefined;
+      if (linkOverride && !isValidPublicHttpsUrl(linkOverride)) {
+        return { ok: false, error: `Invalid link override for ${account.accountName}.` };
+      }
+      targets.push({
+        accountId: account.id,
+        accountName: account.accountName,
+        platform: account.platform,
+        accountType: account.accountType,
+        ...(typeof overrideObj.captionOverride === 'string' && overrideObj.captionOverride.trim()
+          ? { captionOverride: overrideObj.captionOverride.trim() }
+          : {}),
+        ...(linkOverride ? { linkOverride } : {}),
+        ...(overrideObj.tiktokMode === 'draft' || overrideObj.tiktokMode === 'direct'
+          ? { tiktokMode: overrideObj.tiktokMode }
+          : {}),
+        ...(overrideObj.tiktokPrivacyLevel === 'PUBLIC_TO_EVERYONE' ||
+        overrideObj.tiktokPrivacyLevel === 'MUTUAL_FOLLOW_FRIENDS' ||
+        overrideObj.tiktokPrivacyLevel === 'SELF_ONLY'
+          ? { tiktokPrivacyLevel: overrideObj.tiktokPrivacyLevel }
+          : {}),
+        status: 'pending',
+        attempts: 0,
+      });
+    }
+    if (targets.length === 0) {
+      return { ok: false, error: 'Select at least one valid social account.' };
+    }
+    return { ok: true, targets };
+  };
+
+  const computeContentStatus = (targets: SocialPublishTarget[]): SocialContentStatus => {
+    const published = targets.filter((t) => t.status === 'published').length;
+    const failed = targets.filter((t) => t.status === 'failed' || t.status === 'skipped').length;
+    if (published > 0 && failed === 0) return 'published';
+    if (published > 0 && failed > 0) return 'partial';
+    return 'failed';
+  };
+
+  const publishSingleTarget = async (
+    item: SocialContentItemRecord,
+    target: SocialPublishTarget,
+    account: SocialAccountRecord
+  ): Promise<{ id: string; permalink?: string }> => {
+    if (account.enabled === false) {
+      throw new Error('Account is disabled in Social Media Settings. Re-enable it before publishing.');
+    }
+    if (!account.accessTokenEnc || account.status !== 'connected') {
+      throw new Error('Account is disconnected or requires reconnection.');
+    }
+
+    const text = (target.captionOverride ?? item.caption ?? '').trim();
+    const link = (target.linkOverride ?? item.link ?? '').trim() || undefined;
+    const images = item.media.filter((m) => m.type === 'image');
+    const videos = item.media.filter((m) => m.type === 'video');
+    const resolvedImages = images.map((m) => resolveAbsoluteMediaUrlForProvider(m.url));
+    const resolvedVideo = videos[0] ? resolveAbsoluteMediaUrlForProvider(videos[0].url) : undefined;
+    const token = decryptSocialToken(account.accessTokenEnc);
+
+    if (account.platform === 'facebook') {
+      if (resolvedVideo) {
+        const created = await publishFacebookPageVideo(
+          account.providerAccountId,
+          token,
+          { videoUrl: resolvedVideo, description: text || undefined },
+          fetchFn
+        );
+        return { id: created.id };
+      }
+      if (resolvedImages.length > 1) {
+        const created = await publishFacebookPageMultiPhoto(
+          account.providerAccountId,
+          token,
+          { imageUrls: resolvedImages, message: text || undefined },
+          fetchFn
+        );
+        return { id: created.id };
+      }
+      if (resolvedImages.length === 1) {
+        const created = await publishFacebookPagePost(
+          account.providerAccountId,
+          token,
+          { imageUrl: resolvedImages[0], message: text || undefined },
+          fetchFn
+        );
+        return { id: created.id };
+      }
+      if (!text && !link) {
+        throw new Error('Facebook post requires text, a link, an image, or a video.');
+      }
+      const created = await publishFacebookPagePost(
+        account.providerAccountId,
+        token,
+        { message: text || undefined, link },
+        fetchFn
+      );
+      return { id: created.id };
+    }
+
+    if (account.platform === 'instagram') {
+      if (isInstagramLoginAccount(account)) {
+        if (!resolvedImages[0] && !resolvedVideo) {
+          throw new Error('Instagram publishing requires at least one image or video.');
+        }
+        const created = await publishInstagramLoginMedia(
+          token,
+          {
+            imageUrl: resolvedVideo ? undefined : resolvedImages[0],
+            videoUrl: resolvedVideo,
+            caption: text || undefined,
+          },
+          fetchFn
+        );
+        return { id: created.id, permalink: created.permalink };
+      }
+      if (!resolvedImages[0]) {
+        throw new Error(
+          'Legacy Instagram (Facebook Page) publishing requires an image URL. Connect via Instagram Login to publish videos/Reels.'
+        );
+      }
+      const created = await publishInstagramMedia(
+        account.providerAccountId,
+        token,
+        { imageUrl: resolvedImages[0], caption: text || undefined },
+        fetchFn
+      );
+      return { id: created.id };
+    }
+
+    // TikTok Content Posting API v2
+    const ttToken = await ensureFreshTikTokToken(account);
+    const ttMode = target.tiktokMode || item.tiktokMode || 'direct';
+    const ttPrivacy = target.tiktokPrivacyLevel || item.tiktokPrivacyLevel;
+    if (resolvedVideo) {
+      const created = await initTikTokVideoPublish(
+        ttToken,
+        {
+          videoUrl: resolvedVideo,
+          title: text || undefined,
+          mode: ttMode,
+          privacyLevel: ttPrivacy,
+        },
+        fetchFn
+      );
+      return { id: created.publishId };
+    }
+    if (resolvedImages.length > 0) {
+      const created = await initTikTokPhotoPublish(
+        ttToken,
+        {
+          photoUrls: resolvedImages.slice(0, 10),
+          title: text ? text.slice(0, 90) : undefined,
+          description: text || undefined,
+          mode: ttMode,
+          privacyLevel: ttPrivacy,
+        },
+        fetchFn
+      );
+      return { id: created.publishId };
+    }
+    throw new Error('TikTok publishing requires a video or JPEG/WebP image URL on a verified domain.');
+  };
+
+  const executeContentItem = async (
+    itemId: string,
+    mode: 'initial' | 'retry_failed'
+  ): Promise<SocialContentItemRecord | undefined> => {
+    if (runningContentIds.has(itemId)) {
+      return findContentItemById(itemId);
+    }
+    const item = findContentItemById(itemId);
+    if (!item) return undefined;
+
+    runningContentIds.add(itemId);
+    try {
+      const nowIso = new Date().toISOString();
+      item.status = 'publishing';
+      item.lastRunAt = nowIso;
+      item.updatedAt = nowIso;
+      saveContentItem(item);
+
+      const mediaType: 'text' | 'link' | 'image' | 'video' = item.media.some((m) => m.type === 'video')
+        ? 'video'
+        : item.media.some((m) => m.type === 'image')
+          ? 'image'
+          : item.link
+            ? 'link'
+            : 'text';
+
+      for (const target of item.targets) {
+        // Strict per-target idempotency: never republish an already succeeded target.
+        if (target.status === 'published' || target.externalPostId) continue;
+        if (mode === 'retry_failed' && target.status !== 'failed' && target.status !== 'skipped') continue;
+
+        const attemptAt = new Date().toISOString();
+        target.status = 'publishing';
+        target.lastAttemptAt = attemptAt;
+        target.attempts = (target.attempts || 0) + 1;
+        target.error = undefined;
+        saveContentItem(item);
+
+        const account = findSocialAccountById(target.accountId);
+        if (!account || account.tenantId !== item.tenantId) {
+          target.status = 'failed';
+          target.error = 'Connected account no longer exists in this workspace.';
+          saveContentItem(item);
+          continue;
+        }
+
+        try {
+          const result = await publishSingleTarget(item, target, account);
+          target.status = 'published';
+          target.externalPostId = result.id;
+          target.permalink = result.permalink;
+          target.publishedAt = new Date().toISOString();
+          pushSyncLog({
+            tenantId: item.tenantId,
+            accountId: account.id,
+            platform: account.platform,
+            action: mode === 'retry_failed' ? 'retry_publish' : 'publish_content',
+            status: 'ok',
+            message: `Published content ${item.id} to ${account.accountName} (${result.id}).`,
+          });
+          recordPublishedPost({
+            tenantId: item.tenantId,
+            accountId: account.id,
+            accountName: account.accountName,
+            platform: account.platform,
+            accountType: account.accountType,
+            mediaType,
+            caption: (target.captionOverride ?? item.caption) || undefined,
+            mediaUrl: item.media[0]?.url,
+            link: target.linkOverride ?? item.link,
+            externalPostId: result.id,
+            permalink: result.permalink,
+            status: 'published',
+            publishedBy: item.createdBy,
+          });
+        } catch (err) {
+          const msg = isInstagramLoginAccount(account)
+            ? formatInstagramLoginError(err)
+            : account.platform === 'tiktok'
+              ? formatTikTokError(err)
+              : err instanceof Error
+                ? err.message
+                : 'Publishing failed.';
+          if (isTokenExpiredError(err)) {
+            setSocialAccountStatus(account.id, 'needs_reauth', msg);
+          }
+          target.status = 'failed';
+          target.error = msg;
+          pushSyncLog({
+            tenantId: item.tenantId,
+            accountId: account.id,
+            platform: account.platform,
+            action: mode === 'retry_failed' ? 'retry_publish' : 'publish_content',
+            status: 'failed',
+            message: msg,
+          });
+          recordPublishedPost({
+            tenantId: item.tenantId,
+            accountId: account.id,
+            accountName: account.accountName,
+            platform: account.platform,
+            accountType: account.accountType,
+            mediaType,
+            caption: (target.captionOverride ?? item.caption) || undefined,
+            mediaUrl: item.media[0]?.url,
+            link: target.linkOverride ?? item.link,
+            status: 'failed',
+            error: msg,
+            publishedBy: item.createdBy,
+          });
+        }
+        item.updatedAt = new Date().toISOString();
+        saveContentItem(item);
+      }
+
+      item.status = computeContentStatus(item.targets);
+      item.updatedAt = new Date().toISOString();
+      item.completedAt = new Date().toISOString();
+      saveContentItem(item);
+      return item;
+    } finally {
+      runningContentIds.delete(itemId);
+    }
+  };
+
+  // Real server-side scheduler for scheduled social posts (persisted in app_meta)
+  const schedulerInterval = setInterval(() => {
+    if (!isSocialStoreHydrated()) return;
+    const due = listDueScheduledContentItems(Date.now());
+    for (const item of due) {
+      if (!runningContentIds.has(item.id)) {
+        void executeContentItem(item.id, 'initial');
+      }
+    }
+  }, 20_000);
+  if (typeof schedulerInterval.unref === 'function') {
+    schedulerInterval.unref();
+  }
+
+  app.get('/api/v1/social/content', requireAuth, requireSettingsView, (req, res) => {
+    const rawStatus = String(req.query.status || '').trim();
+    const validStatuses = new Set<SocialContentStatus>([
+      'draft',
+      'scheduled',
+      'publishing',
+      'published',
+      'partial',
+      'failed',
+    ]);
+    const statuses = rawStatus
+      ? rawStatus
+          .split(',')
+          .map((s) => s.trim() as SocialContentStatus)
+          .filter((s) => validStatuses.has(s))
+      : undefined;
+    const rawPlatform = String(req.query.platform || '').trim();
+    const platform =
+      rawPlatform === 'facebook' || rawPlatform === 'instagram' || rawPlatform === 'tiktok'
+        ? rawPlatform
+        : undefined;
+    const limit = Math.min(Math.max(Number(req.query.limit) || 150, 1), 400);
+    return res.json({
+      items: listContentItems(req.auth!.tenantId, {
+        statuses: statuses && statuses.length > 0 ? statuses : undefined,
+        platform,
+        limit,
+      }),
+    });
+  });
+
+  app.post('/api/v1/social/content', requireAuth, requireSettingsManage, async (req, res) => {
+    const auth = req.auth!;
+    const body = (req.body || {}) as {
+      action?: 'draft' | 'schedule' | 'publish_now';
+      caption?: string;
+      link?: string;
+      media?: unknown;
+      targets?: unknown;
+      scheduledFor?: string;
+      timezone?: string;
+      tiktokMode?: 'direct' | 'draft';
+      tiktokPrivacyLevel?: 'PUBLIC_TO_EVERYONE' | 'MUTUAL_FOLLOW_FRIENDS' | 'SELF_ONLY';
+    };
+    const action = body.action || 'draft';
+    if (action !== 'draft' && action !== 'schedule' && action !== 'publish_now') {
+      return res.status(400).json({ error: 'Invalid action. Use draft, schedule, or publish_now.' });
+    }
+    const caption = String(body.caption || '').trim();
+    const link = body.link ? String(body.link).trim() : undefined;
+    if (link && !isValidPublicHttpsUrl(link)) {
+      return res.status(400).json({ error: 'Link must be a valid public HTTP/HTTPS URL.' });
+    }
+    const mediaResult = validateMediaArray(body.media);
+    if (!mediaResult.ok) return res.status(400).json({ error: mediaResult.error });
+    const targetsResult = buildTargetsForTenant(auth.tenantId, body.targets);
+    if (!targetsResult.ok) return res.status(400).json({ error: targetsResult.error });
+
+    if (action !== 'draft' && !caption && !link && mediaResult.media.length === 0) {
+      return res.status(400).json({ error: 'Add a caption, link, or media attachment before publishing or scheduling.' });
+    }
+
+    let scheduledFor: string | undefined;
+    if (action === 'schedule') {
+      const ts = body.scheduledFor ? new Date(body.scheduledFor).getTime() : NaN;
+      if (!Number.isFinite(ts)) {
+        return res.status(400).json({ error: 'Provide a valid scheduled date and time.' });
+      }
+      if (ts < Date.now() - 30_000) {
+        return res.status(400).json({ error: 'Scheduled date and time must be in the future.' });
+      }
+      scheduledFor = new Date(ts).toISOString();
+    }
+
+    const now = new Date().toISOString();
+    const item: SocialContentItemRecord = {
+      id: `scnt_${crypto.randomBytes(6).toString('hex')}`,
+      tenantId: auth.tenantId,
+      caption,
+      ...(link ? { link } : {}),
+      media: mediaResult.media,
+      targets: targetsResult.targets,
+      status: action === 'schedule' ? 'scheduled' : 'draft',
+      ...(scheduledFor ? { scheduledFor } : {}),
+      ...(typeof body.timezone === 'string' && body.timezone.trim() ? { timezone: body.timezone.trim().slice(0, 64) } : {}),
+      ...(body.tiktokMode === 'draft' || body.tiktokMode === 'direct' ? { tiktokMode: body.tiktokMode } : {}),
+      ...(body.tiktokPrivacyLevel === 'PUBLIC_TO_EVERYONE' ||
+      body.tiktokPrivacyLevel === 'MUTUAL_FOLLOW_FRIENDS' ||
+      body.tiktokPrivacyLevel === 'SELF_ONLY'
+        ? { tiktokPrivacyLevel: body.tiktokPrivacyLevel }
+        : {}),
+      createdBy: auth.name,
+      createdAt: now,
+      updatedAt: now,
+    };
+    saveContentItem(item);
+
+    if (action === 'publish_now') {
+      const completed = await executeContentItem(item.id, 'initial');
+      return res.status(completed?.status === 'failed' ? 400 : 201).json({ item: completed || item });
+    }
+    return res.status(201).json({ item });
+  });
+
+  app.patch('/api/v1/social/content/:id', requireAuth, requireSettingsManage, (req, res) => {
+    const item = findContentItemById(String(req.params.id || ''));
+    if (!item || item.tenantId !== req.auth!.tenantId) {
+      return res.status(404).json({ error: 'Content item not found.' });
+    }
+    if (item.status !== 'draft' && item.status !== 'scheduled' && item.status !== 'failed') {
+      return res.status(400).json({ error: `Cannot edit content while in "${item.status}" state.` });
+    }
+    const body = (req.body || {}) as {
+      caption?: string;
+      link?: string | null;
+      media?: unknown;
+      targets?: unknown;
+      status?: 'draft' | 'scheduled';
+      scheduledFor?: string | null;
+      timezone?: string;
+      tiktokMode?: 'direct' | 'draft';
+      tiktokPrivacyLevel?: 'PUBLIC_TO_EVERYONE' | 'MUTUAL_FOLLOW_FRIENDS' | 'SELF_ONLY';
+    };
+
+    if (typeof body.caption === 'string') item.caption = body.caption.trim();
+    if (body.link === null) {
+      item.link = undefined;
+    } else if (typeof body.link === 'string') {
+      const trimmed = body.link.trim();
+      if (trimmed && !isValidPublicHttpsUrl(trimmed)) {
+        return res.status(400).json({ error: 'Link must be a valid public HTTP/HTTPS URL.' });
+      }
+      item.link = trimmed || undefined;
+    }
+    if (body.media !== undefined) {
+      const mediaResult = validateMediaArray(body.media);
+      if (!mediaResult.ok) return res.status(400).json({ error: mediaResult.error });
+      item.media = mediaResult.media;
+    }
+    if (body.targets !== undefined) {
+      const targetsResult = buildTargetsForTenant(req.auth!.tenantId, body.targets);
+      if (!targetsResult.ok) return res.status(400).json({ error: targetsResult.error });
+      item.targets = targetsResult.targets;
+    }
+    if (body.tiktokMode === 'draft' || body.tiktokMode === 'direct') item.tiktokMode = body.tiktokMode;
+    if (
+      body.tiktokPrivacyLevel === 'PUBLIC_TO_EVERYONE' ||
+      body.tiktokPrivacyLevel === 'MUTUAL_FOLLOW_FRIENDS' ||
+      body.tiktokPrivacyLevel === 'SELF_ONLY'
+    ) {
+      item.tiktokPrivacyLevel = body.tiktokPrivacyLevel;
+    }
+    if (typeof body.timezone === 'string' && body.timezone.trim()) {
+      item.timezone = body.timezone.trim().slice(0, 64);
+    }
+    if (body.scheduledFor === null) {
+      item.scheduledFor = undefined;
+      if (item.status === 'scheduled') item.status = 'draft';
+    } else if (typeof body.scheduledFor === 'string' && body.scheduledFor.trim()) {
+      const ts = new Date(body.scheduledFor).getTime();
+      if (!Number.isFinite(ts) || ts < Date.now() - 30_000) {
+        return res.status(400).json({ error: 'Scheduled date and time must be a valid future timestamp.' });
+      }
+      item.scheduledFor = new Date(ts).toISOString();
+    }
+    if (body.status === 'draft') {
+      item.status = 'draft';
+      item.scheduledFor = undefined;
+    } else if (body.status === 'scheduled') {
+      if (!item.scheduledFor) {
+        return res.status(400).json({ error: 'Set a scheduled date and time before scheduling.' });
+      }
+      item.status = 'scheduled';
+    }
+    item.updatedAt = new Date().toISOString();
+    saveContentItem(item);
+    return res.json({ item });
+  });
+
+  app.delete('/api/v1/social/content/:id', requireAuth, requireSettingsManage, (req, res) => {
+    const item = findContentItemById(String(req.params.id || ''));
+    if (!item || item.tenantId !== req.auth!.tenantId) {
+      return res.status(404).json({ error: 'Content item not found.' });
+    }
+    if (item.status === 'publishing') {
+      return res.status(409).json({ error: 'Cannot delete a post while it is actively publishing.' });
+    }
+    deleteContentItem(req.auth!.tenantId, item.id);
+    return res.json({ deleted: true, id: item.id });
+  });
+
+  app.post('/api/v1/social/content/:id/publish-now', requireAuth, requireSettingsManage, async (req, res) => {
+    const item = findContentItemById(String(req.params.id || ''));
+    if (!item || item.tenantId !== req.auth!.tenantId) {
+      return res.status(404).json({ error: 'Content item not found.' });
+    }
+    if (item.status === 'published') {
+      return res.status(400).json({ error: 'This item has already been published to all targets.' });
+    }
+    const completed = await executeContentItem(item.id, 'initial');
+    return res.status(completed?.status === 'failed' ? 400 : 200).json({ item: completed || item });
+  });
+
+  app.post('/api/v1/social/content/:id/retry', requireAuth, requireSettingsManage, async (req, res) => {
+    const item = findContentItemById(String(req.params.id || ''));
+    if (!item || item.tenantId !== req.auth!.tenantId) {
+      return res.status(404).json({ error: 'Content item not found.' });
+    }
+    const hasFailed = item.targets.some((t) => (t.status === 'failed' || t.status === 'skipped') && !t.externalPostId);
+    if (!hasFailed) {
+      return res.status(400).json({ error: 'There are no failed targets to retry.' });
+    }
+    const completed = await executeContentItem(item.id, 'retry_failed');
+    return res.status(completed?.status === 'failed' ? 400 : 200).json({ item: completed || item });
   });
 
   app.get('/api/v1/social/accounts/:id/insights', requireAuth, requireSettingsView, async (req, res) => {

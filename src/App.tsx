@@ -81,6 +81,7 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [jumpConversationId, setJumpConversationId] = useState<string | null>(null);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('whatsapp');
+  const [settingsIntegrationsSubTab, setSettingsIntegrationsSubTab] = useState<'ghl' | 'social' | 'google'>('ghl');
   const [settingsGhlLocationId, setSettingsGhlLocationId] = useState<string | undefined>(undefined);
   const [uxPrefs, setUxPrefs] = useState<UserUXPreferences>(() => {
     try {
@@ -385,6 +386,9 @@ export default function App() {
         if (activePage !== 'settings' && activePage !== 'ai_agents') {
           setPrevNonSettingsPage(activePage);
         }
+        if (page === 'settings' && isBusinessUser && settingsInitialTab !== 'profile' && settingsInitialTab !== 'snippets' && settingsInitialTab !== 'team') {
+          setSettingsInitialTab('profile');
+        }
       }
       if (page === 'ai_agents') {
         setSettingsInitialTab('ai');
@@ -393,7 +397,7 @@ export default function App() {
         setActivePage(page);
       }
     },
-    [activePage, isBusinessUser]
+    [activePage, isBusinessUser, settingsInitialTab]
   );
 
   if (authChecking) {
@@ -463,6 +467,33 @@ export default function App() {
         onToggleLang={() => setLang((l) => (l === 'en' ? 'ar' : 'en'))}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
+        activeSettingsTab={
+          effectivePage === 'ai_agents'
+            ? 'ai'
+            : isBusinessUser && settingsInitialTab !== 'profile' && settingsInitialTab !== 'snippets' && settingsInitialTab !== 'team'
+              ? 'profile'
+              : settingsInitialTab
+        }
+        integrationsSubTab={settingsIntegrationsSubTab}
+        onSelectSettingsTab={(nextTab, sub) => {
+          setSettingsInitialTab(nextTab);
+          if (sub) setSettingsIntegrationsSubTab(sub);
+          setActivePage('settings');
+        }}
+        onBackFromSettings={() => {
+          const target =
+            isBusinessUser && !BUSINESS_USER_ALLOWED_PAGES.includes(prevNonSettingsPage)
+              ? 'dashboard'
+              : prevNonSettingsPage;
+          setActivePage(target);
+        }}
+        backFromSettingsLabel={
+          navLabels[
+            isBusinessUser && !BUSINESS_USER_ALLOWED_PAGES.includes(prevNonSettingsPage)
+              ? 'dashboard'
+              : prevNonSettingsPage
+          ][lang]
+        }
       />
 
       <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
@@ -827,6 +858,20 @@ export default function App() {
                 handleSignOut();
               }}
               initialTab={effectivePage === 'ai_agents' ? 'ai' : settingsInitialTab}
+              activeTab={
+                effectivePage === 'ai_agents'
+                  ? 'ai'
+                  : isBusinessUser && settingsInitialTab !== 'profile' && settingsInitialTab !== 'snippets' && settingsInitialTab !== 'team'
+                    ? 'profile'
+                    : settingsInitialTab
+              }
+              onTabChange={(nextTab) => {
+                setSettingsInitialTab(nextTab);
+                if (effectivePage === 'ai_agents') setActivePage('settings');
+              }}
+              integrationsSubTab={settingsIntegrationsSubTab}
+              onIntegrationsSubTabChange={setSettingsIntegrationsSubTab}
+              onOpenSocialWorkspace={() => handleSafeNavigate('social')}
               initialGhlLocationId={settingsGhlLocationId}
               onBack={() => {
                 const target =

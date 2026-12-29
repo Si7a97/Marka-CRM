@@ -7,6 +7,8 @@ import type {
   MessageSourceMetadata,
   SocialAccountPublic,
   SocialAccountStatus,
+  SocialContentItemRecord,
+  SocialContentStatus,
   SocialPermissionGrant,
   SocialPlatform,
   SocialPublishedPostRecord,
@@ -28,6 +30,7 @@ const META_KEY = 'social_integration_v1';
 const MAX_WEBHOOK_EVENTS = 300;
 const MAX_SYNC_LOGS = 300;
 const MAX_PUBLISHED_POSTS = 500;
+const MAX_CONTENT_ITEMS = 500;
 const WEBHOOK_DEDUPE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 export type SocialAccountType = 'facebook_page' | 'instagram_business' | 'instagram_login' | 'tiktok_user';
@@ -42,6 +45,8 @@ export interface SocialAccountRecord {
   accountType: SocialAccountType;
   avatarUrl?: string;
   status: SocialAccountStatus;
+  /** Whether this connected page/account is enabled in CRM workspace (default true). */
+  enabled?: boolean;
   permissions: SocialPermissionGrant[];
   /** Long-lived user token (Meta) — encrypted envelope. */
   userTokenEnc?: string;
@@ -67,6 +72,7 @@ interface SocialState {
   webhookDedupe: Record<string, number>;
   syncLogs: SocialSyncLogRecord[];
   publishedPosts?: SocialPublishedPostRecord[];
+  contentItems?: SocialContentItemRecord[];
 }
 
 function emptyState(): SocialState {
@@ -78,6 +84,7 @@ function emptyState(): SocialState {
     webhookDedupe: {},
     syncLogs: [],
     publishedPosts: [],
+    contentItems: [],
   };
 }
 
@@ -191,6 +198,7 @@ export async function hydrateSocialStore(): Promise<void> {
           webhookDedupe: stored.webhookDedupe && typeof stored.webhookDedupe === 'object' ? stored.webhookDedupe : {},
           syncLogs: Array.isArray(stored.syncLogs) ? stored.syncLogs : [],
           publishedPosts: Array.isArray(stored.publishedPosts) ? stored.publishedPosts : [],
+          contentItems: Array.isArray(stored.contentItems) ? stored.contentItems : [],
         };
         pruneWebhookDedupe(Date.now());
       }
@@ -317,6 +325,15 @@ export function setSocialAccountStatus(
   return updated;
 }
 
+export function setSocialAccountEnabled(id: string, enabled: boolean): SocialAccountRecord | undefined {
+  const existing = state.accounts[id];
+  if (!existing) return undefined;
+  const updated: SocialAccountRecord = { ...existing, enabled };
+  state.accounts[id] = updated;
+  schedulePersist();
+  return updated;
+}
+
 export function touchSocialAccountSync(id: string): void {
   const existing = state.accounts[id];
   if (!existing) return;
@@ -392,6 +409,7 @@ export function toPublicSocialAccount(record: SocialAccountRecord): SocialAccoun
     accountType: record.accountType,
     avatarUrl: record.avatarUrl,
     status: record.status,
+    enabled: record.enabled !== false,
     permissions: record.permissions,
     tokenExpiresAt: record.tokenExpiresAt,
     refreshSupported: record.refreshSupported,
@@ -624,6 +642,66 @@ export function recordPublishedPost(
 export function listPublishedPosts(tenantId: string, limit = 100): SocialPublishedPostRecord[] {
   const list = Array.isArray(state.publishedPosts) ? state.publishedPosts : [];
   return list.filter((p) => p.tenantId === tenantId).slice(0, limit);
+}
+
+// ==================== CONTENT ITEMS (DRAFTS / SCHEDULED / MULTI-PUBLISH) ====================
+
+export function saveContentItem(record: SocialContentItemRecord): SocialContentItemRecord {
+  if (!Array.isArray(state.contentItems)) state.contentItems = [];
+  const idx = state.contentItems.findIndex((i) => i.id === record.id);
+  if (idx >= 0) {
+    state.contentItems[idx] = record;
+  } else {
+    state.contentItems.unshift(record);
+    if (state.contentItems.length > MAX_CONTENT_ITEMS) {
+      // Keep non-completed items (drafts/scheduled/publishing) over oldest terminal records
+      const active = state.contentItems.filter((i) => i.status === 'draft' || i.status === 'scheduled' || i.status === 'publishing');
+      const terminal = state.contentItems.filter((i) => i.status !== 'draft' && i.status !== 'scheduled' && i.status !== 'publishing');
+      const maxTerminal = Math.max(0, MAX_CONTENT_ITEMS - active.length);
+      state.contentItems = [...active, ...terminal.slice(0, maxTerminal)];
+    }
+  }
+  schedulePersist();
+  return record;
+}
+
+export function findContentItemById(id: string): SocialContentItemRecord | undefined {
+  const list = Array.isArray(state.contentItems) ? state.contentItems : [];
+  return list.find((i) => i.id === id);
+}
+
+export function listContentItems(
+  tenantId: string,
+  options?: { statuses?: SocialContentStatus[]; platform?: SocialPlatform; limit?: number }
+): SocialContentItemRecord[] {
+  const list = Array.isArray(state.contentItems) ? state.contentItems : [];
+  const statusSet = options?.statuses ? new Set(options.statuses) : null;
+  return list
+    .filter((i) => {
+      if (i.tenantId !== tenantId) return false;
+      if (statusSet && !statusSet.has(i.status)) return false;
+      if (options?.platform && !i.targets.some((t) => t.platform === options.platform)) return false;
+      return true;
+    })
+    .slice(0, options?.limit ?? 200);
+}
+
+export function deleteContentItem(tenantId: string, id: string): boolean {
+  if (!Array.isArray(state.contentItems)) return false;
+  const before = state.contentItems.length;
+  state.contentItems = state.contentItems.filter((i) => !(i.tenantId === tenantId && i.id === id));
+  const removed = state.contentItems.length !== before;
+  if (removed) schedulePersist();
+  return removed;
+}
+
+export function listDueScheduledContentItems(nowMs = Date.now()): SocialContentItemRecord[] {
+  const list = Array.isArray(state.contentItems) ? state.contentItems : [];
+  return list.filter((i) => {
+    if (i.status !== 'scheduled' || !i.scheduledFor) return false;
+    const ts = new Date(i.scheduledFor).getTime();
+    return Number.isFinite(ts) && ts <= nowMs;
+  });
 }
 
 

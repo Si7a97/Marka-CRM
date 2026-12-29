@@ -1,0 +1,1064 @@
+import { useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  CalendarClock,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Image as ImageIcon,
+  Link2,
+  Loader2,
+  Save,
+  Send,
+  Trash2,
+  Upload,
+  Video,
+  X,
+} from 'lucide-react';
+import type {
+  SocialAccountPublic,
+  SocialContentItemRecord,
+  SocialMediaAttachment,
+  SocialPlatform,
+} from '../types.ts';
+import type { Lang } from '../lib/i18n.ts';
+import { socialApi } from '../lib/socialApi.ts';
+import { PlatformIcon } from './PlatformBadge.tsx';
+
+interface SocialPostComposerProps {
+  accounts: SocialAccountPublic[];
+  lang: Lang;
+  canManage: boolean;
+  editingItem?: SocialContentItemRecord | null;
+  onCancelEdit?: () => void;
+  onSaved: (item: SocialContentItemRecord, action: 'draft' | 'schedule' | 'publish_now') => void;
+  onToast: (msg: string, tone?: 'ok' | 'err') => void;
+}
+
+const PLATFORM_ACCENT: Record<SocialPlatform, string> = {
+  facebook: '#1877F2',
+  instagram: '#E1306C',
+  tiktok: '#111111',
+};
+
+const COMMON_TIMEZONES = [
+  'Africa/Cairo',
+  'Asia/Riyadh',
+  'Asia/Dubai',
+  'Asia/Kuwait',
+  'Asia/Amman',
+  'Europe/London',
+  'Europe/Paris',
+  'America/New_York',
+  'America/Los_Angeles',
+  'UTC',
+];
+
+function getDefaultTimezone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'Africa/Cairo';
+  } catch {
+    return 'Africa/Cairo';
+  }
+}
+
+function toDatetimeLocalValue(iso?: string): string {
+  if (!iso) {
+    const d = new Date(Date.now() + 60 * 60 * 1000);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function fileToBase64DataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error(`Failed to read ${file.name}`));
+    reader.readAsDataURL(file);
+  });
+}
+
+function isSafeDisplayUrl(raw?: string): boolean {
+  if (!raw) return false;
+  if (raw.startsWith('/api/v1/social/media/')) return true;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+export function SocialPostComposer({
+  accounts,
+  lang,
+  canManage,
+  editingItem,
+  onCancelEdit,
+  onSaved,
+  onToast,
+}: SocialPostComposerProps) {
+  const isAr = lang === 'ar';
+  const enabledAccounts = useMemo(
+    () => accounts.filter((a) => a.status === 'connected' && a.enabled !== false),
+    [accounts]
+  );
+
+  const [selectedIds, setSelectedIds] = useState<string[]>(() => {
+    if (editingItem) {
+      return editingItem.targets
+        .map((t) => t.accountId)
+        .filter((id) => enabledAccounts.some((a) => a.id === id));
+    }
+    return enabledAccounts.length > 0 ? [enabledAccounts[0].id] : [];
+  });
+  const [caption, setCaption] = useState(editingItem?.caption || '');
+  const [link, setLink] = useState(editingItem?.link || '');
+  const [media, setMedia] = useState<SocialMediaAttachment[]>(editingItem?.media || []);
+  const [urlInput, setUrlInput] = useState('');
+  const [urlKind, setUrlKind] = useState<'image' | 'video'>('image');
+  const [uploading, setUploading] = useState(false);
+
+  const [overridesOpen, setOverridesOpen] = useState(false);
+  const [captionOverrides, setCaptionOverrides] = useState<Record<string, string>>(() => {
+    const map: Record<string, string> = {};
+    for (const t of editingItem?.targets || []) {
+      if (t.captionOverride) map[t.accountId] = t.captionOverride;
+    }
+    return map;
+  });
+  const [linkOverrides, setLinkOverrides] = useState<Record<string, string>>(() => {
+    const map: Record<string, string> = {};
+    for (const t of editingItem?.targets || []) {
+      if (t.linkOverride) map[t.accountId] = t.linkOverride;
+    }
+    return map;
+  });
+
+  const [tiktokMode, setTiktokMode] = useState<'direct' | 'draft'>(editingItem?.tiktokMode || 'draft');
+  const [tiktokPrivacy, setTiktokPrivacy] = useState<'PUBLIC_TO_EVERYONE' | 'MUTUAL_FOLLOW_FRIENDS' | 'SELF_ONLY'>(
+    editingItem?.tiktokPrivacyLevel || 'SELF_ONLY'
+  );
+
+  const [showSchedule, setShowSchedule] = useState(editingItem?.status === 'scheduled');
+  const [scheduledLocal, setScheduledLocal] = useState(toDatetimeLocalValue(editingItem?.scheduledFor));
+  const [timezone, setTimezone] = useState(editingItem?.timezone || getDefaultTimezone());
+  const [previewPlatform, setPreviewPlatform] = useState<SocialPlatform>('facebook');
+  const [submitting, setSubmitting] = useState<'draft' | 'schedule' | 'publish_now' | null>(null);
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const timezoneOptions = useMemo(() => {
+    const base = new Set(COMMON_TIMEZONES);
+    const local = getDefaultTimezone();
+    if (local) base.add(local);
+    if (timezone) base.add(timezone);
+    return Array.from(base);
+  }, [timezone]);
+
+  const selectedAccounts = useMemo(
+    () => enabledAccounts.filter((a) => selectedIds.includes(a.id)),
+    [enabledAccounts, selectedIds]
+  );
+
+  const hasFacebook = selectedAccounts.some((a) => a.platform === 'facebook');
+  const hasInstagram = selectedAccounts.some((a) => a.platform === 'instagram');
+  const hasTikTok = selectedAccounts.some((a) => a.platform === 'tiktok');
+  const hasVideo = media.some((m) => m.type === 'video');
+  const hasImage = media.some((m) => m.type === 'image');
+
+  const selectedPlatforms = useMemo(() => {
+    const list: SocialPlatform[] = [];
+    if (hasFacebook) list.push('facebook');
+    if (hasInstagram) list.push('instagram');
+    if (hasTikTok) list.push('tiktok');
+    return list;
+  }, [hasFacebook, hasInstagram, hasTikTok]);
+
+  const activePreviewPlatform: SocialPlatform = selectedPlatforms.includes(previewPlatform)
+    ? previewPlatform
+    : selectedPlatforms[0] || 'facebook';
+
+  const validationIssues = useMemo(() => {
+    const issues: Array<{ level: 'error' | 'warn'; text: string }> = [];
+    if (selectedAccounts.length === 0) {
+      issues.push({
+        level: 'error',
+        text: isAr ? 'اختر حساباً مفعّلاً واحداً على الأقل.' : 'Select at least one enabled connected account.',
+      });
+    }
+    for (const acc of selectedAccounts) {
+      const effectiveText = (captionOverrides[acc.id] ?? caption).trim();
+      const effectiveLink = (linkOverrides[acc.id] ?? link).trim();
+      if (acc.platform === 'facebook' && !effectiveText && !effectiveLink && media.length === 0) {
+        issues.push({
+          level: 'error',
+          text: isAr
+            ? `${acc.accountName}: أضف نصاً أو رابطاً أو صورة/فيديو للنشر على فيسبوك.`
+            : `${acc.accountName} (Facebook): Add a caption, link, image, or video.`,
+        });
+      }
+      if (acc.platform === 'instagram') {
+        if (!hasImage && !hasVideo) {
+          issues.push({
+            level: 'error',
+            text: isAr
+              ? `${acc.accountName}: النشر على Instagram يتطلب صورة أو فيديو.`
+              : `${acc.accountName} (Instagram): Requires at least one image or video.`,
+          });
+        } else if (acc.accountType === 'instagram_business' && !hasImage && hasVideo) {
+          issues.push({
+            level: 'error',
+            text: isAr
+              ? `${acc.accountName}: ربط Instagram القديم عبر Facebook يدعم الصور فقط. استخدم Instagram Login للفيديو.`
+              : `${acc.accountName} (Legacy Instagram): Only image publishing is supported via Facebook Page connection. Use Instagram Login for video/Reels.`,
+          });
+        }
+        if (effectiveText.length > 2200) {
+          issues.push({
+            level: 'error',
+            text: isAr
+              ? `${acc.accountName}: الوصف يتجاوز حد Instagram (2200 حرف).`
+              : `${acc.accountName} (Instagram): Caption exceeds 2,200 character limit.`,
+          });
+        }
+      }
+      if (acc.platform === 'tiktok') {
+        if (!hasImage && !hasVideo) {
+          issues.push({
+            level: 'error',
+            text: isAr
+              ? `${acc.accountName}: النشر على TikTok يتطلب فيديو أو صورة JPEG/WebP.`
+              : `${acc.accountName} (TikTok): Requires a video or JPEG/WebP image URL.`,
+          });
+        }
+        const badPhoto = media.some(
+          (m) => m.type === 'image' && m.mimeType && m.mimeType !== 'image/jpeg' && m.mimeType !== 'image/webp'
+        );
+        if (badPhoto) {
+          issues.push({
+            level: 'warn',
+            text: isAr
+              ? `${acc.accountName}: يدعم TikTok صور JPEG وWebP فقط (وليس PNG/GIF).`
+              : `${acc.accountName} (TikTok): Photo carousels support JPEG and WebP only (PNG/GIF may be rejected by TikTok).`,
+          });
+        }
+        if (effectiveText.length > 2200) {
+          issues.push({
+            level: 'warn',
+            text: isAr
+              ? `${acc.accountName}: النص طويل لـ TikTok (يفضّل أقل من 2200 حرف).`
+              : `${acc.accountName} (TikTok): Caption exceeds 2,200 characters.`,
+          });
+        }
+      }
+    }
+    return issues;
+  }, [selectedAccounts, captionOverrides, caption, linkOverrides, link, media, hasImage, hasVideo, isAr]);
+
+  const hasBlockingErrors = validationIssues.some((i) => i.level === 'error');
+
+  const toggleAccount = (id: string) => {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  };
+
+  const handleFileUpload = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    if (media.length + files.length > 10) {
+      onToast(isAr ? 'الحد الأقصى 10 ملفات وسائط لكل منشور.' : 'Maximum 10 media files per post.', 'err');
+      return;
+    }
+    setUploading(true);
+    try {
+      const uploaded: SocialMediaAttachment[] = [];
+      for (const file of Array.from(files)) {
+        const mime = file.type || '';
+        const isImg = /^image\/(jpeg|jpg|png|webp|gif)$/i.test(mime);
+        const isVid = /^video\/(mp4|quicktime|webm)$/i.test(mime);
+        if (!isImg && !isVid) {
+          onToast(
+            isAr
+              ? `تنسيق غير مدعوم (${file.name}). استخدم JPEG/PNG/WebP/GIF أو MP4/MOV/WebM.`
+              : `Unsupported format (${file.name}). Use JPEG/PNG/WebP/GIF or MP4/MOV/WebM.`,
+            'err'
+          );
+          continue;
+        }
+        const limit = isVid ? 25 * 1024 * 1024 : 10 * 1024 * 1024;
+        if (file.size > limit) {
+          onToast(
+            isAr
+              ? `حجم الملف ${file.name} يتجاوز الحد المسموح (${isVid ? '25' : '10'} ميجابايت).`
+              : `${file.name} exceeds max allowed size (${isVid ? '25' : '10'} MB).`,
+            'err'
+          );
+          continue;
+        }
+        const dataBase64 = await fileToBase64DataUrl(file);
+        const res = await socialApi.uploadMedia({ fileName: file.name, mimeType: mime, dataBase64 });
+        uploaded.push(res.attachment);
+      }
+      if (uploaded.length > 0) {
+        setMedia((prev) => [...prev, ...uploaded]);
+        onToast(
+          isAr ? `تم رفع ${uploaded.length} ملف بنجاح.` : `Uploaded ${uploaded.length} media file(s).`
+        );
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Media upload failed.', 'err');
+    } finally {
+      setUploading(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  const handleAddMediaUrl = () => {
+    const trimmed = urlInput.trim();
+    if (!trimmed) return;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') throw new Error('Invalid protocol');
+    } catch {
+      onToast(isAr ? 'أدخل رابط HTTP/HTTPS صالحاً.' : 'Enter a valid HTTP/HTTPS media URL.', 'err');
+      return;
+    }
+    if (media.length >= 10) {
+      onToast(isAr ? 'الحد الأقصى 10 ملفات وسائط.' : 'Maximum 10 media attachments.', 'err');
+      return;
+    }
+    setMedia((prev) => [
+      ...prev,
+      {
+        id: `url_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        type: urlKind,
+        url: trimmed,
+        source: 'url',
+      },
+    ]);
+    setUrlInput('');
+  };
+
+  const handleSubmit = async (action: 'draft' | 'schedule' | 'publish_now') => {
+    if (!canManage) {
+      onToast(isAr ? 'ليست لديك صلاحية النشر.' : 'You do not have permission to publish.', 'err');
+      return;
+    }
+    if (selectedIds.length === 0) {
+      onToast(isAr ? 'اختر حساباً مفعّلاً واحداً على الأقل.' : 'Select at least one enabled account.', 'err');
+      return;
+    }
+    if (action !== 'draft' && hasBlockingErrors) {
+      onToast(
+        isAr ? 'يرجى معالجة الأخطاء الظاهرة قبل النشر أو الجدولة.' : 'Please resolve the validation errors before proceeding.',
+        'err'
+      );
+      return;
+    }
+
+    let scheduledForIso: string | undefined;
+    if (action === 'schedule') {
+      if (!scheduledLocal) {
+        onToast(isAr ? 'حدد تاريخ ووقت الجدولة.' : 'Select a scheduled date and time.', 'err');
+        return;
+      }
+      const parsed = new Date(scheduledLocal);
+      if (Number.isNaN(parsed.getTime()) || parsed.getTime() < Date.now() - 30_000) {
+        onToast(isAr ? 'يجب أن يكون وقت الجدولة في المستقبل.' : 'Scheduled time must be in the future.', 'err');
+        return;
+      }
+      scheduledForIso = parsed.toISOString();
+    }
+
+    const targetsPayload = selectedIds.map((accountId) => ({
+      accountId,
+      ...(captionOverrides[accountId]?.trim() ? { captionOverride: captionOverrides[accountId].trim() } : {}),
+      ...(linkOverrides[accountId]?.trim() ? { linkOverride: linkOverrides[accountId].trim() } : {}),
+      tiktokMode,
+      tiktokPrivacyLevel: tiktokPrivacy,
+    }));
+
+    setSubmitting(action);
+    try {
+      let item: SocialContentItemRecord;
+      if (editingItem && action !== 'publish_now') {
+        const res = await socialApi.updateContent(editingItem.id, {
+          caption,
+          link: link.trim() || null,
+          media,
+          targets: targetsPayload,
+          status: action === 'schedule' ? 'scheduled' : 'draft',
+          scheduledFor: action === 'schedule' ? scheduledForIso || null : null,
+          timezone,
+          tiktokMode,
+          tiktokPrivacyLevel: tiktokPrivacy,
+        });
+        item = res.item;
+      } else if (editingItem && action === 'publish_now') {
+        await socialApi.updateContent(editingItem.id, {
+          caption,
+          link: link.trim() || null,
+          media,
+          targets: targetsPayload,
+          tiktokMode,
+          tiktokPrivacyLevel: tiktokPrivacy,
+        });
+        const res = await socialApi.publishContentNow(editingItem.id);
+        item = res.item;
+      } else {
+        const res = await socialApi.createContent({
+          action,
+          caption,
+          link: link.trim() || undefined,
+          media,
+          targets: targetsPayload,
+          scheduledFor: scheduledForIso,
+          timezone,
+          tiktokMode,
+          tiktokPrivacyLevel: tiktokPrivacy,
+        });
+        item = res.item;
+      }
+      onSaved(item, action);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Action failed.', 'err');
+    } finally {
+      setSubmitting(null);
+    }
+  };
+
+  if (enabledAccounts.length === 0) {
+    return (
+      <div className="ar-surface rounded-xl p-8 text-center space-y-2">
+        <AlertCircle className="w-8 h-8 mx-auto" style={{ color: 'var(--ar-warning)' }} />
+        <div className="text-sm font-semibold" style={{ color: 'var(--ar-text)' }}>
+          {isAr ? 'لا توجد حسابات مفعّلة للنشر' : 'No Enabled Connected Accounts'}
+        </div>
+        <p className="text-xs max-w-md mx-auto" style={{ color: 'var(--ar-text-muted)' }}>
+          {isAr
+            ? 'اربط حساباً عبر OAuth وفعّله من إعدادات التواصل الاجتماعي للبدء في إنشاء المنشورات وجدولتها.'
+            : 'Connect and enable a Facebook Page, Instagram, or TikTok account inside Settings → Social Media to start composing and scheduling posts.'}
+        </p>
+      </div>
+    );
+  }
+
+  const previewAccount =
+    selectedAccounts.find((a) => a.platform === activePreviewPlatform) || selectedAccounts[0] || enabledAccounts[0];
+  const previewText = (captionOverrides[previewAccount?.id || ''] ?? caption).trim();
+  const previewLink = (linkOverrides[previewAccount?.id || ''] ?? link).trim();
+  const firstMedia = media[0];
+  const firstMediaSrc = firstMedia?.previewUrl || firstMedia?.url;
+
+  return (
+    <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
+      {/* Left: Editor Column */}
+      <div className="xl:col-span-7 ar-surface rounded-xl p-5 space-y-5">
+        <div className="flex items-center justify-between gap-2 border-b pb-3" style={{ borderColor: 'var(--ar-border-subtle)' }}>
+          <div>
+            <h3 className="text-sm font-bold" style={{ color: 'var(--ar-text)' }}>
+              {editingItem
+                ? isAr
+                  ? 'تعديل المسودة / المنشور المجدول'
+                  : 'Edit Draft / Scheduled Post'
+                : isAr
+                  ? 'إنشاء منشور جديد'
+                  : 'New Post Composer'}
+            </h3>
+            <p className="text-[11px]" style={{ color: 'var(--ar-text-muted)' }}>
+              {isAr
+                ? 'انشر مباشرة أو احفظ كمسودة أو جدول النشر على حساباتك المفعلة.'
+                : 'Publish immediately, save as draft, or schedule across your enabled accounts.'}
+            </p>
+          </div>
+          {editingItem && onCancelEdit && (
+            <button
+              type="button"
+              onClick={onCancelEdit}
+              className="ar-btn-secondary px-2.5 py-1 rounded-lg text-xs cursor-pointer flex items-center gap-1"
+            >
+              <X className="w-3.5 h-3.5" />
+              <span>{isAr ? 'إلغاء' : 'Cancel'}</span>
+            </button>
+          )}
+        </div>
+
+        {/* Account Multi-Select */}
+        <div className="space-y-2">
+          <div className="text-xs font-semibold" style={{ color: 'var(--ar-text)' }}>
+            {isAr ? 'الحسابات والصفحات المستهدفة' : 'Target Accounts & Pages'}
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            {enabledAccounts.map((acc) => {
+              const checked = selectedIds.includes(acc.id);
+              return (
+                <button
+                  key={acc.id}
+                  type="button"
+                  onClick={() => toggleAccount(acc.id)}
+                  className="flex items-center justify-between gap-2 p-2.5 rounded-lg border text-start cursor-pointer transition-colors"
+                  style={{
+                    borderColor: checked ? PLATFORM_ACCENT[acc.platform] : 'var(--ar-border)',
+                    backgroundColor: checked ? 'var(--ar-primary-soft)' : 'var(--ar-surface-muted)',
+                  }}
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span
+                      className="w-7 h-7 rounded-full flex items-center justify-center text-white shrink-0"
+                      style={{ backgroundColor: PLATFORM_ACCENT[acc.platform] }}
+                    >
+                      <PlatformIcon platform={acc.platform} className="w-3.5 h-3.5" />
+                    </span>
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold truncate" style={{ color: 'var(--ar-text)' }}>
+                        {acc.accountName}
+                      </div>
+                      <div className="text-[10px] truncate" style={{ color: 'var(--ar-text-muted)' }}>
+                        {acc.accountType === 'instagram_login'
+                          ? 'Instagram Login'
+                          : acc.accountType === 'instagram_business'
+                            ? 'Instagram (Legacy)'
+                            : acc.accountType === 'facebook_page'
+                              ? 'Facebook Page'
+                              : 'TikTok'}
+                      </div>
+                    </div>
+                  </div>
+                  <span
+                    className="w-4 h-4 rounded flex items-center justify-center shrink-0 border"
+                    style={{
+                      backgroundColor: checked ? PLATFORM_ACCENT[acc.platform] : 'transparent',
+                      borderColor: checked ? PLATFORM_ACCENT[acc.platform] : 'var(--ar-border)',
+                    }}
+                  >
+                    {checked && <Check className="w-3 h-3 text-white" />}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Caption */}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between">
+            <label className="text-xs font-semibold" style={{ color: 'var(--ar-text)' }}>
+              {isAr ? 'النص / الوصف (Caption)' : 'Caption / Post Text'}
+            </label>
+            <span className="text-[11px] font-mono tabular-nums" style={{ color: 'var(--ar-text-muted)' }}>
+              {caption.length} {hasInstagram || hasTikTok ? '/ 2,200' : 'chars'}
+            </span>
+          </div>
+          <textarea
+            rows={5}
+            value={caption}
+            onChange={(e) => setCaption(e.target.value)}
+            placeholder={
+              isAr ? 'اكتب محتوى المنشور هنا...' : 'Write your post caption, announcement, or call to action...'
+            }
+            className="ar-input w-full rounded-lg px-3 py-2.5 text-sm leading-relaxed resize-y"
+          />
+        </div>
+
+        {/* Optional Link (Facebook) */}
+        {hasFacebook && (
+          <div className="space-y-1.5">
+            <label className="text-xs font-semibold flex items-center gap-1.5" style={{ color: 'var(--ar-text)' }}>
+              <Link2 className="w-3.5 h-3.5" />
+              <span>{isAr ? 'رابط خارجي اختياري (Facebook فقط)' : 'Optional Link (Facebook Pages)'}</span>
+            </label>
+            <input
+              type="url"
+              value={link}
+              onChange={(e) => setLink(e.target.value)}
+              placeholder="https://example.com/landing-page"
+              className="ar-input w-full rounded-lg px-3 py-2 text-xs font-mono"
+              dir="ltr"
+            />
+          </div>
+        )}
+
+        {/* Media Attachments: Real Upload + Optional URL */}
+        <div className="space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-xs font-semibold" style={{ color: 'var(--ar-text)' }}>
+              {isAr ? 'الوسائط (صور أو فيديو)' : 'Media Attachments'}
+            </div>
+            <span className="text-[10px]" style={{ color: 'var(--ar-text-muted)' }}>
+              {isAr ? `${media.length}/10 · صور ≤10MB · فيديو ≤25MB` : `${media.length}/10 · Images ≤10MB · Videos ≤25MB`}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/quicktime,video/webm"
+              multiple
+              className="hidden"
+              onChange={(e) => void handleFileUpload(e.target.files)}
+            />
+            <button
+              type="button"
+              disabled={uploading || media.length >= 10}
+              onClick={() => fileInputRef.current?.click()}
+              className="ar-btn-secondary px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              {uploading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
+              <span>{isAr ? 'رفع صور / فيديو' : 'Upload Image / Video'}</span>
+            </button>
+
+            <div className="flex-1 min-w-[220px] flex items-center gap-1.5">
+              <select
+                value={urlKind}
+                onChange={(e) => setUrlKind(e.target.value === 'video' ? 'video' : 'image')}
+                className="ar-input rounded-lg px-2 py-2 text-xs"
+              >
+                <option value="image">{isAr ? 'صورة' : 'Image'}</option>
+                <option value="video">{isAr ? 'فيديو' : 'Video'}</option>
+              </select>
+              <input
+                type="url"
+                value={urlInput}
+                onChange={(e) => setUrlInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleAddMediaUrl();
+                  }
+                }}
+                placeholder="https://..."
+                dir="ltr"
+                className="ar-input flex-1 rounded-lg px-2.5 py-2 text-xs font-mono"
+              />
+              <button
+                type="button"
+                onClick={handleAddMediaUrl}
+                className="ar-btn-secondary px-2.5 py-2 rounded-lg text-xs font-medium cursor-pointer"
+              >
+                {isAr ? 'إضافة' : 'Add'}
+              </button>
+            </div>
+          </div>
+
+          {media.length > 0 && (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
+              {media.map((item) => {
+                const src = item.previewUrl || item.url;
+                return (
+                  <div
+                    key={item.id}
+                    className="relative rounded-lg border overflow-hidden group"
+                    style={{ borderColor: 'var(--ar-border)', backgroundColor: 'var(--ar-surface-muted)' }}
+                  >
+                    {isSafeDisplayUrl(src) ? (
+                      item.type === 'video' ? (
+                        <video src={src} className="w-full h-24 object-cover" muted />
+                      ) : (
+                        <img src={src} alt={item.fileName || ''} referrerPolicy="no-referrer" className="w-full h-24 object-cover" />
+                      )
+                    ) : (
+                      <div className="w-full h-24 flex items-center justify-center">
+                        {item.type === 'video' ? <Video className="w-5 h-5" /> : <ImageIcon className="w-5 h-5" />}
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setMedia((prev) => prev.filter((m) => m.id !== item.id))}
+                      className="absolute top-1 end-1 p-1 rounded-full bg-black/70 text-white cursor-pointer"
+                      aria-label="Remove media"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                    <div className="px-1.5 py-1 text-[10px] truncate flex items-center gap-1" style={{ color: 'var(--ar-text-muted)' }}>
+                      {item.type === 'video' ? <Video className="w-2.5 h-2.5 shrink-0" /> : <ImageIcon className="w-2.5 h-2.5 shrink-0" />}
+                      <span className="truncate">{item.fileName || (item.source === 'upload' ? 'Uploaded' : 'External URL')}</span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* TikTok Settings */}
+        {hasTikTok && (
+          <div
+            className="rounded-lg p-3.5 border space-y-2.5 text-xs"
+            style={{ borderColor: 'var(--ar-border)', backgroundColor: 'var(--ar-surface-muted)' }}
+          >
+            <div className="font-semibold flex items-center gap-2" style={{ color: 'var(--ar-text)' }}>
+              <span className="w-5 h-5 rounded-full bg-black text-white flex items-center justify-center">
+                <PlatformIcon platform="tiktok" className="w-3 h-3" />
+              </span>
+              <span>{isAr ? 'إعدادات النشر على TikTok' : 'TikTok Publishing Settings'}</span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium" style={{ color: 'var(--ar-text-muted)' }}>
+                  {isAr ? 'وضع النشر' : 'Publish Mode'}
+                </label>
+                <select
+                  value={tiktokMode}
+                  onChange={(e) => setTiktokMode(e.target.value === 'direct' ? 'direct' : 'draft')}
+                  className="ar-input w-full rounded-lg px-2.5 py-1.5 text-xs"
+                >
+                  <option value="draft">{isAr ? 'مسودة في Inbox (video.upload)' : 'Inbox Draft (video.upload)'}</option>
+                  <option value="direct">{isAr ? 'نشر مباشر (video.publish)' : 'Direct Post (video.publish)'}</option>
+                </select>
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium" style={{ color: 'var(--ar-text-muted)' }}>
+                  {isAr ? 'مستوى الخصوصية' : 'Privacy Level'}
+                </label>
+                <select
+                  value={tiktokPrivacy}
+                  onChange={(e) =>
+                    setTiktokPrivacy(
+                      e.target.value as 'PUBLIC_TO_EVERYONE' | 'MUTUAL_FOLLOW_FRIENDS' | 'SELF_ONLY'
+                    )
+                  }
+                  className="ar-input w-full rounded-lg px-2.5 py-1.5 text-xs"
+                >
+                  <option value="SELF_ONLY">{isAr ? 'خاص (Self Only)' : 'Private (Self Only)'}</option>
+                  <option value="MUTUAL_FOLLOW_FRIENDS">{isAr ? 'الأصدقاء (Friends)' : 'Mutual Friends'}</option>
+                  <option value="PUBLIC_TO_EVERYONE">{isAr ? 'عام للجميع (Public)' : 'Public to Everyone'}</option>
+                </select>
+              </div>
+            </div>
+            <p className="text-[11px]" style={{ color: 'var(--ar-text-muted)' }}>
+              {isAr
+                ? 'يتطلب TikTok PULL_FROM_URL نطاقاً موثقاً بصيغة HTTPS. قد تظهر المنشورات من التطبيقات غير المراجعة بخصوصية خاصة فقط.'
+                : 'TikTok PULL_FROM_URL requires a verified HTTPS domain. Unaudited apps may be limited to Self Only privacy.'}
+            </p>
+          </div>
+        )}
+
+        {/* Per-Account Overrides */}
+        {selectedAccounts.length > 0 && (
+          <div className="rounded-lg border overflow-hidden" style={{ borderColor: 'var(--ar-border)' }}>
+            <button
+              type="button"
+              onClick={() => setOverridesOpen((v) => !v)}
+              className="w-full px-3.5 py-2.5 flex items-center justify-between text-xs font-semibold cursor-pointer"
+              style={{ backgroundColor: 'var(--ar-surface-muted)', color: 'var(--ar-text)' }}
+            >
+              <span>
+                {isAr
+                  ? 'تخصيص النص أو الرابط لكل حساب (اختياري)'
+                  : 'Per-Account Caption & Link Overrides (Optional)'}
+              </span>
+              {overridesOpen ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+            </button>
+            {overridesOpen && (
+              <div className="p-3.5 space-y-3">
+                {selectedAccounts.map((acc) => (
+                  <div key={acc.id} className="space-y-1.5 pb-3 border-b last:border-b-0 last:pb-0" style={{ borderColor: 'var(--ar-border-subtle)' }}>
+                    <div className="flex items-center gap-2 text-xs font-semibold" style={{ color: 'var(--ar-text)' }}>
+                      <span
+                        className="w-4 h-4 rounded-full flex items-center justify-center text-white"
+                        style={{ backgroundColor: PLATFORM_ACCENT[acc.platform] }}
+                      >
+                        <PlatformIcon platform={acc.platform} className="w-2.5 h-2.5" />
+                      </span>
+                      <span>{acc.accountName}</span>
+                    </div>
+                    <textarea
+                      rows={2}
+                      value={captionOverrides[acc.id] || ''}
+                      onChange={(e) => setCaptionOverrides((prev) => ({ ...prev, [acc.id]: e.target.value }))}
+                      placeholder={isAr ? 'اتركه فارغاً لاستخدام النص الرئيسي' : 'Leave blank to use the main caption'}
+                      className="ar-input w-full rounded-lg px-2.5 py-1.5 text-xs"
+                    />
+                    {acc.platform === 'facebook' && (
+                      <input
+                        type="url"
+                        dir="ltr"
+                        value={linkOverrides[acc.id] || ''}
+                        onChange={(e) => setLinkOverrides((prev) => ({ ...prev, [acc.id]: e.target.value }))}
+                        placeholder={isAr ? 'تخصيص رابط فيسبوك (اختياري)' : 'Optional Facebook link override'}
+                        className="ar-input w-full rounded-lg px-2.5 py-1.5 text-xs font-mono"
+                      />
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Schedule Picker */}
+        {showSchedule && (
+          <div
+            className="rounded-lg p-3.5 border grid grid-cols-1 sm:grid-cols-2 gap-3"
+            style={{ borderColor: 'var(--ar-primary)', backgroundColor: 'var(--ar-primary-soft)' }}
+          >
+            <div className="space-y-1">
+              <label className="text-[11px] font-semibold" style={{ color: 'var(--ar-text)' }}>
+                {isAr ? 'تاريخ ووقت النشر' : 'Publish Date & Time'}
+              </label>
+              <input
+                type="datetime-local"
+                value={scheduledLocal}
+                onChange={(e) => setScheduledLocal(e.target.value)}
+                className="ar-input w-full rounded-lg px-2.5 py-1.5 text-xs"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="text-[11px] font-semibold" style={{ color: 'var(--ar-text)' }}>
+                {isAr ? 'المنطقة الزمنية' : 'Timezone'}
+              </label>
+              <select
+                value={timezone}
+                onChange={(e) => setTimezone(e.target.value)}
+                className="ar-input w-full rounded-lg px-2.5 py-1.5 text-xs"
+              >
+                {timezoneOptions.map((tz) => (
+                  <option key={tz} value={tz}>
+                    {tz}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+        )}
+
+        {/* Validation Feedback */}
+        {validationIssues.length > 0 && (
+          <div className="space-y-1.5">
+            {validationIssues.map((issue, idx) => (
+              <div
+                key={idx}
+                className="rounded-lg px-3 py-2 text-xs flex items-start gap-2 border"
+                style={{
+                  backgroundColor: issue.level === 'error' ? 'var(--ar-danger-soft)' : 'var(--ar-warning-soft)',
+                  borderColor: 'var(--ar-border-subtle)',
+                  color: issue.level === 'error' ? 'var(--ar-danger)' : 'var(--ar-warning)',
+                }}
+              >
+                {issue.level === 'error' ? (
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                ) : (
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                )}
+                <span>{issue.text}</span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* Action Buttons */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t" style={{ borderColor: 'var(--ar-border-subtle)' }}>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={submitting !== null || !canManage}
+              onClick={() => void handleSubmit('draft')}
+              className="ar-btn-secondary px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              {submitting === 'draft' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
+              <span>{isAr ? 'حفظ كمسودة' : 'Save as Draft'}</span>
+            </button>
+            <button
+              type="button"
+              disabled={submitting !== null || !canManage}
+              onClick={() => {
+                if (!showSchedule) {
+                  setShowSchedule(true);
+                  return;
+                }
+                void handleSubmit('schedule');
+              }}
+              className="ar-btn-secondary px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              {submitting === 'schedule' ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <CalendarClock className="w-3.5 h-3.5" />
+              )}
+              <span>
+                {showSchedule
+                  ? isAr
+                    ? 'تأكيد الجدولة'
+                    : 'Confirm Schedule'
+                  : isAr
+                    ? 'جدولة لوقت لاحق'
+                    : 'Schedule for Later'}
+              </span>
+            </button>
+          </div>
+          <button
+            type="button"
+            disabled={submitting !== null || !canManage || hasBlockingErrors}
+            onClick={() => void handleSubmit('publish_now')}
+            className="ar-btn-primary px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+          >
+            {submitting === 'publish_now' ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Send className="w-3.5 h-3.5" />
+            )}
+            <span>{isAr ? 'نشر الآن' : 'Publish Now'}</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Right: Live Platform-Specific Preview */}
+      <div className="xl:col-span-5 ar-surface rounded-xl p-5 space-y-4">
+        <div className="flex items-center justify-between gap-2">
+          <div className="text-sm font-bold" style={{ color: 'var(--ar-text)' }}>
+            {isAr ? 'معاينة المنشور' : 'Live Preview'}
+          </div>
+          <div className="flex items-center gap-1">
+            {(selectedPlatforms.length > 0 ? selectedPlatforms : (['facebook', 'instagram', 'tiktok'] as SocialPlatform[])).map(
+              (p) => (
+                <button
+                  key={p}
+                  type="button"
+                  onClick={() => setPreviewPlatform(p)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold cursor-pointer border"
+                  style={{
+                    backgroundColor: activePreviewPlatform === p ? PLATFORM_ACCENT[p] : 'transparent',
+                    borderColor: activePreviewPlatform === p ? PLATFORM_ACCENT[p] : 'var(--ar-border)',
+                    color: activePreviewPlatform === p ? '#fff' : 'var(--ar-text-secondary)',
+                  }}
+                >
+                  <PlatformIcon platform={p} className="w-3 h-3" />
+                  <span className="capitalize">{p}</span>
+                </button>
+              )
+            )}
+          </div>
+        </div>
+
+        <div
+          className="rounded-xl border overflow-hidden"
+          style={{ borderColor: 'var(--ar-border)', backgroundColor: 'var(--ar-surface)' }}
+        >
+          {/* Preview Header */}
+          <div className="px-3.5 py-2.5 flex items-center gap-2.5 border-b" style={{ borderColor: 'var(--ar-border-subtle)' }}>
+            {previewAccount?.avatarUrl ? (
+              <img
+                src={previewAccount.avatarUrl}
+                alt={previewAccount.accountName}
+                referrerPolicy="no-referrer"
+                className="w-8 h-8 rounded-full object-cover"
+              />
+            ) : (
+              <span
+                className="w-8 h-8 rounded-full flex items-center justify-center text-white"
+                style={{ backgroundColor: PLATFORM_ACCENT[activePreviewPlatform] }}
+              >
+                <PlatformIcon platform={activePreviewPlatform} className="w-4 h-4" />
+              </span>
+            )}
+            <div className="min-w-0">
+              <div className="text-xs font-bold truncate" style={{ color: 'var(--ar-text)' }}>
+                {previewAccount?.accountName || 'MARKA Business'}
+              </div>
+              <div className="text-[10px]" style={{ color: 'var(--ar-text-muted)' }}>
+                {showSchedule && scheduledLocal
+                  ? `${isAr ? 'مجدول:' : 'Scheduled:'} ${scheduledLocal.replace('T', ' ')} (${timezone})`
+                  : isAr
+                    ? 'الآن · معاينة'
+                    : 'Just now · Preview'}
+              </div>
+            </div>
+          </div>
+
+          {/* Facebook layout: text above media */}
+          {activePreviewPlatform === 'facebook' && (
+            <div className="space-y-2.5">
+              <div className="px-3.5 pt-3 text-xs whitespace-pre-wrap break-words leading-relaxed" style={{ color: 'var(--ar-text)' }}>
+                {previewText || (isAr ? 'سيظهر نص منشور فيسبوك هنا...' : 'Your Facebook post text will appear here...')}
+              </div>
+              {previewLink && (
+                <div
+                  className="mx-3.5 px-3 py-2 rounded-lg border text-[11px] font-mono truncate"
+                  dir="ltr"
+                  style={{ borderColor: 'var(--ar-border)', backgroundColor: 'var(--ar-surface-muted)', color: 'var(--ar-primary)' }}
+                >
+                  {previewLink}
+                </div>
+              )}
+              {firstMedia && isSafeDisplayUrl(firstMediaSrc) && (
+                <div className="relative">
+                  {firstMedia.type === 'video' ? (
+                    <video src={firstMediaSrc} controls className="w-full max-h-72 bg-black object-cover" />
+                  ) : (
+                    <img src={firstMediaSrc} alt="" referrerPolicy="no-referrer" className="w-full max-h-72 object-cover" />
+                  )}
+                  {media.length > 1 && (
+                    <span className="absolute bottom-2 end-2 px-2 py-0.5 rounded bg-black/70 text-white text-[10px] font-semibold">
+                      +{media.length - 1} {isAr ? 'صور أخرى' : 'more'}
+                    </span>
+                  )}
+                </div>
+              )}
+              <div className="h-2" />
+            </div>
+          )}
+
+          {/* Instagram layout: square media above caption */}
+          {activePreviewPlatform === 'instagram' && (
+            <div>
+              {firstMedia && isSafeDisplayUrl(firstMediaSrc) ? (
+                firstMedia.type === 'video' ? (
+                  <video src={firstMediaSrc} controls className="w-full aspect-square bg-black object-cover" />
+                ) : (
+                  <img src={firstMediaSrc} alt="" referrerPolicy="no-referrer" className="w-full aspect-square object-cover" />
+                )
+              ) : (
+                <div
+                  className="w-full aspect-square flex flex-col items-center justify-center gap-2 text-xs"
+                  style={{ backgroundColor: 'var(--ar-surface-muted)', color: 'var(--ar-text-muted)' }}
+                >
+                  <ImageIcon className="w-7 h-7" />
+                  <span>{isAr ? 'أضف صورة أو فيديو لمعاينة Instagram' : 'Add an image or video for Instagram'}</span>
+                </div>
+              )}
+              <div className="p-3.5 text-xs whitespace-pre-wrap break-words leading-relaxed" style={{ color: 'var(--ar-text)' }}>
+                <span className="font-bold me-1.5">{previewAccount?.username || previewAccount?.accountName || 'account'}</span>
+                {previewText || (isAr ? 'سيظهر الوصف هنا...' : 'Caption preview...')}
+              </div>
+            </div>
+          )}
+
+          {/* TikTok layout: vertical 9:16 card */}
+          {activePreviewPlatform === 'tiktok' && (
+            <div className="relative bg-black aspect-[9/14] max-h-[420px] w-full mx-auto overflow-hidden flex items-center justify-center">
+              {firstMedia && isSafeDisplayUrl(firstMediaSrc) ? (
+                firstMedia.type === 'video' ? (
+                  <video src={firstMediaSrc} controls className="w-full h-full object-cover" />
+                ) : (
+                  <img src={firstMediaSrc} alt="" referrerPolicy="no-referrer" className="w-full h-full object-cover" />
+                )
+              ) : (
+                <div className="text-center text-white/60 text-xs space-y-2 px-4">
+                  <Video className="w-8 h-8 mx-auto" />
+                  <div>{isAr ? 'أضف فيديو أو صورة JPEG/WebP' : 'Add a video or JPEG/WebP image'}</div>
+                </div>
+              )}
+              <div className="pointer-events-none absolute inset-x-0 bottom-0 p-3.5 bg-gradient-to-t from-black/85 via-black/40 to-transparent text-white space-y-1">
+                <div className="text-xs font-bold">
+                  @{previewAccount?.username || previewAccount?.accountName || 'creator'}
+                </div>
+                <div className="text-[11px] line-clamp-3 opacity-90">
+                  {previewText || (isAr ? 'وصف TikTok...' : 'TikTok caption...')}
+                </div>
+                <div className="text-[10px] opacity-75">
+                  {tiktokMode === 'draft' ? 'Mode: Inbox Draft' : `Mode: Direct · ${tiktokPrivacy}`}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

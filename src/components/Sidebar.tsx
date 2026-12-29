@@ -1,24 +1,35 @@
 import {
+  ArrowLeft,
+  ArrowRight,
   BarChart3,
+  Bot,
   Building2,
   ChevronDown,
   CreditCard,
+  FileText,
   Globe,
   Kanban,
   LayoutDashboard,
   LogOut,
+  Mail,
   MessageSquare,
+  MessageSquareQuote,
   Moon,
+  Plug,
   Settings,
   Share2,
   Shield,
   SlidersHorizontal,
+  Smartphone,
   Sun,
+  Tag,
+  User,
   Users,
   Workflow,
   X,
 } from 'lucide-react';
 import type { ActiveActor, AuthenticatedContext, SubOwner, Tenant, WhatsAppSession } from '../types.ts';
+import type { SettingsTab } from '../pages/SettingsPage.tsx';
 import { navLabels, t, type Lang, type PageKey } from '../lib/i18n.ts';
 import { Avatar } from './Avatar.tsx';
 import { MarkaLogo } from './MarkaLogo.tsx';
@@ -43,6 +54,11 @@ interface SidebarProps {
   onToggleLang: () => void;
   mobileOpen: boolean;
   onCloseMobile: () => void;
+  activeSettingsTab?: SettingsTab;
+  integrationsSubTab?: 'ghl' | 'social' | 'google';
+  onSelectSettingsTab?: (tab: SettingsTab, integrationsSub?: 'ghl' | 'social' | 'google') => void;
+  onBackFromSettings?: () => void;
+  backFromSettingsLabel?: string;
 }
 
 const OWNER_NAV_ITEMS: Array<{ key: PageKey; icon: typeof LayoutDashboard }> = [
@@ -101,6 +117,11 @@ export function Sidebar({
   onToggleLang,
   mobileOpen,
   onCloseMobile,
+  activeSettingsTab = 'whatsapp',
+  integrationsSubTab = 'ghl',
+  onSelectSettingsTab,
+  onBackFromSettings,
+  backFromSettingsLabel,
 }: SidebarProps) {
   const isAr = lang === 'ar';
   const isConnected = session?.status === 'Connected';
@@ -113,6 +134,54 @@ export function Sidebar({
     : isSubOwnerTier
       ? SUB_OWNER_NAV_ITEMS
       : OWNER_NAV_ITEMS;
+
+  const isSettingsMode = (activePage === 'settings' || activePage === 'ai_agents') && Boolean(onSelectSettingsTab);
+  const effectiveSettingsTab: SettingsTab = activePage === 'ai_agents' ? 'ai' : activeSettingsTab;
+  const canManageTeam = !isBusinessUser || currentUser?.hierarchyRole === 'business_admin';
+
+  interface SettingsNavItem {
+    id: string;
+    tab: SettingsTab;
+    sub?: 'ghl' | 'social' | 'google';
+    label: string;
+    icon: typeof Settings;
+    visible: boolean;
+  }
+
+  const settingsSections: Array<{ title: string; items: SettingsNavItem[] }> = [
+    {
+      title: isAr ? 'الحساب' : 'Account',
+      items: [
+        { id: 'profile', tab: 'profile', label: isAr ? 'الملف الشخصي' : 'My Profile', icon: User, visible: true },
+        { id: 'snippets', tab: 'snippets', label: isAr ? 'القوالب السريعة' : 'Snippets', icon: MessageSquareQuote, visible: true },
+      ],
+    },
+    {
+      title: isAr ? 'القنوات والتكاملات' : 'Channels & Integrations',
+      items: [
+        { id: 'whatsapp', tab: 'whatsapp', label: isAr ? 'جلسة واتساب' : 'WhatsApp Session', icon: Smartphone, visible: !isBusinessUser },
+        { id: 'social', tab: 'social', label: isAr ? 'التواصل الاجتماعي' : 'Social Media', icon: Share2, visible: !isBusinessUser },
+        { id: 'ghl', tab: 'integrations', sub: 'ghl', label: 'GoHighLevel', icon: Plug, visible: !isBusinessUser },
+        { id: 'google', tab: 'integrations', sub: 'google', label: isAr ? 'مساحة عمل Google' : 'Google Workspace', icon: Mail, visible: !isBusinessUser },
+      ],
+    },
+    {
+      title: isAr ? 'مساحة العمل' : 'Workspace',
+      items: [
+        { id: 'company', tab: 'company', label: isAr ? 'الشركة' : 'Company', icon: Building2, visible: !isBusinessUser },
+        { id: 'team', tab: 'team', label: isAr ? 'الفريق والصلاحيات' : 'Team & Roles', icon: Users, visible: canManageTeam },
+        { id: 'schema', tab: 'schema', label: isAr ? 'التاجات والبايب لاين' : 'Tags & Pipeline', icon: Tag, visible: !isBusinessUser },
+      ],
+    },
+    {
+      title: isAr ? 'الذكاء والمنصة' : 'AI & Platform',
+      items: [
+        { id: 'ai', tab: 'ai', label: isAr ? 'إعدادات الذكاء الاصطناعي' : 'AI Settings', icon: Bot, visible: !isBusinessUser },
+        { id: 'platform', tab: 'platform', label: isAr ? 'حسابات الشركات' : 'Tenants & Usage', icon: Globe, visible: !isBusinessUser },
+        { id: 'audit', tab: 'audit', label: isAr ? 'سجل التدقيق' : 'Audit Logs', icon: FileText, visible: !isBusinessUser },
+      ],
+    },
+  ];
 
   const visibleTenants = isBusinessUser
     ? tenants.filter((ten) => ten.id === currentTenant.id)
@@ -226,49 +295,130 @@ export function Sidebar({
         </div>
       )}
 
-      {/* Main Navigation */}
+      {/* Main Navigation or Dynamic Settings Navigation */}
       <nav className="flex-1 overflow-y-auto px-3 py-3 space-y-0.5">
-        {navItems.map(({ key, icon: Icon }) => {
-          const isActive =
-            activePage === key ||
-            (key === 'inbox' && (activePage === 'private_inbox' || activePage === 'group_inbox')) ||
-            (key === 'settings' && activePage === 'ai_agents');
-          const unread = key === 'inbox' ? privateUnread + groupUnread : 0;
-          return (
-            <button
-              key={key}
-              onClick={() => {
-                onNavigate(key);
-                onCloseMobile();
-              }}
-              className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-[13px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              style={
-                isActive
-                  ? {
-                      backgroundColor: 'var(--ar-primary-soft)',
-                      color: 'var(--ar-primary-ink)',
-                      boxShadow: '3px 3px 0 var(--marka-red)',
-                    }
-                  : {
-                      color: 'var(--ar-text-secondary)',
-                    }
-              }
-            >
-              <span className="flex items-center gap-2.5 min-w-0">
-                <Icon className="w-4 h-4 shrink-0" strokeWidth={isActive ? 2.1 : 1.75} />
-                <span className="truncate">{navLabels[key][lang]}</span>
-              </span>
-              {unread > 0 && (
-                <span
-                  className="text-[11px] font-mono font-semibold tabular-nums"
-                  style={{ color: isActive ? 'var(--ar-primary-ink)' : 'var(--ar-text-muted)' }}
+        {isSettingsMode ? (
+          <div className="space-y-4">
+            <div className="space-y-1.5">
+              {onBackFromSettings && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onBackFromSettings();
+                    onCloseMobile();
+                  }}
+                  className="ar-btn-secondary w-full flex items-center gap-2 px-3 py-2 rounded-lg text-[13px] font-medium cursor-pointer"
                 >
-                  {unread}
-                </span>
+                  {isAr ? <ArrowRight className="w-4 h-4 shrink-0" /> : <ArrowLeft className="w-4 h-4 shrink-0" />}
+                  <span className="truncate">
+                    {backFromSettingsLabel
+                      ? isAr
+                        ? `العودة إلى ${backFromSettingsLabel}`
+                        : `Back to ${backFromSettingsLabel}`
+                      : isAr
+                        ? 'العودة إلى النظام'
+                        : 'Back to CRM'}
+                  </span>
+                </button>
               )}
-            </button>
-          );
-        })}
+              <div
+                className="flex items-center gap-2 px-3 pt-1 text-[11px] font-semibold uppercase tracking-wider"
+                style={{ color: 'var(--ar-text-muted)' }}
+              >
+                <Settings className="w-3.5 h-3.5" />
+                <span>{isAr ? 'الإعدادات' : 'Settings'}</span>
+              </div>
+            </div>
+
+            {settingsSections.map((section) => {
+              const visibleItems = section.items.filter((item) => item.visible);
+              if (visibleItems.length === 0) return null;
+              return (
+                <div key={section.title} className="space-y-0.5">
+                  <div
+                    className="px-3 pb-1 text-[10px] font-semibold uppercase tracking-wider"
+                    style={{ color: 'var(--ar-sidebar-muted)' }}
+                  >
+                    {section.title}
+                  </div>
+                  {visibleItems.map((item) => {
+                    const Icon = item.icon;
+                    const isActive = item.sub
+                      ? effectiveSettingsTab === 'integrations' && integrationsSubTab === item.sub
+                      : effectiveSettingsTab === item.tab;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => {
+                          onSelectSettingsTab?.(item.tab, item.sub);
+                          onCloseMobile();
+                        }}
+                        className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-[13px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                        style={
+                          isActive
+                            ? {
+                                backgroundColor: 'var(--ar-primary-soft)',
+                                color: 'var(--ar-primary-ink)',
+                                boxShadow: '3px 3px 0 var(--marka-red)',
+                              }
+                            : {
+                                color: 'var(--ar-text-secondary)',
+                              }
+                        }
+                      >
+                        <Icon className="w-4 h-4 shrink-0" strokeWidth={isActive ? 2.1 : 1.75} />
+                        <span className="truncate">{item.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          navItems.map(({ key, icon: Icon }) => {
+            const isActive =
+              activePage === key ||
+              (key === 'inbox' && (activePage === 'private_inbox' || activePage === 'group_inbox')) ||
+              (key === 'settings' && activePage === 'ai_agents');
+            const unread = key === 'inbox' ? privateUnread + groupUnread : 0;
+            return (
+              <button
+                key={key}
+                onClick={() => {
+                  onNavigate(key);
+                  onCloseMobile();
+                }}
+                className="w-full flex items-center justify-between gap-2 px-3 py-2 rounded-lg text-[13px] font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                style={
+                  isActive
+                    ? {
+                        backgroundColor: 'var(--ar-primary-soft)',
+                        color: 'var(--ar-primary-ink)',
+                        boxShadow: '3px 3px 0 var(--marka-red)',
+                      }
+                    : {
+                        color: 'var(--ar-text-secondary)',
+                      }
+                }
+              >
+                <span className="flex items-center gap-2.5 min-w-0">
+                  <Icon className="w-4 h-4 shrink-0" strokeWidth={isActive ? 2.1 : 1.75} />
+                  <span className="truncate">{navLabels[key][lang]}</span>
+                </span>
+                {unread > 0 && (
+                  <span
+                    className="text-[11px] font-mono font-semibold tabular-nums"
+                    style={{ color: isActive ? 'var(--ar-primary-ink)' : 'var(--ar-text-muted)' }}
+                  >
+                    {unread}
+                  </span>
+                )}
+              </button>
+            );
+          })
+        )}
       </nav>
 
       {/* Bottom Preferences & WhatsApp Status (status shortcut hidden from business_user) */}

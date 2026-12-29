@@ -2,16 +2,15 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
-  BarChart3,
+  ArrowUpRight,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Copy,
   ExternalLink,
-  Image as ImageIcon,
   Loader2,
-  MessageSquare,
   RefreshCw,
-  Send,
   ShieldAlert,
   ShieldCheck,
   Unlink,
@@ -22,10 +21,7 @@ import type { Lang } from '../lib/i18n.ts';
 import {
   socialApi,
   type ExtendedSocialOverview,
-  type SocialCommentItem,
-  type SocialInsightItem,
   type SocialOAuthFlow,
-  type SocialPostItem,
 } from '../lib/socialApi.ts';
 import { PlatformIcon } from './PlatformBadge.tsx';
 
@@ -33,6 +29,7 @@ interface SocialMediaSettingsPanelProps {
   tenantId: string;
   lang: Lang;
   onToast: (msg: string, tone?: 'ok' | 'err') => void;
+  onOpenSocialWorkspace?: () => void;
 }
 
 const PLATFORM_ORDER: SocialPlatform[] = ['facebook', 'instagram', 'tiktok'];
@@ -50,7 +47,12 @@ function formatDate(iso: string | undefined, isAr: boolean): string {
   return d.toLocaleString(isAr ? 'ar-EG' : 'en-US', { dateStyle: 'medium', timeStyle: 'short' });
 }
 
-export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMediaSettingsPanelProps) {
+export function SocialMediaSettingsPanel({
+  tenantId,
+  lang,
+  onToast,
+  onOpenSocialWorkspace,
+}: SocialMediaSettingsPanelProps) {
   const isAr = lang === 'ar';
 
   const [activePlatform, setActivePlatform] = useState<SocialPlatform>('facebook');
@@ -63,23 +65,7 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
   const [connecting, setConnecting] = useState<SocialOAuthFlow | null>(null);
   const [busyAccountId, setBusyAccountId] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
-
-  // Account inspector state
-  const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null);
-  const [inspectorTab, setInspectorTab] = useState<'posts' | 'publish' | 'insights' | 'comments'>('posts');
-  const [posts, setPosts] = useState<SocialPostItem[]>([]);
-  const [insights, setInsights] = useState<SocialInsightItem[]>([]);
-  const [insightsNote, setInsightsNote] = useState<string | null>(null);
-  const [comments, setComments] = useState<SocialCommentItem[]>([]);
-  const [commentsObjectId, setCommentsObjectId] = useState('');
-  const [commentReplyMap, setCommentReplyMap] = useState<Record<string, string>>({});
-  const [inspectorLoading, setInspectorLoading] = useState(false);
-
-  // Publish form
-  const [pubText, setPubText] = useState('');
-  const [pubMediaUrl, setPubMediaUrl] = useState('');
-  const [pubMode, setPubMode] = useState<'direct' | 'draft'>('draft');
-  const [publishing, setPublishing] = useState(false);
+  const [expandedPermsAccountId, setExpandedPermsAccountId] = useState<string | null>(null);
 
   const popupRef = useRef<Window | null>(null);
   const pollTimerRef = useRef<number | null>(null);
@@ -97,7 +83,13 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
       setLogs(lg.logs);
       setWebhookEvents(wh.events);
     } catch (err) {
-      setError(err instanceof Error ? err.message : isAr ? 'تعذر تحميل إعدادات التواصل الاجتماعي.' : 'Failed to load social media settings.');
+      setError(
+        err instanceof Error
+          ? err.message
+          : isAr
+            ? 'تعذر تحميل إعدادات التواصل الاجتماعي.'
+            : 'Failed to load social media settings.'
+      );
     } finally {
       setLoading(false);
     }
@@ -107,7 +99,6 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
     void loadData();
   }, [tenantId, loadData]);
 
-  // Listen for same-origin popup completion events
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
       if (event.origin !== window.location.origin) return;
@@ -167,7 +158,9 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
       if (!popup) {
         setConnecting(null);
         onToast(
-          isAr ? 'تم حظر النافذة المنبثقة. الرجاء السماح بالنوافذ المنبثقة والمحاولة مجدداً.' : 'Popup was blocked. Allow popups for this site and try again.',
+          isAr
+            ? 'تم حظر النافذة المنبثقة. الرجاء السماح بالنوافذ المنبثقة والمحاولة مجدداً.'
+            : 'Popup was blocked. Allow popups for this site and try again.',
           'err'
         );
         return;
@@ -188,7 +181,39 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
     }
   };
 
-  const handleAccountAction = async (account: SocialAccountPublic, action: 'refresh' | 'sync' | 'subscribe' | 'disconnect') => {
+  const handleToggleEnabled = async (account: SocialAccountPublic) => {
+    const nextEnabled = account.enabled === false;
+    setBusyAccountId(account.id);
+    try {
+      const res = await socialApi.toggleAccount(account.id, nextEnabled);
+      setOverview((prev) =>
+        prev
+          ? {
+              ...prev,
+              accounts: prev.accounts.map((a) => (a.id === account.id ? res.account : a)),
+            }
+          : prev
+      );
+      onToast(
+        nextEnabled
+          ? isAr
+            ? `تم تفعيل ${account.accountName} داخل النظام.`
+            : `${account.accountName} enabled in CRM.`
+          : isAr
+            ? `تم تعطيل ${account.accountName} مؤقتاً دون حذف الاتصال أو الرموز.`
+            : `${account.accountName} disabled in CRM (tokens preserved).`
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Failed to update account state.', 'err');
+    } finally {
+      setBusyAccountId(null);
+    }
+  };
+
+  const handleAccountAction = async (
+    account: SocialAccountPublic,
+    action: 'refresh' | 'sync' | 'subscribe' | 'disconnect'
+  ) => {
     setBusyAccountId(account.id);
     try {
       if (action === 'refresh') {
@@ -211,7 +236,7 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
         );
       } else {
         await socialApi.disconnectAccount(account.id);
-        if (selectedAccountId === account.id) setSelectedAccountId(null);
+        if (expandedPermsAccountId === account.id) setExpandedPermsAccountId(null);
         onToast(isAr ? 'تم فصل الحساب وحذف الرموز المشفرة.' : 'Account disconnected and encrypted tokens cleared.');
       }
       await loadData(true);
@@ -222,89 +247,12 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
     }
   };
 
-  const loadInspectorData = useCallback(async (account: SocialAccountPublic, tab: 'posts' | 'publish' | 'insights' | 'comments') => {
-    if (tab === 'publish' || tab === 'comments') return;
-    setInspectorLoading(true);
-    if (tab === 'posts') setPosts([]);
-    if (tab === 'insights') {
-      setInsights([]);
-      setInsightsNote(null);
-    }
-    try {
-      if (tab === 'posts') {
-        const res = await socialApi.getPosts(account.id, 12);
-        setPosts(res.posts);
-      } else if (tab === 'insights') {
-        const res = await socialApi.getInsights(account.id);
-        setInsights(res.metrics);
-        setInsightsNote(res.note || null);
-      }
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Failed to load account data.', 'err');
-    } finally {
-      setInspectorLoading(false);
-    }
-  }, [onToast]);
-
-  const handlePublish = async (account: SocialAccountPublic) => {
-    setPublishing(true);
-    try {
-      if (account.platform === 'facebook') {
-        await socialApi.publishPost(account.id, {
-          message: pubText.trim() || undefined,
-          imageUrl: pubMediaUrl.trim() || undefined,
-        });
-      } else if (account.platform === 'instagram') {
-        await socialApi.publishPost(account.id, {
-          caption: pubText.trim() || undefined,
-          imageUrl: pubMediaUrl.trim(),
-        });
-      } else {
-        await socialApi.publishPost(account.id, {
-          caption: pubText.trim() || undefined,
-          videoUrl: pubMediaUrl.trim(),
-          mode: pubMode,
-        });
-      }
-      setPubText('');
-      setPubMediaUrl('');
-      onToast(isAr ? 'تم إرسال المنشور بنجاح عبر الواجهة الرسمية.' : 'Published via official API.');
-      await loadData(true);
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Publish failed.', 'err');
-    } finally {
-      setPublishing(false);
-    }
-  };
-
-  const handleFetchComments = async (account: SocialAccountPublic) => {
-    if (!commentsObjectId.trim()) return;
-    setInspectorLoading(true);
-    try {
-      const res = await socialApi.getComments(account.id, commentsObjectId.trim());
-      setComments(res.comments);
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Failed to load comments.', 'err');
-    } finally {
-      setInspectorLoading(false);
-    }
-  };
-
-  const handleReplyComment = async (account: SocialAccountPublic, commentId: string) => {
-    const text = (commentReplyMap[commentId] || '').trim();
-    if (!text) return;
-    try {
-      await socialApi.replyComment(account.id, commentId, text);
-      setCommentReplyMap((prev) => ({ ...prev, [commentId]: '' }));
-      onToast(isAr ? 'تم إرسال الرد على التعليق.' : 'Reply posted to comment.');
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Reply failed.', 'err');
-    }
-  };
-
   if (loading && !overview) {
     return (
-      <div className="ar-surface rounded-xl p-8 flex items-center justify-center gap-2 text-sm" style={{ color: 'var(--ar-text-muted)' }}>
+      <div
+        className="ar-surface rounded-xl p-8 flex items-center justify-center gap-2 text-sm"
+        style={{ color: 'var(--ar-text-muted)' }}
+      >
         <Loader2 className="w-4 h-4 animate-spin" />
         <span>{isAr ? 'جاري تحميل إعدادات التواصل الاجتماعي...' : 'Loading social media settings...'}</span>
       </div>
@@ -319,7 +267,11 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
           <div className="text-sm font-semibold" style={{ color: 'var(--ar-text)' }}>
             {error || (isAr ? 'تعذر تحميل البيانات.' : 'Unable to load data.')}
           </div>
-          <button type="button" onClick={() => void loadData()} className="ar-btn-secondary px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer">
+          <button
+            type="button"
+            onClick={() => void loadData()}
+            className="ar-btn-secondary px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer"
+          >
             {isAr ? 'إعادة المحاولة' : 'Retry'}
           </button>
         </div>
@@ -329,7 +281,6 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
 
   const platformInfo = overview.platforms.find((p) => p.platform === activePlatform)!;
   const platformAccounts = overview.accounts.filter((a) => a.platform === activePlatform);
-  const selectedAccount = platformAccounts.find((a) => a.id === selectedAccountId) || null;
   const displayCallbackUrl =
     activePlatform === 'instagram'
       ? `${window.location.origin}${overview.instagramLoginCallbackPath || '/api/v1/social/oauth/callback/instagram_login'}`
@@ -340,10 +291,33 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
       : `${window.location.origin}/api/v1/webhooks/social/meta`;
 
   const statusMeta = (status: SocialAccountPublic['status']) => {
-    if (status === 'connected') return { label: isAr ? 'متصل' : 'Connected', color: 'var(--ar-success)', bg: 'var(--ar-success-soft)', Icon: CheckCircle2 };
-    if (status === 'needs_reauth') return { label: isAr ? 'يتطلب إعادة ربط' : 'Needs Re-auth', color: 'var(--ar-warning)', bg: 'var(--ar-warning-soft)', Icon: AlertTriangle };
-    if (status === 'error') return { label: isAr ? 'خطأ' : 'Error', color: 'var(--ar-danger)', bg: 'var(--ar-danger-soft)', Icon: XCircle };
-    return { label: isAr ? 'غير متصل' : 'Disconnected', color: 'var(--ar-text-muted)', bg: 'var(--ar-surface-muted)', Icon: Unlink };
+    if (status === 'connected')
+      return {
+        label: isAr ? 'متصل' : 'Connected',
+        color: 'var(--ar-success)',
+        bg: 'var(--ar-success-soft)',
+        Icon: CheckCircle2,
+      };
+    if (status === 'needs_reauth')
+      return {
+        label: isAr ? 'يتطلب إعادة ربط' : 'Needs Re-auth',
+        color: 'var(--ar-warning)',
+        bg: 'var(--ar-warning-soft)',
+        Icon: AlertTriangle,
+      };
+    if (status === 'error')
+      return {
+        label: isAr ? 'خطأ' : 'Error',
+        color: 'var(--ar-danger)',
+        bg: 'var(--ar-danger-soft)',
+        Icon: XCircle,
+      };
+    return {
+      label: isAr ? 'غير متصل' : 'Disconnected',
+      color: 'var(--ar-text-muted)',
+      bg: 'var(--ar-surface-muted)',
+      Icon: Unlink,
+    };
   };
 
   const getExpiryNotice = (tokenExpiresAt?: string) => {
@@ -360,7 +334,9 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
     if (daysLeft <= 7) {
       return {
         tone: 'warning' as const,
-        text: isAr ? `تنتهي صلاحية الرمز خلال ${daysLeft} يوم` : `Token expires in ${daysLeft} day${daysLeft === 1 ? '' : 's'}`,
+        text: isAr
+          ? `تنتهي صلاحية الرمز خلال ${daysLeft} يوم`
+          : `Token expires in ${daysLeft} day${daysLeft === 1 ? '' : 's'}`,
       };
     }
     return null;
@@ -368,30 +344,57 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
 
   return (
     <div className="space-y-4">
+      {/* Header Banner: Connection-only Settings + Shortcut to Management */}
+      <div className="ar-surface rounded-xl p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+        <div>
+          <h2 className="text-base font-bold" style={{ color: 'var(--ar-text)' }}>
+            {isAr ? 'ربط حسابات التواصل الاجتماعي' : 'Social Account Connections'}
+          </h2>
+          <p className="text-xs mt-0.5" style={{ color: 'var(--ar-text-secondary)' }}>
+            {isAr
+              ? 'اربط صفحات وحسابات Facebook وInstagram وTikTok، واختر الصفحات المفعلة داخل النظام. للنشر والجدولة وإدارة المحتوى استخدم تبويب Social Media.'
+              : 'Connect Facebook Pages, Instagram, and TikTok accounts via OAuth and toggle which ones are enabled in CRM. Use the Social Media workspace for publishing, drafts, and scheduling.'}
+          </p>
+        </div>
+        {onOpenSocialWorkspace && (
+          <button
+            type="button"
+            onClick={onOpenSocialWorkspace}
+            className="ar-btn-secondary px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 shrink-0 cursor-pointer"
+          >
+            <span>{isAr ? 'فتح إدارة المحتوى والنشر' : 'Open Social Media Management'}</span>
+            <ArrowUpRight className="w-3.5 h-3.5" />
+          </button>
+        )}
+      </div>
+
       {/* 3-Platform Connection Overview Cards */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
         {PLATFORM_ORDER.map((p) => {
           const info = overview.platforms.find((x) => x.platform === p)!;
           const accs = overview.accounts.filter((a) => a.platform === p);
           const connectedCount = accs.filter((a) => a.status === 'connected').length;
+          const enabledCount = accs.filter((a) => a.status === 'connected' && a.enabled !== false).length;
           const needsReauthCount = accs.filter((a) => a.status === 'needs_reauth' || a.status === 'error').length;
           const isSelected = activePlatform === p && subView === 'overview';
           const effectiveConfigured = p === 'instagram' ? Boolean(overview.instagramLoginConfigured) : info.configured;
           const connectFlow: SocialOAuthFlow = p === 'instagram' ? 'instagram_login' : p;
-          const canConnect = overview.canManage && effectiveConfigured && overview.encryptionConfigured && connecting !== connectFlow;
+          const canConnect =
+            overview.canManage && effectiveConfigured && overview.encryptionConfigured && connecting !== connectFlow;
           return (
             <div
               key={p}
               onClick={() => {
                 setActivePlatform(p);
                 setSubView('overview');
-                setSelectedAccountId(null);
-                setPosts([]);
-                setInsights([]);
-                setComments([]);
+                setExpandedPermsAccountId(null);
               }}
               className="ar-surface rounded-xl p-4 space-y-3 cursor-pointer transition-colors"
-              style={isSelected ? { borderColor: 'var(--ar-primary)', boxShadow: '0 0 0 1px var(--ar-primary)' } : undefined}
+              style={
+                isSelected
+                  ? { borderColor: 'var(--ar-primary)', boxShadow: '0 0 0 1px var(--ar-primary)' }
+                  : undefined
+              }
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="flex items-center gap-2.5 min-w-0">
@@ -405,47 +408,68 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
                     <div className="text-sm font-bold truncate" style={{ color: 'var(--ar-text)' }}>
                       {info.label}
                     </div>
-                    <div className="text-[11px] font-medium mt-0.5" style={{
-                      color:
-                        needsReauthCount > 0
-                          ? 'var(--ar-warning)'
-                          : connectedCount > 0
-                            ? 'var(--ar-success)'
-                            : effectiveConfigured
-                              ? 'var(--ar-text-muted)'
-                              : 'var(--ar-warning)',
-                    }}>
+                    <div
+                      className="text-[11px] font-medium mt-0.5"
+                      style={{
+                        color:
+                          needsReauthCount > 0
+                            ? 'var(--ar-warning)'
+                            : connectedCount > 0
+                              ? 'var(--ar-success)'
+                              : effectiveConfigured
+                                ? 'var(--ar-text-muted)'
+                                : 'var(--ar-warning)',
+                      }}
+                    >
                       {needsReauthCount > 0
-                        ? isAr ? `${needsReauthCount} يتطلب إعادة ربط` : `${needsReauthCount} needs re-auth`
+                        ? isAr
+                          ? `${needsReauthCount} يتطلب إعادة ربط`
+                          : `${needsReauthCount} needs re-auth`
                         : connectedCount > 0
-                          ? isAr ? `${connectedCount} متصل` : `${connectedCount} connected`
+                          ? isAr
+                            ? `${enabledCount}/${connectedCount} مفعل`
+                            : `${enabledCount}/${connectedCount} enabled`
                           : effectiveConfigured
-                            ? isAr ? 'جاهز للربط' : 'Ready to connect'
-                            : isAr ? 'مفاتيح API ناقصة' : 'Config required'}
+                            ? isAr
+                              ? 'جاهز للربط'
+                              : 'Ready to connect'
+                            : isAr
+                              ? 'مفاتيح API ناقصة'
+                              : 'Config required'}
                     </div>
                   </div>
                 </div>
                 <span
                   className="text-[10px] font-semibold px-1.5 py-0.5 rounded shrink-0"
                   style={{
-                    backgroundColor: info.capabilities.directMessages ? 'var(--ar-success-soft)' : 'var(--ar-surface-muted)',
+                    backgroundColor: info.capabilities.directMessages
+                      ? 'var(--ar-success-soft)'
+                      : 'var(--ar-surface-muted)',
                     color: info.capabilities.directMessages ? 'var(--ar-success)' : 'var(--ar-text-muted)',
                   }}
                 >
                   {info.capabilities.directMessages
-                    ? isAr ? 'رسائل مباشرة' : 'DM Ready'
-                    : isAr ? 'بدون DM رسمي' : 'No DM API'}
+                    ? isAr
+                      ? 'رسائل مباشرة'
+                      : 'DM Ready'
+                    : isAr
+                      ? 'بدون DM رسمي'
+                      : 'No DM API'}
                 </span>
               </div>
 
               <div className="text-[11px] leading-relaxed line-clamp-2" style={{ color: 'var(--ar-text-secondary)' }}>
                 {p === 'facebook'
-                  ? isAr ? 'صفحات فيسبوك ورسائل Messenger وتعليقات الصفحة.' : 'Facebook Pages, Messenger DMs, comments, and webhooks.'
+                  ? isAr
+                    ? 'صفحات فيسبوك ورسائل Messenger وإعدادات Webhook.'
+                    : 'Facebook Pages, Messenger DM connection, and webhooks.'
                   : p === 'instagram'
                     ? isAr
-                      ? 'ربط مستقل عبر Instagram Login الرسمي (www.instagram.com/oauth/authorize) بدون الحاجة لصفحة فيسبوك.'
+                      ? 'ربط مستقل عبر Instagram Login الرسمي بدون الحاجة لصفحة فيسبوك.'
                       : 'Independent Instagram Login (www.instagram.com/oauth/authorize) — no Facebook Page required.'
-                    : isAr ? 'ربط الحساب الرسمي وعرض الملف والفيديوهات فقط (لا يتوفر API للرسائل).' : 'Official Login Kit & video data only (no DM API exposed).'}
+                    : isAr
+                      ? 'ربط الحساب الرسمي عبر TikTok Login Kit.'
+                      : 'Official TikTok Login Kit & account authorization.'}
               </div>
 
               <div className="flex items-center justify-between gap-2 pt-1">
@@ -458,17 +482,30 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
                   }}
                   className="ar-btn-primary px-3 py-1.5 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                 >
-                  {connecting === connectFlow ? <Loader2 className="w-3 h-3 animate-spin" /> : <ExternalLink className="w-3 h-3" />}
+                  {connecting === connectFlow ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <ExternalLink className="w-3 h-3" />
+                  )}
                   <span>
                     {needsReauthCount > 0
-                      ? isAr ? 'إعادة الربط' : 'Reconnect'
+                      ? isAr
+                        ? 'إعادة الربط'
+                        : 'Reconnect'
                       : connectedCount > 0
-                        ? isAr ? 'إضافة حساب' : 'Add Account'
-                        : isAr ? 'ربط الآن' : 'Connect'}
+                        ? isAr
+                          ? 'إضافة حساب'
+                          : 'Add Account'
+                        : isAr
+                          ? 'ربط الآن'
+                          : 'Connect'}
                   </span>
                 </button>
-                <span className="text-[10px] font-medium" style={{ color: isSelected ? 'var(--ar-primary-ink)' : 'var(--ar-text-muted)' }}>
-                  {isSelected ? (isAr ? 'مُحدد' : 'Viewing') : isAr ? 'إدارة' : 'Manage'}
+                <span
+                  className="text-[10px] font-medium"
+                  style={{ color: isSelected ? 'var(--ar-primary-ink)' : 'var(--ar-text-muted)' }}
+                >
+                  {isSelected ? (isAr ? 'مُحدد' : 'Viewing') : isAr ? 'عرض' : 'View'}
                 </span>
               </div>
             </div>
@@ -476,8 +513,8 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
         })}
       </div>
 
-      {/* Header bar with platform tabs & log switcher */}
-      <div className="ar-surface rounded-xl p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+      {/* Platform Tabs & Logs Switcher */}
+      <div className="ar-surface rounded-xl p-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1.5">
           {PLATFORM_ORDER.map((p) => {
             const info = overview.platforms.find((x) => x.platform === p)!;
@@ -490,10 +527,7 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
                 onClick={() => {
                   setActivePlatform(p);
                   setSubView('overview');
-                  setSelectedAccountId(null);
-                  setPosts([]);
-                  setInsights([]);
-                  setComments([]);
+                  setExpandedPermsAccountId(null);
                 }}
                 className="flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer border transition-colors"
                 style={{
@@ -510,7 +544,10 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
                 </span>
                 <span>{info.label}</span>
                 {count > 0 && (
-                  <span className="font-mono text-[10px] px-1.5 rounded" style={{ backgroundColor: 'var(--ar-success-soft)', color: 'var(--ar-success)' }}>
+                  <span
+                    className="font-mono text-[10px] px-1.5 rounded"
+                    style={{ backgroundColor: 'var(--ar-success-soft)', color: 'var(--ar-success)' }}
+                  >
                     {count}
                   </span>
                 )}
@@ -524,7 +561,11 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
             type="button"
             onClick={() => setSubView(subView === 'logs' ? 'overview' : 'logs')}
             className="ar-btn-secondary px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer"
-            style={subView === 'logs' ? { backgroundColor: 'var(--ar-primary-soft)', color: 'var(--ar-primary-ink)' } : undefined}
+            style={
+              subView === 'logs'
+                ? { backgroundColor: 'var(--ar-primary-soft)', color: 'var(--ar-primary-ink)' }
+                : undefined
+            }
           >
             {isAr ? 'سجل المزامنة' : 'Sync Logs'}
           </button>
@@ -532,7 +573,11 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
             type="button"
             onClick={() => setSubView(subView === 'webhooks' ? 'overview' : 'webhooks')}
             className="ar-btn-secondary px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer"
-            style={subView === 'webhooks' ? { backgroundColor: 'var(--ar-primary-soft)', color: 'var(--ar-primary-ink)' } : undefined}
+            style={
+              subView === 'webhooks'
+                ? { backgroundColor: 'var(--ar-primary-soft)', color: 'var(--ar-primary-ink)' }
+                : undefined
+            }
           >
             {isAr ? 'أحداث Webhook' : 'Webhooks'}
           </button>
@@ -549,7 +594,10 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
 
       {subView === 'logs' && (
         <div className="ar-surface rounded-xl overflow-hidden">
-          <div className="px-4 py-3 border-b text-xs font-semibold" style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}>
+          <div
+            className="px-4 py-3 border-b text-xs font-semibold"
+            style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+          >
             {isAr ? 'سجل عمليات المزامنة والربط' : 'Social Sync & OAuth Logs'}
           </div>
           {logs.length === 0 ? (
@@ -559,25 +607,44 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
           ) : (
             <div className="divide-y" style={{ borderColor: 'var(--ar-border-subtle)' }}>
               {logs.map((l) => (
-                <div key={l.id} className="px-4 py-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 sm:gap-3 text-xs">
+                <div
+                  key={l.id}
+                  className="px-4 py-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 sm:gap-3 text-xs"
+                >
                   <div className="flex flex-wrap items-center gap-2 min-w-0">
                     <span className="font-semibold uppercase text-[10px]" style={{ color: PLATFORM_ACCENT[l.platform] }}>
                       {l.platform}
                     </span>
-                    <span className="font-mono text-[11px]" dir="ltr" style={{ color: 'var(--ar-text-secondary)' }}>{l.action}</span>
-                    <span className="truncate" style={{ color: 'var(--ar-text)' }}>{l.message}</span>
+                    <span className="font-mono text-[11px]" dir="ltr" style={{ color: 'var(--ar-text-secondary)' }}>
+                      {l.action}
+                    </span>
+                    <span className="truncate" style={{ color: 'var(--ar-text)' }}>
+                      {l.message}
+                    </span>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
                     <span
                       className="px-1.5 py-0.5 rounded text-[10px] font-semibold"
                       style={{
-                        backgroundColor: l.status === 'ok' ? 'var(--ar-success-soft)' : l.status === 'failed' ? 'var(--ar-danger-soft)' : 'var(--ar-warning-soft)',
-                        color: l.status === 'ok' ? 'var(--ar-success)' : l.status === 'failed' ? 'var(--ar-danger)' : 'var(--ar-warning)',
+                        backgroundColor:
+                          l.status === 'ok'
+                            ? 'var(--ar-success-soft)'
+                            : l.status === 'failed'
+                              ? 'var(--ar-danger-soft)'
+                              : 'var(--ar-warning-soft)',
+                        color:
+                          l.status === 'ok'
+                            ? 'var(--ar-success)'
+                            : l.status === 'failed'
+                              ? 'var(--ar-danger)'
+                              : 'var(--ar-warning)',
                       }}
                     >
                       {l.status}
                     </span>
-                    <span className="font-mono text-[10px]" style={{ color: 'var(--ar-text-muted)' }}>{formatDate(l.createdAt, isAr)}</span>
+                    <span className="font-mono text-[10px]" style={{ color: 'var(--ar-text-muted)' }}>
+                      {formatDate(l.createdAt, isAr)}
+                    </span>
                   </div>
                 </div>
               ))}
@@ -588,7 +655,10 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
 
       {subView === 'webhooks' && (
         <div className="ar-surface rounded-xl overflow-hidden">
-          <div className="px-4 py-3 border-b text-xs font-semibold" style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}>
+          <div
+            className="px-4 py-3 border-b text-xs font-semibold"
+            style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+          >
             {isAr ? 'أحداث Webhook الموقّعة' : 'Verified Webhook Events'}
           </div>
           {webhookEvents.length === 0 ? (
@@ -598,19 +668,34 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
           ) : (
             <div className="divide-y" style={{ borderColor: 'var(--ar-border-subtle)' }}>
               {webhookEvents.map((ev) => (
-                <div key={ev.id} className="px-4 py-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 sm:gap-3 text-xs">
+                <div
+                  key={ev.id}
+                  className="px-4 py-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1.5 sm:gap-3 text-xs"
+                >
                   <div className="flex flex-wrap items-center gap-2 min-w-0">
-                    <span className="font-semibold uppercase text-[10px]" style={{ color: PLATFORM_ACCENT[ev.platform] }}>
+                    <span
+                      className="font-semibold uppercase text-[10px]"
+                      style={{ color: PLATFORM_ACCENT[ev.platform] }}
+                    >
                       {ev.platform}
                     </span>
-                    <span className="font-mono text-[11px]" dir="ltr" style={{ color: 'var(--ar-text)' }}>{ev.eventType}</span>
-                    <span className="truncate font-mono text-[10px]" dir="ltr" style={{ color: 'var(--ar-text-muted)' }}>{ev.providerEventId}</span>
+                    <span className="font-mono text-[11px]" dir="ltr" style={{ color: 'var(--ar-text)' }}>
+                      {ev.eventType}
+                    </span>
+                    <span className="truncate font-mono text-[10px]" dir="ltr" style={{ color: 'var(--ar-text-muted)' }}>
+                      {ev.providerEventId}
+                    </span>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
-                    <span className="text-[10px] font-semibold" style={{ color: ev.status === 'processed' ? 'var(--ar-success)' : 'var(--ar-text-muted)' }}>
+                    <span
+                      className="text-[10px] font-semibold"
+                      style={{ color: ev.status === 'processed' ? 'var(--ar-success)' : 'var(--ar-text-muted)' }}
+                    >
                       {ev.status}
                     </span>
-                    <span className="font-mono text-[10px]" style={{ color: 'var(--ar-text-muted)' }}>{formatDate(ev.receivedAt, isAr)}</span>
+                    <span className="font-mono text-[10px]" style={{ color: 'var(--ar-text-muted)' }}>
+                      {formatDate(ev.receivedAt, isAr)}
+                    </span>
                   </div>
                 </div>
               ))}
@@ -640,22 +725,44 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
                       className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold"
                       style={{
                         backgroundColor: (
-                          activePlatform === 'instagram' ? Boolean(overview.instagramLoginConfigured) : platformInfo.configured
-                        ) ? 'var(--ar-success-soft)' : 'var(--ar-warning-soft)',
+                          activePlatform === 'instagram'
+                            ? Boolean(overview.instagramLoginConfigured)
+                            : platformInfo.configured
+                        )
+                          ? 'var(--ar-success-soft)'
+                          : 'var(--ar-warning-soft)',
                         color: (
-                          activePlatform === 'instagram' ? Boolean(overview.instagramLoginConfigured) : platformInfo.configured
-                        ) ? 'var(--ar-success)' : 'var(--ar-warning)',
+                          activePlatform === 'instagram'
+                            ? Boolean(overview.instagramLoginConfigured)
+                            : platformInfo.configured
+                        )
+                          ? 'var(--ar-success)'
+                          : 'var(--ar-warning)',
                       }}
                     >
-                      {(activePlatform === 'instagram' ? Boolean(overview.instagramLoginConfigured) : platformInfo.configured)
-                        ? <ShieldCheck className="w-3 h-3" />
-                        : <ShieldAlert className="w-3 h-3" />}
-                      {(activePlatform === 'instagram' ? Boolean(overview.instagramLoginConfigured) : platformInfo.configured)
-                        ? isAr ? 'بيانات التطبيق مهيأة' : 'App Credentials Ready'
-                        : isAr ? 'بانتظار مفاتيح API' : 'Credentials Missing'}
+                      {(activePlatform === 'instagram'
+                        ? Boolean(overview.instagramLoginConfigured)
+                        : platformInfo.configured) ? (
+                        <ShieldCheck className="w-3 h-3" />
+                      ) : (
+                        <ShieldAlert className="w-3 h-3" />
+                      )}
+                      {(activePlatform === 'instagram'
+                        ? Boolean(overview.instagramLoginConfigured)
+                        : platformInfo.configured)
+                        ? isAr
+                          ? 'بيانات التطبيق مهيأة'
+                          : 'App Credentials Ready'
+                        : isAr
+                          ? 'بانتظار مفاتيح API'
+                          : 'Credentials Missing'}
                     </span>
                   </div>
-                  <p dir={activePlatform === 'instagram' && isAr ? 'rtl' : 'ltr'} className="text-xs mt-1 text-start" style={{ color: 'var(--ar-text-secondary)' }}>
+                  <p
+                    dir={activePlatform === 'instagram' && isAr ? 'rtl' : 'ltr'}
+                    className="text-xs mt-1 text-start"
+                    style={{ color: 'var(--ar-text-secondary)' }}
+                  >
                     {activePlatform === 'instagram'
                       ? isAr
                         ? 'ربط مستقل عبر Instagram Login الرسمي (www.instagram.com/oauth/authorize) بدون الاعتماد على صفحة Facebook.'
@@ -670,11 +777,15 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
                   type="button"
                   disabled={
                     !overview.canManage ||
-                    !(activePlatform === 'instagram' ? Boolean(overview.instagramLoginConfigured) : platformInfo.configured) ||
+                    !(activePlatform === 'instagram'
+                      ? Boolean(overview.instagramLoginConfigured)
+                      : platformInfo.configured) ||
                     !overview.encryptionConfigured ||
                     connecting !== null
                   }
-                  onClick={() => void handleConnect(activePlatform === 'instagram' ? 'instagram_login' : activePlatform)}
+                  onClick={() =>
+                    void handleConnect(activePlatform === 'instagram' ? 'instagram_login' : activePlatform)
+                  }
                   className="ar-btn-primary px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-2 shrink-0 cursor-pointer disabled:opacity-50"
                 >
                   {connecting === (activePlatform === 'instagram' ? 'instagram_login' : activePlatform) ? (
@@ -684,14 +795,20 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
                   )}
                   <span>
                     {activePlatform === 'instagram'
-                      ? isAr ? 'ربط Instagram (مستقل)' : 'Connect Instagram'
-                      : isAr ? `ربط ${platformInfo.label} عبر OAuth` : `Connect ${platformInfo.label}`}
+                      ? isAr
+                        ? 'ربط Instagram (مستقل)'
+                        : 'Connect Instagram'
+                      : isAr
+                        ? `ربط ${platformInfo.label} عبر OAuth`
+                        : `Connect ${platformInfo.label}`}
                   </span>
                 </button>
                 {activePlatform === 'instagram' && (
                   <button
                     type="button"
-                    disabled={!overview.canManage || !platformInfo.configured || !overview.encryptionConfigured || connecting !== null}
+                    disabled={
+                      !overview.canManage || !platformInfo.configured || !overview.encryptionConfigured || connecting !== null
+                    }
                     onClick={() => void handleConnect('instagram')}
                     className="ar-btn-secondary px-3 py-2 rounded-lg text-[11px] font-medium flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
                   >
@@ -706,10 +823,21 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
               (activePlatform === 'instagram'
                 ? (overview.instagramLoginMissingConfig || []).length > 0
                 : platformInfo.missingConfig.length > 0)) && (
-              <div className="rounded-lg p-3 border text-xs space-y-1.5" style={{ backgroundColor: 'var(--ar-warning-soft)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}>
+              <div
+                className="rounded-lg p-3 border text-xs space-y-1.5"
+                style={{
+                  backgroundColor: 'var(--ar-warning-soft)',
+                  borderColor: 'var(--ar-border)',
+                  color: 'var(--ar-text)',
+                }}
+              >
                 <div className="font-semibold flex items-center gap-1.5" style={{ color: 'var(--ar-warning)' }}>
                   <AlertTriangle className="w-3.5 h-3.5" />
-                  <span>{isAr ? 'متطلبات الربط الخارجي غير مكتملة على الخادم:' : 'External server configuration required before connecting:'}</span>
+                  <span>
+                    {isAr
+                      ? 'متطلبات الربط الخارجي غير مكتملة على الخادم:'
+                      : 'External server configuration required before connecting:'}
+                  </span>
                 </div>
                 <div className="font-mono text-[11px] flex flex-wrap gap-1.5" dir="ltr">
                   {!overview.encryptionConfigured && (
@@ -721,7 +849,10 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
                     ? overview.instagramLoginMissingConfig || []
                     : platformInfo.missingConfig
                   ).map((key) => (
-                    <span key={key} className="px-1.5 py-0.5 rounded bg-[var(--ar-surface)] border border-[var(--ar-border)] break-all">
+                    <span
+                      key={key}
+                      className="px-1.5 py-0.5 rounded bg-[var(--ar-surface)] border border-[var(--ar-border)] break-all"
+                    >
                       {key}
                     </span>
                   ))}
@@ -735,8 +866,15 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
                 { key: 'cb', label: isAr ? 'رابط OAuth Callback' : 'OAuth Redirect URI', value: displayCallbackUrl },
                 { key: 'wh', label: isAr ? 'رابط Webhook الموقّع' : 'Signed Webhook URL', value: displayWebhookUrl },
               ].map((item) => (
-                <div key={item.key} className="rounded-lg p-2.5 border" style={{ backgroundColor: 'var(--ar-surface-muted)', borderColor: 'var(--ar-border-subtle)' }}>
-                  <div className="text-[10px] font-semibold uppercase tracking-wide mb-1" style={{ color: 'var(--ar-text-muted)' }}>
+                <div
+                  key={item.key}
+                  className="rounded-lg p-2.5 border"
+                  style={{ backgroundColor: 'var(--ar-surface-muted)', borderColor: 'var(--ar-border-subtle)' }}
+                >
+                  <div
+                    className="text-[10px] font-semibold uppercase tracking-wide mb-1"
+                    style={{ color: 'var(--ar-text-muted)' }}
+                  >
                     {item.label}
                   </div>
                   <div className="flex items-center justify-between gap-2">
@@ -749,7 +887,11 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
                       className="p-1 rounded hover:bg-[var(--ar-surface)] cursor-pointer shrink-0"
                       title={isAr ? 'نسخ' : 'Copy'}
                     >
-                      {copiedKey === item.key ? <Check className="w-3.5 h-3.5 text-[var(--ar-success)]" /> : <Copy className="w-3.5 h-3.5 text-[var(--ar-text-muted)]" />}
+                      {copiedKey === item.key ? (
+                        <Check className="w-3.5 h-3.5 text-[var(--ar-success)]" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5 text-[var(--ar-text-muted)]" />
+                      )}
                     </button>
                   </div>
                 </div>
@@ -757,13 +899,25 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
             </div>
           </div>
 
-          {/* Connected Accounts */}
+          {/* Connected & Discovered Accounts with CRM Enable/Disable Toggle */}
           <div className="ar-surface rounded-xl overflow-hidden">
-            <div className="px-5 py-3 border-b flex items-center justify-between" style={{ borderColor: 'var(--ar-border)' }}>
-              <h4 className="text-sm font-semibold" style={{ color: 'var(--ar-text)' }}>
-                {isAr ? `حسابات ${platformInfo.label} المرتبطة` : `Connected ${platformInfo.label} Accounts`}
-              </h4>
-              <span className="font-mono text-xs" style={{ color: 'var(--ar-text-muted)' }}>{platformAccounts.length}</span>
+            <div
+              className="px-5 py-3 border-b flex items-center justify-between gap-2"
+              style={{ borderColor: 'var(--ar-border)' }}
+            >
+              <div>
+                <h4 className="text-sm font-semibold" style={{ color: 'var(--ar-text)' }}>
+                  {isAr ? `حسابات وصفحات ${platformInfo.label}` : `Connected ${platformInfo.label} Accounts & Pages`}
+                </h4>
+                <p className="text-[11px]" style={{ color: 'var(--ar-text-muted)' }}>
+                  {isAr
+                    ? 'فعّل أو عطّل ظهور كل صفحة/حساب داخل النظام دون حذف الاتصال أو إلغاء الرموز.'
+                    : 'Enable or disable which connected pages/accounts are active in CRM without revoking tokens.'}
+                </p>
+              </div>
+              <span className="font-mono text-xs" style={{ color: 'var(--ar-text-muted)' }}>
+                {platformAccounts.length}
+              </span>
             </div>
             {platformAccounts.length === 0 ? (
               <div className="p-6 text-xs text-center" style={{ color: 'var(--ar-text-muted)' }}>
@@ -776,115 +930,172 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
                 {platformAccounts.map((acc) => {
                   const sm = statusMeta(acc.status);
                   const isBusy = busyAccountId === acc.id;
-                  const isSelected = selectedAccountId === acc.id;
+                  const isEnabled = acc.enabled !== false;
+                  const showPerms = expandedPermsAccountId === acc.id;
                   return (
-                    <div key={acc.id} className="p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-                      <div className="flex items-center gap-3 min-w-0">
-                        {acc.avatarUrl ? (
-                          <img src={acc.avatarUrl} alt={acc.accountName} referrerPolicy="no-referrer" className="w-10 h-10 rounded-full object-cover shrink-0" />
-                        ) : (
-                          <span className="w-10 h-10 rounded-full flex items-center justify-center text-white shrink-0" style={{ backgroundColor: PLATFORM_ACCENT[acc.platform] }}>
-                            <PlatformIcon platform={acc.platform} className="w-4 h-4" />
-                          </span>
-                        )}
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className="text-sm font-semibold truncate" style={{ color: 'var(--ar-text)' }}>
-                              {acc.accountName}
-                            </span>
-                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold" style={{ backgroundColor: sm.bg, color: sm.color }}>
-                              <sm.Icon className="w-3 h-3" />
-                              {sm.label}
-                            </span>
-                            {acc.platform === 'instagram' && (
-                              <span
-                                className="px-1.5 py-0.5 rounded text-[10px] font-medium"
-                                style={{ backgroundColor: 'var(--ar-primary-soft)', color: 'var(--ar-primary-ink)' }}
-                              >
-                                {acc.accountType === 'instagram_login'
-                                  ? isAr ? 'Instagram Login (مستقل)' : 'Instagram Login'
-                                  : isAr ? 'عبر Facebook' : 'via Facebook'}
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-[11px] font-mono truncate mt-0.5" style={{ color: 'var(--ar-text-muted)' }}>
-                            {acc.username ? `@${acc.username} · ` : ''}ID: {acc.providerAccountId}
-                            {acc.providerIdentifiers?.linkedPageName ? ` · Page: ${acc.providerIdentifiers.linkedPageName}` : ''}
-                            {acc.lastSyncAt ? ` · ${formatDate(acc.lastSyncAt, isAr)}` : ''}
-                          </div>
-                          <div className="flex flex-wrap items-center gap-1.5 mt-1.5 text-[10px]">
-                            {acc.platform !== 'tiktok' && (
-                              <span
-                                className="px-1.5 py-0.5 rounded font-medium"
-                                style={{
-                                  backgroundColor:
-                                    acc.providerIdentifiers?.webhookSubscribed === 'true'
-                                      ? 'var(--ar-success-soft)'
-                                      : 'var(--ar-surface-muted)',
-                                  color:
-                                    acc.providerIdentifiers?.webhookSubscribed === 'true'
-                                      ? 'var(--ar-success)'
-                                      : 'var(--ar-text-muted)',
-                                }}
-                              >
-                                {acc.providerIdentifiers?.webhookSubscribed === 'true'
-                                  ? isAr ? 'Webhook مُفعّل' : 'Webhook Subscribed'
-                                  : isAr ? 'Webhook غير مؤكد' : 'Webhook Pending'}
-                              </span>
-                            )}
+                    <div key={acc.id} className="p-4 space-y-3">
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                        <div className="flex items-center gap-3 min-w-0">
+                          {acc.avatarUrl ? (
+                            <img
+                              src={acc.avatarUrl}
+                              alt={acc.accountName}
+                              referrerPolicy="no-referrer"
+                              className={`w-10 h-10 rounded-full object-cover shrink-0 ${isEnabled ? '' : 'opacity-50'}`}
+                            />
+                          ) : (
                             <span
-                              className="px-1.5 py-0.5 rounded font-medium"
-                              style={{ backgroundColor: 'var(--ar-surface-muted)', color: 'var(--ar-text-secondary)' }}
+                              className={`w-10 h-10 rounded-full flex items-center justify-center text-white shrink-0 ${isEnabled ? '' : 'opacity-50'}`}
+                              style={{ backgroundColor: PLATFORM_ACCENT[acc.platform] }}
                             >
-                              {isAr
-                                ? `الصلاحيات: ${acc.permissions.filter((p) => p.granted).length}/${acc.permissions.length}`
-                                : `Scopes: ${acc.permissions.filter((p) => p.granted).length}/${acc.permissions.length}`}
+                              <PlatformIcon platform={acc.platform} className="w-4 h-4" />
                             </span>
-                            {(() => {
-                              const expNotice = getExpiryNotice(acc.tokenExpiresAt);
-                              if (!expNotice) return null;
-                              return (
+                          )}
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-sm font-semibold truncate" style={{ color: 'var(--ar-text)' }}>
+                                {acc.accountName}
+                              </span>
+                              <span
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold"
+                                style={{ backgroundColor: sm.bg, color: sm.color }}
+                              >
+                                <sm.Icon className="w-3 h-3" />
+                                {sm.label}
+                              </span>
+                              {!isEnabled && (
+                                <span
+                                  className="px-1.5 py-0.5 rounded text-[10px] font-semibold"
+                                  style={{ backgroundColor: 'var(--ar-surface-muted)', color: 'var(--ar-text-muted)' }}
+                                >
+                                  {isAr ? 'معطّل في CRM' : 'Disabled in CRM'}
+                                </span>
+                              )}
+                              {acc.platform === 'instagram' && (
+                                <span
+                                  className="px-1.5 py-0.5 rounded text-[10px] font-medium"
+                                  style={{ backgroundColor: 'var(--ar-primary-soft)', color: 'var(--ar-primary-ink)' }}
+                                >
+                                  {acc.accountType === 'instagram_login'
+                                    ? isAr
+                                      ? 'Instagram Login (مستقل)'
+                                      : 'Instagram Login'
+                                    : isAr
+                                      ? 'عبر Facebook'
+                                      : 'via Facebook'}
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] font-mono truncate mt-0.5" style={{ color: 'var(--ar-text-muted)' }}>
+                              {acc.username ? `@${acc.username} · ` : ''}ID: {acc.providerAccountId}
+                              {acc.providerIdentifiers?.linkedPageName
+                                ? ` · Page: ${acc.providerIdentifiers.linkedPageName}`
+                                : ''}
+                              {acc.lastSyncAt ? ` · ${formatDate(acc.lastSyncAt, isAr)}` : ''}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5 mt-1.5 text-[10px]">
+                              {acc.platform !== 'tiktok' && (
                                 <span
                                   className="px-1.5 py-0.5 rounded font-medium"
                                   style={{
-                                    backgroundColor: expNotice.tone === 'danger' ? 'var(--ar-danger-soft)' : 'var(--ar-warning-soft)',
-                                    color: expNotice.tone === 'danger' ? 'var(--ar-danger)' : 'var(--ar-warning)',
+                                    backgroundColor:
+                                      acc.providerIdentifiers?.webhookSubscribed === 'true'
+                                        ? 'var(--ar-success-soft)'
+                                        : 'var(--ar-surface-muted)',
+                                    color:
+                                      acc.providerIdentifiers?.webhookSubscribed === 'true'
+                                        ? 'var(--ar-success)'
+                                        : 'var(--ar-text-muted)',
                                   }}
                                 >
-                                  {expNotice.text}
+                                  {acc.providerIdentifiers?.webhookSubscribed === 'true'
+                                    ? isAr
+                                      ? 'Webhook مُفعّل'
+                                      : 'Webhook Subscribed'
+                                    : isAr
+                                      ? 'Webhook غير مؤكد'
+                                      : 'Webhook Pending'}
                                 </span>
-                              );
-                            })()}
-                          </div>
-                          {acc.lastError && (
-                            <div className="text-[11px] mt-1" style={{ color: 'var(--ar-danger)' }}>
-                              {acc.lastError}
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setExpandedPermsAccountId(showPerms ? null : acc.id)}
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded font-medium cursor-pointer"
+                                style={{ backgroundColor: 'var(--ar-surface-muted)', color: 'var(--ar-text-secondary)' }}
+                              >
+                                <span>
+                                  {isAr
+                                    ? `الصلاحيات: ${acc.permissions.filter((p) => p.granted).length}/${acc.permissions.length}`
+                                    : `Scopes: ${acc.permissions.filter((p) => p.granted).length}/${acc.permissions.length}`}
+                                </span>
+                                {showPerms ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                              </button>
+                              {(() => {
+                                const expNotice = getExpiryNotice(acc.tokenExpiresAt);
+                                if (!expNotice) return null;
+                                return (
+                                  <span
+                                    className="px-1.5 py-0.5 rounded font-medium"
+                                    style={{
+                                      backgroundColor:
+                                        expNotice.tone === 'danger' ? 'var(--ar-danger-soft)' : 'var(--ar-warning-soft)',
+                                      color: expNotice.tone === 'danger' ? 'var(--ar-danger)' : 'var(--ar-warning)',
+                                    }}
+                                  >
+                                    {expNotice.text}
+                                  </span>
+                                );
+                              })()}
                             </div>
-                          )}
+                            {acc.lastError && (
+                              <div className="text-[11px] mt-1" style={{ color: 'var(--ar-danger)' }}>
+                                {acc.lastError}
+                              </div>
+                            )}
+                          </div>
                         </div>
-                      </div>
 
-                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const nextId = isSelected ? null : acc.id;
-                            setSelectedAccountId(nextId);
-                            setInspectorTab('posts');
-                            setPosts([]);
-                            setInsights([]);
-                            setInsightsNote(null);
-                            setComments([]);
-                            setCommentsObjectId('');
-                            setCommentReplyMap({});
-                            if (nextId) void loadInspectorData(acc, 'posts');
-                          }}
-                          className="ar-btn-secondary px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer"
-                        >
-                          {isSelected ? (isAr ? 'إخفاء' : 'Hide') : (isAr ? 'إدارة' : 'Manage')}
-                        </button>
                         {overview.canManage && (
-                          <>
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            {acc.status !== 'disconnected' && (
+                              <label
+                                className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer select-none px-2 py-1 rounded-lg border"
+                                style={{
+                                  borderColor: 'var(--ar-border)',
+                                  backgroundColor: 'var(--ar-surface-muted)',
+                                  color: 'var(--ar-text)',
+                                }}
+                              >
+                                <button
+                                  type="button"
+                                  role="switch"
+                                  aria-checked={isEnabled}
+                                  disabled={isBusy}
+                                  onClick={() => void handleToggleEnabled(acc)}
+                                  className="relative inline-flex h-5 w-9 items-center rounded-full transition-colors cursor-pointer disabled:opacity-50"
+                                  style={{
+                                    backgroundColor: isEnabled ? 'var(--ar-success)' : 'var(--ar-border)',
+                                  }}
+                                >
+                                  <span
+                                    className="inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform"
+                                    style={{
+                                      transform: isEnabled
+                                        ? isAr
+                                          ? 'translateX(-18px)'
+                                          : 'translateX(18px)'
+                                        : isAr
+                                          ? 'translateX(-3px)'
+                                          : 'translateX(3px)',
+                                    }}
+                                  />
+                                </button>
+                                <span className="text-[11px]">
+                                  {isEnabled ? (isAr ? 'مفعّل' : 'Enabled') : isAr ? 'معطّل' : 'Disabled'}
+                                </span>
+                              </label>
+                            )}
+
                             {acc.platform !== 'tiktok' && acc.status === 'connected' && (
                               <button
                                 type="button"
@@ -934,223 +1145,39 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
                             >
                               {isAr ? 'فصل' : 'Disconnect'}
                             </button>
-                          </>
+                          </div>
                         )}
                       </div>
+
+                      {showPerms && (
+                        <div
+                          className="rounded-lg p-3 border grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 text-xs"
+                          style={{
+                            borderColor: 'var(--ar-border-subtle)',
+                            backgroundColor: 'var(--ar-surface-muted)',
+                          }}
+                        >
+                          {acc.permissions.map((perm) => (
+                            <div key={perm.scope} className="flex items-center justify-between gap-2">
+                              <code dir="ltr" className="font-mono text-[11px] truncate" style={{ color: 'var(--ar-text)' }}>
+                                {perm.scope}
+                              </code>
+                              <span
+                                className="text-[10px] font-semibold shrink-0"
+                                style={{ color: perm.granted ? 'var(--ar-success)' : 'var(--ar-text-muted)' }}
+                              >
+                                {perm.granted ? (isAr ? 'ممنوحة' : 'Granted') : isAr ? 'غير ممنوحة' : 'Missing'}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
               </div>
             )}
           </div>
-
-          {/* Account Inspector (Posts / Publish / Insights / Comments) */}
-          {selectedAccount && (
-            <div className="ar-surface rounded-xl p-5 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-3" style={{ borderColor: 'var(--ar-border)' }}>
-                <div className="text-sm font-semibold" style={{ color: 'var(--ar-text)' }}>
-                  {selectedAccount.accountName}
-                </div>
-                <div className="flex flex-wrap items-center gap-1">
-                  {([
-                    ['posts', isAr ? 'المحتوى' : 'Content', ImageIcon],
-                    ['publish', isAr ? 'نشر' : 'Publish', Send],
-                    ['insights', isAr ? 'الإحصاءات' : 'Insights', BarChart3],
-                    ['comments', isAr ? 'التعليقات' : 'Comments', MessageSquare],
-                  ] as const).map(([key, label, Icon]) => (
-                    <button
-                      key={key}
-                      type="button"
-                      onClick={() => {
-                        setInspectorTab(key);
-                        void loadInspectorData(selectedAccount, key);
-                      }}
-                      className="flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer"
-                      style={{
-                        backgroundColor: inspectorTab === key ? 'var(--ar-primary-soft)' : 'transparent',
-                        color: inspectorTab === key ? 'var(--ar-primary-ink)' : 'var(--ar-text-secondary)',
-                      }}
-                    >
-                      <Icon className="w-3.5 h-3.5" />
-                      <span>{label}</span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {inspectorTab === 'posts' && (
-                inspectorLoading ? (
-                  <div className="py-6 flex justify-center"><Loader2 className="w-4 h-4 animate-spin" /></div>
-                ) : posts.length === 0 ? (
-                  <div className="text-xs py-4 text-center" style={{ color: 'var(--ar-text-muted)' }}>
-                    {isAr ? 'لا توجد منشورات أو لا تتوفر صلاحية القراءة.' : 'No posts returned yet (ensure read scope is granted).'}
-                  </div>
-                ) : (
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                    {posts.map((p) => (
-                      <div key={p.id} className="rounded-lg border p-3 space-y-1.5 text-xs" style={{ borderColor: 'var(--ar-border-subtle)', backgroundColor: 'var(--ar-surface-muted)' }}>
-                        {p.mediaUrl && <img src={p.mediaUrl} alt="" referrerPolicy="no-referrer" className="w-full h-28 object-cover rounded" />}
-                        <div className="line-clamp-2" style={{ color: 'var(--ar-text)' }}>{p.caption || p.id}</div>
-                        <div className="font-mono text-[10px] flex items-center justify-between" style={{ color: 'var(--ar-text-muted)' }}>
-                          <span>ID: {p.id.slice(-8)}</span>
-                          {p.permalink && (
-                            <a href={p.permalink} target="_blank" rel="noreferrer" className="underline">
-                              {isAr ? 'عرض' : 'Open'}
-                            </a>
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )
-              )}
-
-              {inspectorTab === 'publish' && (
-                <div className="space-y-3 max-w-xl">
-                  <textarea
-                    rows={3}
-                    value={pubText}
-                    onChange={(e) => setPubText(e.target.value)}
-                    placeholder={
-                      selectedAccount.platform === 'facebook'
-                        ? isAr ? 'نص المنشور...' : 'Post text...'
-                        : selectedAccount.platform === 'instagram'
-                          ? isAr ? 'وصف الصورة (Caption)...' : 'Caption...'
-                          : isAr ? 'عنوان الفيديو...' : 'Video title...'
-                    }
-                    className="ar-input w-full rounded-lg px-3 py-2 text-xs"
-                  />
-                  <input
-                    type="url"
-                    value={pubMediaUrl}
-                    onChange={(e) => setPubMediaUrl(e.target.value)}
-                    placeholder={
-                      selectedAccount.platform === 'tiktok'
-                        ? isAr ? 'رابط فيديو HTTPS عام (مطلوب لـ TikTok PULL_FROM_URL)' : 'Public HTTPS video URL (required for TikTok PULL_FROM_URL)'
-                        : selectedAccount.platform === 'instagram'
-                          ? isAr ? 'رابط صورة HTTPS عام (مطلوب لـ Instagram)' : 'Public HTTPS image URL (required for Instagram)'
-                          : isAr ? 'رابط صورة HTTPS اختياري' : 'Optional public HTTPS image URL'
-                    }
-                    className="ar-input w-full rounded-lg px-3 py-2 text-xs font-mono"
-                  />
-                  {selectedAccount.platform === 'tiktok' && (
-                    <div className="flex items-center gap-3 text-xs">
-                      <label className="flex items-center gap-1.5 cursor-pointer">
-                        <input type="radio" checked={pubMode === 'draft'} onChange={() => setPubMode('draft')} />
-                        <span>{isAr ? 'مسودة (video.upload)' : 'Inbox draft (video.upload)'}</span>
-                      </label>
-                      <label className="flex items-center gap-1.5 cursor-pointer">
-                        <input type="radio" checked={pubMode === 'direct'} onChange={() => setPubMode('direct')} />
-                        <span>{isAr ? 'نشر مباشر (video.publish)' : 'Direct post (video.publish)'}</span>
-                      </label>
-                    </div>
-                  )}
-                  <button
-                    type="button"
-                    disabled={publishing || !overview.canManage}
-                    onClick={() => void handlePublish(selectedAccount)}
-                    className="ar-btn-primary px-4 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                  >
-                    {publishing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
-                    <span>{isAr ? 'نشر الآن' : 'Publish Now'}</span>
-                  </button>
-                </div>
-              )}
-
-              {inspectorTab === 'insights' && (
-                inspectorLoading ? (
-                  <div className="py-6 flex justify-center"><Loader2 className="w-4 h-4 animate-spin" /></div>
-                ) : (
-                  <div className="space-y-3">
-                    {insightsNote && (
-                      <div className="text-xs rounded-lg p-2.5 border" style={{ backgroundColor: 'var(--ar-surface-muted)', borderColor: 'var(--ar-border-subtle)', color: 'var(--ar-text-secondary)' }}>
-                        {insightsNote}
-                      </div>
-                    )}
-                    <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-                      {insights.map((m) => (
-                        <div key={m.name} className="rounded-lg p-3 border" style={{ borderColor: 'var(--ar-border-subtle)', backgroundColor: 'var(--ar-surface-muted)' }}>
-                          <div className="text-[11px]" style={{ color: 'var(--ar-text-muted)' }}>{m.title || m.name}</div>
-                          <div className="text-lg font-bold font-mono tabular-nums mt-1" style={{ color: 'var(--ar-text)' }}>
-                            {m.value === null ? '—' : m.value}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )
-              )}
-
-              {inspectorTab === 'comments' && (
-                selectedAccount.platform === 'tiktok' ? (
-                  <div className="rounded-lg p-3 border text-xs flex items-start gap-2" style={{ backgroundColor: 'var(--ar-surface-muted)', borderColor: 'var(--ar-border-subtle)', color: 'var(--ar-text-secondary)' }}>
-                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" style={{ color: 'var(--ar-warning)' }} />
-                    <span>
-                      {isAr
-                        ? 'واجهة TikTok Login Kit / Display API الرسمية لا توفر إدارة التعليقات أو الرد عليها. لا تتم محاكاة هذه الميزة.'
-                        : 'Official TikTok Login Kit / Display API does not expose comment reading or replies. This capability is not simulated.'}
-                    </span>
-                  </div>
-                ) : (
-                  <div className="space-y-3">
-                    <div className="flex flex-col sm:flex-row sm:items-center gap-2">
-                      <input
-                        type="text"
-                        value={commentsObjectId}
-                        onChange={(e) => setCommentsObjectId(e.target.value)}
-                        placeholder={isAr ? 'أدخل معرّف المنشور / الوسائط (Post/Media ID)' : 'Enter Post / Media ID'}
-                        className="ar-input flex-1 rounded-lg px-3 py-1.5 text-xs font-mono"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => void handleFetchComments(selectedAccount)}
-                        className="ar-btn-secondary px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer"
-                      >
-                        {isAr ? 'جلب التعليقات' : 'Load Comments'}
-                      </button>
-                    </div>
-                    {inspectorLoading ? (
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                    ) : comments.length === 0 ? (
-                      <div className="text-xs" style={{ color: 'var(--ar-text-muted)' }}>
-                        {isAr ? 'لا توجد تعليقات محملة.' : 'No comments loaded.'}
-                      </div>
-                    ) : (
-                      <div className="space-y-2">
-                        {comments.map((c) => (
-                          <div key={c.id} className="rounded-lg border p-3 space-y-2 text-xs" style={{ borderColor: 'var(--ar-border-subtle)', backgroundColor: 'var(--ar-surface-muted)' }}>
-                            <div className="flex items-center justify-between">
-                              <span className="font-semibold" style={{ color: 'var(--ar-text)' }}>{c.authorName || c.authorId || 'User'}</span>
-                              <span className="font-mono text-[10px]" style={{ color: 'var(--ar-text-muted)' }}>{formatDate(c.createdAt, isAr)}</span>
-                            </div>
-                            <p style={{ color: 'var(--ar-text-secondary)' }}>{c.text}</p>
-                            {overview.canManage && (
-                              <div className="flex flex-col sm:flex-row sm:items-center gap-2">
-                                <input
-                                  type="text"
-                                  value={commentReplyMap[c.id] || ''}
-                                  onChange={(e) => setCommentReplyMap((prev) => ({ ...prev, [c.id]: e.target.value }))}
-                                  placeholder={isAr ? 'اكتب رداً...' : 'Write a reply...'}
-                                  className="ar-input flex-1 rounded px-2.5 py-1 text-xs"
-                                />
-                                <button
-                                  type="button"
-                                  onClick={() => void handleReplyComment(selectedAccount, c.id)}
-                                  className="ar-btn-primary px-2.5 py-1 rounded text-xs font-medium cursor-pointer"
-                                >
-                                  {isAr ? 'رد' : 'Reply'}
-                                </button>
-                              </div>
-                            )}
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )
-              )}
-            </div>
-          )}
 
           {/* Official Capabilities & Scopes Matrix */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -1159,24 +1186,41 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
                 {isAr ? 'القدرات الرسمية المدعومة' : 'Official API Capabilities'}
               </h4>
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
-                {([
-                  ['authentication', isAr ? 'المصادقة OAuth' : 'OAuth Auth'],
-                  ['webhooks', 'Webhooks'],
-                  ['directMessages', isAr ? 'الرسائل المباشرة' : 'Direct Messages'],
-                  ['comments', isAr ? 'التعليقات' : 'Comments'],
-                  ['publishing', isAr ? 'النشر' : 'Publishing'],
-                  ['insights', isAr ? 'الإحصاءات' : 'Insights'],
-                ] as const).map(([key, label]) => {
+                {(
+                  [
+                    ['authentication', isAr ? 'المصادقة OAuth' : 'OAuth Auth'],
+                    ['webhooks', 'Webhooks'],
+                    ['directMessages', isAr ? 'الرسائل المباشرة' : 'Direct Messages'],
+                    ['comments', isAr ? 'التعليقات' : 'Comments'],
+                    ['publishing', isAr ? 'النشر' : 'Publishing'],
+                    ['insights', isAr ? 'الإحصاءات' : 'Insights'],
+                  ] as const
+                ).map(([key, label]) => {
                   const ok = platformInfo.capabilities[key];
                   return (
-                    <div key={key} className="rounded-lg p-2.5 border flex items-center justify-between" style={{ borderColor: 'var(--ar-border-subtle)', backgroundColor: 'var(--ar-surface-muted)' }}>
+                    <div
+                      key={key}
+                      className="rounded-lg p-2.5 border flex items-center justify-between"
+                      style={{
+                        borderColor: 'var(--ar-border-subtle)',
+                        backgroundColor: 'var(--ar-surface-muted)',
+                      }}
+                    >
                       <span style={{ color: 'var(--ar-text-secondary)' }}>{label}</span>
-                      {ok ? <CheckCircle2 className="w-3.5 h-3.5 text-[var(--ar-success)]" /> : <XCircle className="w-3.5 h-3.5 text-[var(--ar-text-muted)]" />}
+                      {ok ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-[var(--ar-success)]" />
+                      ) : (
+                        <XCircle className="w-3.5 h-3.5 text-[var(--ar-text-muted)]" />
+                      )}
                     </div>
                   );
                 })}
               </div>
-              <ul dir="ltr" className="space-y-1 text-[11px] list-disc ps-4 text-start" style={{ color: 'var(--ar-text-muted)' }}>
+              <ul
+                dir="ltr"
+                className="space-y-1 text-[11px] list-disc ps-4 text-start"
+                style={{ color: 'var(--ar-text-muted)' }}
+              >
                 {platformInfo.capabilities.notes.map((note, idx) => (
                   <li key={idx}>{note}</li>
                 ))}
@@ -1203,10 +1247,18 @@ export function SocialMediaSettingsPanel({ tenantId, lang, onToast }: SocialMedi
                           ? 'قياسي'
                           : 'Standard';
                   return (
-                    <div key={sc.scope} className="flex items-center justify-between gap-2 text-xs py-1 border-b" style={{ borderColor: 'var(--ar-border-subtle)' }}>
+                    <div
+                      key={sc.scope}
+                      className="flex items-center justify-between gap-2 text-xs py-1 border-b"
+                      style={{ borderColor: 'var(--ar-border-subtle)' }}
+                    >
                       <div className="min-w-0" dir="ltr">
-                        <code className="font-mono text-[11px]" style={{ color: 'var(--ar-text)' }}>{sc.scope}</code>
-                        <div className="text-[11px]" style={{ color: 'var(--ar-text-muted)' }}>{sc.label}</div>
+                        <code className="font-mono text-[11px]" style={{ color: 'var(--ar-text)' }}>
+                          {sc.scope}
+                        </code>
+                        <div className="text-[11px]" style={{ color: 'var(--ar-text-muted)' }}>
+                          {sc.label}
+                        </div>
                       </div>
                       <span
                         className="text-[10px] font-semibold px-1.5 py-0.5 rounded shrink-0"

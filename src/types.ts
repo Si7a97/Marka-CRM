@@ -1462,6 +1462,8 @@ export interface SocialAccountPublic {
   accountType: string;
   avatarUrl?: string;
   status: SocialAccountStatus;
+  /** Whether this connected account/page is enabled for active CRM use (inbox, publishing, management). Defaults to true. */
+  enabled?: boolean;
   permissions: SocialPermissionGrant[];
   tokenExpiresAt?: string;
   refreshSupported: boolean;
@@ -1590,6 +1592,72 @@ export interface SocialPublishedPostRecord {
   error?: string;
   publishedBy?: string;
   createdAt: string;
+}
+
+export interface SocialMediaAttachment {
+  id: string;
+  type: 'image' | 'video';
+  url: string;
+  /** Optional relative preview path for authenticated browser preview of uploaded assets. */
+  previewUrl?: string;
+  storageKey?: string;
+  mimeType?: string;
+  fileName?: string;
+  sizeBytes?: number;
+  source: 'upload' | 'url';
+}
+
+export type SocialContentStatus =
+  | 'draft'
+  | 'scheduled'
+  | 'publishing'
+  | 'published'
+  | 'partial'
+  | 'failed';
+
+export type SocialTargetStatus = 'pending' | 'publishing' | 'published' | 'failed' | 'skipped';
+
+export interface SocialPublishTarget {
+  accountId: string;
+  accountName: string;
+  platform: SocialPlatform;
+  accountType: string;
+  /** Optional per-account/platform caption override. */
+  captionOverride?: string;
+  /** Optional per-account link override (Facebook). */
+  linkOverride?: string;
+  /** Optional TikTok publish mode override. */
+  tiktokMode?: 'direct' | 'draft';
+  /** Optional TikTok privacy level override. */
+  tiktokPrivacyLevel?: 'PUBLIC_TO_EVERYONE' | 'MUTUAL_FOLLOW_FRIENDS' | 'SELF_ONLY';
+  status: SocialTargetStatus;
+  externalPostId?: string;
+  permalink?: string;
+  error?: string;
+  attempts: number;
+  lastAttemptAt?: string;
+  publishedAt?: string;
+}
+
+export interface SocialContentItemRecord {
+  id: string;
+  tenantId: string;
+  caption: string;
+  link?: string;
+  media: SocialMediaAttachment[];
+  targets: SocialPublishTarget[];
+  status: SocialContentStatus;
+  /** ISO-8601 UTC timestamp when scheduled to publish. */
+  scheduledFor?: string;
+  /** IANA timezone chosen by the user (e.g., Africa/Cairo). */
+  timezone?: string;
+  tiktokMode?: 'direct' | 'draft';
+  tiktokPrivacyLevel?: 'PUBLIC_TO_EVERYONE' | 'MUTUAL_FOLLOW_FRIENDS' | 'SELF_ONLY';
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+  lastRunAt?: string;
+  completedAt?: string;
 }
 
 // ==================== REBUILT GHL-STYLE AI ENGINE ====================

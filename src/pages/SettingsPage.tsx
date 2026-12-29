@@ -137,6 +137,11 @@ interface SettingsPageProps {
   onDeleteUser?: (id: string) => Promise<void>;
   onBack?: () => void;
   backLabel?: string;
+  activeTab?: SettingsTab;
+  onTabChange?: (tab: SettingsTab) => void;
+  integrationsSubTab?: 'ghl' | 'social' | 'google';
+  onIntegrationsSubTabChange?: (sub: 'ghl' | 'social' | 'google') => void;
+  onOpenSocialWorkspace?: () => void;
 }
 
 const TAG_SWATCHES = ['#F4B731', '#E8432E', '#1C1B2E', '#2A4FA8', '#1E7B4B', '#A86A00', '#76728A'];
@@ -196,14 +201,30 @@ export function SettingsPage({
   onDeleteUser,
   onBack,
   backLabel,
+  activeTab,
+  onTabChange,
+  integrationsSubTab: controlledIntegrationsSubTab,
+  onIntegrationsSubTabChange,
+  onOpenSocialWorkspace,
 }: SettingsPageProps) {
   const isAr = lang === 'ar';
-  const [tab, setTab] = useState<SettingsTab>(initialTab || (isBusinessUser ? 'profile' : 'whatsapp'));
-  const [integrationsSubTab, setIntegrationsSubTab] = useState<'ghl' | 'social' | 'google'>('ghl');
+  const [internalTab, setInternalTab] = useState<SettingsTab>(initialTab || (isBusinessUser ? 'profile' : 'whatsapp'));
+  const [internalIntegrationsSubTab, setInternalIntegrationsSubTab] = useState<'ghl' | 'social' | 'google'>('ghl');
+
+  const tab = activeTab ?? internalTab;
+  const setTab = (next: SettingsTab) => {
+    setInternalTab(next);
+    onTabChange?.(next);
+  };
+  const integrationsSubTab = controlledIntegrationsSubTab ?? internalIntegrationsSubTab;
+  const setIntegrationsSubTab = (next: 'ghl' | 'social' | 'google') => {
+    setInternalIntegrationsSubTab(next);
+    onIntegrationsSubTabChange?.(next);
+  };
 
   useEffect(() => {
-    if (initialTab) setTab(initialTab);
-  }, [initialTab]);
+    if (initialTab && !activeTab) setInternalTab(initialTab);
+  }, [initialTab, activeTab]);
 
   const [companyName, setCompanyName] = useState(tenant.name);
   const [industry, setIndustry] = useState(tenant.industry);
@@ -581,31 +602,33 @@ export function SettingsPage({
         </nav>
       </div>
 
-      {/* Header Row: Tabs */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-1 p-1 rounded-lg w-fit" style={{ backgroundColor: 'var(--ar-surface-muted)' }}>
-          {settingsTabs
-            .filter(([, , visible]) => visible)
-            .map(([k, label]) => (
-              <button
-                key={k}
-                onClick={() => setTab(k)}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer transition-colors"
-                style={
-                  tab === k
-                    ? { backgroundColor: 'var(--ar-surface)', color: 'var(--ar-text)' }
-                    : { color: 'var(--ar-text-muted)' }
-                }
-              >
-                {k === 'profile' && <User className="w-3.5 h-3.5" />}
-                {k === 'snippets' && <MessageSquareQuote className="w-3.5 h-3.5" />}
-                {k === 'social' && <Globe className="w-3.5 h-3.5" />}
-                {k === 'integrations' && <Plug className="w-3.5 h-3.5" />}
-                <span>{label}</span>
-              </button>
-            ))}
+      {/* Fallback tab bar only when rendered standalone without dynamic Settings sidebar */}
+      {!onTabChange && (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-1 p-1 rounded-lg w-fit" style={{ backgroundColor: 'var(--ar-surface-muted)' }}>
+            {settingsTabs
+              .filter(([, , visible]) => visible)
+              .map(([k, label]) => (
+                <button
+                  key={k}
+                  onClick={() => setTab(k)}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer transition-colors"
+                  style={
+                    tab === k
+                      ? { backgroundColor: 'var(--ar-surface)', color: 'var(--ar-text)' }
+                      : { color: 'var(--ar-text-muted)' }
+                  }
+                >
+                  {k === 'profile' && <User className="w-3.5 h-3.5" />}
+                  {k === 'snippets' && <MessageSquareQuote className="w-3.5 h-3.5" />}
+                  {k === 'social' && <Globe className="w-3.5 h-3.5" />}
+                  {k === 'integrations' && <Plug className="w-3.5 h-3.5" />}
+                  <span>{label}</span>
+                </button>
+              ))}
+          </div>
         </div>
-      </div>
+      )}
 
       {tab === 'profile' && (
         <MyProfileSettingsPanel
@@ -1651,49 +1674,52 @@ export function SettingsPage({
           tenantId={tenant.id}
           lang={lang}
           onToast={onToast}
+          onOpenSocialWorkspace={onOpenSocialWorkspace}
         />
       )}
 
       {tab === 'integrations' && (
         <div className="space-y-4">
-          <div className="flex flex-wrap items-center gap-1 p-1 rounded-lg w-fit" style={{ backgroundColor: 'var(--ar-surface-muted)' }}>
-            <button
-              type="button"
-              onClick={() => setIntegrationsSubTab('ghl')}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer"
-              style={{
-                backgroundColor: integrationsSubTab === 'ghl' ? 'var(--ar-surface)' : 'transparent',
-                color: integrationsSubTab === 'ghl' ? 'var(--ar-text)' : 'var(--ar-text-secondary)',
-              }}
-            >
-              <Plug className="w-3.5 h-3.5" style={{ color: integrationsSubTab === 'ghl' ? 'var(--ar-primary)' : 'var(--ar-text-muted)' }} />
-              <span>GoHighLevel</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setIntegrationsSubTab('social')}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer"
-              style={{
-                backgroundColor: integrationsSubTab === 'social' ? 'var(--ar-surface)' : 'transparent',
-                color: integrationsSubTab === 'social' ? 'var(--ar-text)' : 'var(--ar-text-secondary)',
-              }}
-            >
-              <Globe className="w-3.5 h-3.5" style={{ color: integrationsSubTab === 'social' ? 'var(--ar-primary)' : 'var(--ar-text-muted)' }} />
-              <span>{isAr ? 'التواصل الاجتماعي' : 'Social Media'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setIntegrationsSubTab('google')}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer"
-              style={{
-                backgroundColor: integrationsSubTab === 'google' ? 'var(--ar-surface)' : 'transparent',
-                color: integrationsSubTab === 'google' ? 'var(--ar-text)' : 'var(--ar-text-secondary)',
-              }}
-            >
-              <Mail className="w-3.5 h-3.5" style={{ color: integrationsSubTab === 'google' ? 'var(--ar-primary)' : 'var(--ar-text-muted)' }} />
-              <span>{isAr ? 'مساحة عمل Google' : 'Google Workspace'}</span>
-            </button>
-          </div>
+          {!onIntegrationsSubTabChange && (
+            <div className="flex flex-wrap items-center gap-1 p-1 rounded-lg w-fit" style={{ backgroundColor: 'var(--ar-surface-muted)' }}>
+              <button
+                type="button"
+                onClick={() => setIntegrationsSubTab('ghl')}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer"
+                style={{
+                  backgroundColor: integrationsSubTab === 'ghl' ? 'var(--ar-surface)' : 'transparent',
+                  color: integrationsSubTab === 'ghl' ? 'var(--ar-text)' : 'var(--ar-text-secondary)',
+                }}
+              >
+                <Plug className="w-3.5 h-3.5" style={{ color: integrationsSubTab === 'ghl' ? 'var(--ar-primary)' : 'var(--ar-text-muted)' }} />
+                <span>GoHighLevel</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setIntegrationsSubTab('social')}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer"
+                style={{
+                  backgroundColor: integrationsSubTab === 'social' ? 'var(--ar-surface)' : 'transparent',
+                  color: integrationsSubTab === 'social' ? 'var(--ar-text)' : 'var(--ar-text-secondary)',
+                }}
+              >
+                <Globe className="w-3.5 h-3.5" style={{ color: integrationsSubTab === 'social' ? 'var(--ar-primary)' : 'var(--ar-text-muted)' }} />
+                <span>{isAr ? 'التواصل الاجتماعي' : 'Social Media'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setIntegrationsSubTab('google')}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer"
+                style={{
+                  backgroundColor: integrationsSubTab === 'google' ? 'var(--ar-surface)' : 'transparent',
+                  color: integrationsSubTab === 'google' ? 'var(--ar-text)' : 'var(--ar-text-secondary)',
+                }}
+              >
+                <Mail className="w-3.5 h-3.5" style={{ color: integrationsSubTab === 'google' ? 'var(--ar-primary)' : 'var(--ar-text-muted)' }} />
+                <span>{isAr ? 'مساحة عمل Google' : 'Google Workspace'}</span>
+              </button>
+            </div>
+          )}
           {integrationsSubTab === 'ghl' ? (
             <GoHighLevelSettingsPanel
               tenantId={tenant.id}
@@ -1706,6 +1732,7 @@ export function SettingsPage({
               tenantId={tenant.id}
               lang={lang}
               onToast={onToast}
+              onOpenSocialWorkspace={onOpenSocialWorkspace}
             />
           ) : (
             <GoogleWorkspaceSettingsPanel

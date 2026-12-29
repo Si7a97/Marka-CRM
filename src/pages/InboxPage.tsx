@@ -305,18 +305,16 @@ export function InboxPage({
     setMode(initialMode);
   }, [initialMode]);
 
-  const privateUnread = useMemo(
-    () => conversations.filter((c) => c.type === 'private').reduce((s, c) => s + c.unreadCount, 0),
-    [conversations]
-  );
-  const groupUnread = useMemo(
-    () => conversations.filter((c) => c.type === 'group').reduce((s, c) => s + c.unreadCount, 0),
-    [conversations]
-  );
+  const isSocialChannel =
+    channelFilter === 'facebook' || channelFilter === 'instagram' || channelFilter === 'tiktok';
 
-  const scoped = useMemo(() => {
-    return conversations.filter((c) => c.type === mode);
-  }, [conversations, mode]);
+  const getConvPlatform = useMemo(() => {
+    return (c: Conversation): CommunicationPlatform => {
+      if (c.type === 'group') return 'whatsapp';
+      const contact = c.contactId ? contactsById.get(c.contactId) : undefined;
+      return c.platform || contact?.primaryPlatform || 'whatsapp';
+    };
+  }, [contactsById]);
 
   const channelCounts = useMemo(() => {
     const counts: Record<CommunicationPlatform, number> = {
@@ -325,22 +323,41 @@ export function InboxPage({
       instagram: 0,
       tiktok: 0,
     };
-    for (const c of scoped) {
-      const contact = c.contactId ? contactsById.get(c.contactId) : undefined;
-      const platform: CommunicationPlatform =
-        c.type === 'group' ? 'whatsapp' : c.platform || contact?.primaryPlatform || 'whatsapp';
+    for (const c of conversations) {
+      const platform = getConvPlatform(c);
       counts[platform] = (counts[platform] || 0) + 1;
     }
     return counts;
-  }, [scoped, contactsById]);
+  }, [conversations, getConvPlatform]);
+
+  const privateUnread = useMemo(
+    () =>
+      conversations
+        .filter((c) => c.type === 'private' && (channelFilter === 'all' || getConvPlatform(c) === 'whatsapp'))
+        .reduce((s, c) => s + c.unreadCount, 0),
+    [conversations, channelFilter, getConvPlatform]
+  );
+  const groupUnread = useMemo(
+    () => conversations.filter((c) => c.type === 'group').reduce((s, c) => s + c.unreadCount, 0),
+    [conversations]
+  );
+
+  const scoped = useMemo(() => {
+    if (isSocialChannel) {
+      return conversations.filter((c) => getConvPlatform(c) === channelFilter);
+    }
+    return conversations.filter((c) => {
+      if (c.type !== mode) return false;
+      if (channelFilter === 'whatsapp') return getConvPlatform(c) === 'whatsapp';
+      return true;
+    });
+  }, [conversations, mode, channelFilter, isSocialChannel, getConvPlatform]);
 
   const filtered = useMemo(() => {
     return scoped.filter((c) => {
       const q = search.trim().toLowerCase();
       const contact = c.contactId ? contactsById.get(c.contactId) : undefined;
-      const platform: CommunicationPlatform =
-        c.type === 'group' ? 'whatsapp' : c.platform || contact?.primaryPlatform || 'whatsapp';
-      if (channelFilter !== 'all' && platform !== channelFilter) return false;
+      const platform = getConvPlatform(c);
       const matchQ =
         !q ||
         c.subject.toLowerCase().includes(q) ||
@@ -355,7 +372,7 @@ export function InboxPage({
       if (filter === 'open') return c.status === 'open';
       return true;
     });
-  }, [scoped, search, filter, channelFilter, contactsById]);
+  }, [scoped, search, filter, contactsById, getConvPlatform]);
 
   useEffect(() => {
     if (initialConversationId) {
@@ -370,7 +387,7 @@ export function InboxPage({
       setSelectedId(scoped[0]?.id || null);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, tenantId, initialConversationId, scoped.length]);
+  }, [mode, channelFilter, tenantId, initialConversationId, scoped.length]);
 
   useEffect(() => {
     if (!selectedId) {
@@ -890,48 +907,89 @@ export function InboxPage({
         style={{ backgroundColor: 'var(--ar-surface)', borderColor: 'var(--ar-border)' }}
       >
         <div className="p-3.5 border-b space-y-2.5" style={{ borderColor: 'var(--ar-border-subtle)' }}>
-          {/* Prominent Private / Groups Switcher */}
-          <div
-            className="grid grid-cols-2 gap-1 p-1 rounded-lg"
-            style={{ backgroundColor: 'var(--ar-surface-muted)' }}
-          >
-            <button
-              type="button"
-              onClick={() => setMode('private')}
-              className="flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer transition-colors"
-              style={
-                mode === 'private'
-                  ? { backgroundColor: 'var(--ar-surface)', color: 'var(--ar-text)' }
-                  : { color: 'var(--ar-text-muted)' }
-              }
-            >
-              <User className="w-3.5 h-3.5 shrink-0" />
-              <span>{isAr ? 'خاص' : 'Private'}</span>
-              {privateUnread > 0 && (
-                <span className="font-mono text-[10px] font-semibold tabular-nums" style={{ color: 'var(--ar-primary-ink)' }}>
-                  ({privateUnread})
-                </span>
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={() => setMode('group')}
-              className="flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer transition-colors"
-              style={
-                mode === 'group'
-                  ? { backgroundColor: 'var(--ar-surface)', color: 'var(--ar-text)' }
-                  : { color: 'var(--ar-text-muted)' }
-              }
-            >
-              <Users className="w-3.5 h-3.5 shrink-0" />
-              <span>{isAr ? 'مجموعات' : 'Groups'}</span>
-              {groupUnread > 0 && (
-                <span className="font-mono text-[10px] font-semibold tabular-nums" style={{ color: 'var(--ar-primary-ink)' }}>
-                  ({groupUnread})
-                </span>
-              )}
-            </button>
+          {/* Prominent 5-Platform Tabs (Always visible) */}
+          <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
+            {(
+              [
+                { id: 'all', label: isAr ? 'كل المنصات' : 'All Platforms', count: conversations.length },
+                { id: 'whatsapp', label: 'WhatsApp', count: channelCounts.whatsapp },
+                { id: 'facebook', label: 'Facebook', count: channelCounts.facebook },
+                { id: 'instagram', label: 'Instagram', count: channelCounts.instagram },
+                { id: 'tiktok', label: 'TikTok', count: channelCounts.tiktok },
+              ] as Array<{ id: 'all' | CommunicationPlatform; label: string; count: number }>
+            ).map((ch) => {
+              const active = channelFilter === ch.id;
+              return (
+                <button
+                  key={ch.id}
+                  type="button"
+                  onClick={() => setChannelFilter(ch.id)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-[11px] font-semibold whitespace-nowrap cursor-pointer border transition-colors shrink-0"
+                  style={
+                    active
+                      ? {
+                          backgroundColor: 'var(--ar-primary-soft)',
+                          borderColor: 'var(--ar-primary)',
+                          color: 'var(--ar-primary-ink)',
+                        }
+                      : {
+                          backgroundColor: 'var(--ar-surface)',
+                          borderColor: 'var(--ar-border-subtle)',
+                          color: 'var(--ar-text-secondary)',
+                        }
+                  }
+                >
+                  <span>{ch.label}</span>
+                  <span className="font-mono text-[10px] tabular-nums opacity-75">{ch.count}</span>
+                </button>
+              );
+            })}
           </div>
+
+          {/* Private / Groups Switcher — ONLY visible for All Platforms and WhatsApp */}
+          {!isSocialChannel && (
+            <div
+              className="grid grid-cols-2 gap-1 p-1 rounded-lg"
+              style={{ backgroundColor: 'var(--ar-surface-muted)' }}
+            >
+              <button
+                type="button"
+                onClick={() => setMode('private')}
+                className="flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer transition-colors"
+                style={
+                  mode === 'private'
+                    ? { backgroundColor: 'var(--ar-surface)', color: 'var(--ar-text)' }
+                    : { color: 'var(--ar-text-muted)' }
+                }
+              >
+                <User className="w-3.5 h-3.5 shrink-0" />
+                <span>{isAr ? 'خاص' : 'Private'}</span>
+                {privateUnread > 0 && (
+                  <span className="font-mono text-[10px] font-semibold tabular-nums" style={{ color: 'var(--ar-primary-ink)' }}>
+                    ({privateUnread})
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setMode('group')}
+                className="flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer transition-colors"
+                style={
+                  mode === 'group'
+                    ? { backgroundColor: 'var(--ar-surface)', color: 'var(--ar-text)' }
+                    : { color: 'var(--ar-text-muted)' }
+                }
+              >
+                <Users className="w-3.5 h-3.5 shrink-0" />
+                <span>{isAr ? 'مجموعات' : 'Groups'}</span>
+                {groupUnread > 0 && (
+                  <span className="font-mono text-[10px] font-semibold tabular-nums" style={{ color: 'var(--ar-primary-ink)' }}>
+                    ({groupUnread})
+                  </span>
+                )}
+              </button>
+            </div>
+          )}
 
           {/* Shared Company WhatsApp Session strip (read-only for all sub-users) */}
           {session && (
@@ -1031,50 +1089,6 @@ export function InboxPage({
             ))}
           </div>
 
-          {/* Channel Filter Strip */}
-          {mode === 'private' && (
-            <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
-              {(
-                [
-                  { id: 'all', label: isAr ? 'الكل' : 'All', count: scoped.length },
-                  { id: 'whatsapp', label: 'WhatsApp', count: channelCounts.whatsapp },
-                  { id: 'facebook', label: 'Facebook', count: channelCounts.facebook },
-                  { id: 'instagram', label: 'Instagram', count: channelCounts.instagram },
-                  ...(channelCounts.tiktok > 0
-                    ? [{ id: 'tiktok' as const, label: 'TikTok', count: channelCounts.tiktok }]
-                    : []),
-                ] as Array<{ id: 'all' | CommunicationPlatform; label: string; count: number }>
-              ).map((ch) => {
-                const active = channelFilter === ch.id;
-                return (
-                  <button
-                    key={ch.id}
-                    type="button"
-                    onClick={() => setChannelFilter(ch.id)}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[10px] font-medium whitespace-nowrap cursor-pointer border transition-colors shrink-0"
-                    style={
-                      active
-                        ? {
-                            backgroundColor: 'var(--ar-primary-soft)',
-                            borderColor: 'var(--ar-primary)',
-                            color: 'var(--ar-primary-ink)',
-                          }
-                        : {
-                            backgroundColor: 'var(--ar-surface)',
-                            borderColor: 'var(--ar-border-subtle)',
-                            color: 'var(--ar-text-muted)',
-                          }
-                    }
-                  >
-                    <span>{ch.label}</span>
-                    {ch.count > 0 && (
-                      <span className="font-mono tabular-nums opacity-75">{ch.count}</span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          )}
         </div>
 
         <div className="flex-1 overflow-y-auto divide-y" style={{ borderColor: 'var(--ar-border-subtle)' }}>

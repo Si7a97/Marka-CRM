@@ -403,6 +403,102 @@ export async function publishFacebookPagePost(
   );
 }
 
+export async function publishFacebookPageVideo(
+  pageId: string,
+  pageAccessToken: string,
+  input: { videoUrl: string; description?: string },
+  fetchFn: typeof fetch = fetch
+): Promise<{ id: string }> {
+  const url = graphUrl(`/${encodeURIComponent(pageId)}/videos`, { access_token: pageAccessToken });
+  return metaFetchJson<{ id: string }>(
+    url,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        file_url: input.videoUrl,
+        ...(input.description ? { description: input.description } : {}),
+      }),
+    },
+    fetchFn
+  );
+}
+
+export async function publishFacebookPageMultiPhoto(
+  pageId: string,
+  pageAccessToken: string,
+  input: { imageUrls: string[]; message?: string },
+  fetchFn: typeof fetch = fetch
+): Promise<{ id: string }> {
+  if (input.imageUrls.length === 0) {
+    throw new Error('At least one image URL is required.');
+  }
+  if (input.imageUrls.length === 1) {
+    return publishFacebookPagePost(
+      pageId,
+      pageAccessToken,
+      { message: input.message, imageUrl: input.imageUrls[0] },
+      fetchFn
+    );
+  }
+  const uploadedIds: string[] = [];
+  for (const imgUrl of input.imageUrls.slice(0, 10)) {
+    const uploadUrl = graphUrl(`/${encodeURIComponent(pageId)}/photos`, { access_token: pageAccessToken });
+    const uploaded = await metaFetchJson<{ id: string }>(
+      uploadUrl,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: imgUrl, published: false }),
+      },
+      fetchFn
+    );
+    uploadedIds.push(uploaded.id);
+  }
+  const feedUrl = graphUrl(`/${encodeURIComponent(pageId)}/feed`, { access_token: pageAccessToken });
+  return metaFetchJson<{ id: string }>(
+    feedUrl,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message: input.message || '',
+        attached_media: uploadedIds.map((media_fbid) => ({ media_fbid })),
+      }),
+    },
+    fetchFn
+  );
+}
+
+export async function updateFacebookPagePost(
+  postId: string,
+  pageAccessToken: string,
+  message: string,
+  fetchFn: typeof fetch = fetch
+): Promise<{ success: boolean }> {
+  const url = graphUrl(`/${encodeURIComponent(postId)}`, { access_token: pageAccessToken });
+  const data = await metaFetchJson<{ success?: boolean }>(
+    url,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message }),
+    },
+    fetchFn
+  );
+  return { success: data.success !== false };
+}
+
+export async function deleteFacebookPagePost(
+  postId: string,
+  pageAccessToken: string,
+  fetchFn: typeof fetch = fetch
+): Promise<{ success: boolean }> {
+  const url = graphUrl(`/${encodeURIComponent(postId)}`, { access_token: pageAccessToken });
+  const data = await metaFetchJson<{ success?: boolean }>(url, { method: 'DELETE' }, fetchFn);
+  return { success: data.success !== false };
+}
+
 export async function listInstagramMedia(
   igAccountId: string,
   pageAccessToken: string,
