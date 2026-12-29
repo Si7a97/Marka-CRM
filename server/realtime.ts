@@ -37,6 +37,33 @@ interface TenantChannel {
 }
 
 const channels = new Map<string, TenantChannel>();
+const lastClientActivityByTenant = new Map<string, number>();
+
+export function touchRealtimeClientActivity(tenantId: string): void {
+  if (!tenantId) return;
+  lastClientActivityByTenant.set(tenantId, Date.now());
+}
+
+export function hasActiveRealtimeClient(tenantId: string, withinMs = 30_000): boolean {
+  if (!tenantId) return false;
+  const channel = channels.get(tenantId);
+  if (channel && channel.subscribers.size > 0) return true;
+  const lastAt = lastClientActivityByTenant.get(tenantId);
+  if (!lastAt) return false;
+  return Date.now() - lastAt <= withinMs;
+}
+
+export function listActiveRealtimeTenants(withinMs = 30_000): string[] {
+  const active = new Set<string>();
+  const now = Date.now();
+  for (const [tid, channel] of channels.entries()) {
+    if (channel.subscribers.size > 0) active.add(tid);
+  }
+  for (const [tid, at] of lastClientActivityByTenant.entries()) {
+    if (now - at <= withinMs) active.add(tid);
+  }
+  return Array.from(active);
+}
 
 function getChannel(tenantId: string): TenantChannel {
   let channel = channels.get(tenantId);
@@ -86,6 +113,7 @@ export function subscribeRealtime(tenantId: string, subscriber: RealtimeSubscrib
     return () => undefined;
   }
   channel.subscribers.add(subscriber);
+  touchRealtimeClientActivity(tenantId);
   return () => {
     channel.subscribers.delete(subscriber);
   };
@@ -133,4 +161,5 @@ export function getRealtimeStats(tenantId?: string): {
 
 export function resetRealtimeForTests(): void {
   channels.clear();
+  lastClientActivityByTenant.clear();
 }

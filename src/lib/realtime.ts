@@ -4,10 +4,9 @@
  * - Exactly one EventSource connection per browser tab (module singleton), so
  *   React StrictMode double-mounts and page switches never create duplicate
  *   subscriptions.
- * - Events are de-duplicated by monotonic `seq`; a reconnect replays the gap
- *   from the server ring buffer via Last-Event-ID.
- * - Falls back to lightweight cursor polling when EventSource is unavailable
- *   or keeps failing (e.g. a proxy that buffers streaming responses).
+ * - Immediately performs a catch-up poll on connect and tab focus/visibility,
+ *   and falls back fast to short-interval polling when EventSource cannot
+ *   authenticate via cookies (e.g. iframe Bearer-only sessions) or is buffered.
  */
 
 import { getAuthToken } from './api.ts';
@@ -27,11 +26,14 @@ const NAMED_EVENTS = ['message.created', 'message.status', 'conversation.updated
 
 let source: EventSource | null = null;
 let pollTimer: ReturnType<typeof setInterval> | null = null;
+let readyWatchdogTimer: ReturnType<typeof setTimeout> | null = null;
+let sseRetryTimer: ReturnType<typeof setTimeout> | null = null;
 let lastSeq = 0;
 let connected = false;
 let activeTenantId: string | null = null;
 let consecutiveErrors = 0;
 let pollingInFlight = false;
+let lifecycleListenersBound = false;
 
 export function subscribeRealtimeEvents(handler: RealtimeHandler): () => void {
   handlers.add(handler);
@@ -78,10 +80,36 @@ function acceptEvent(raw: unknown, allowResync = false): void {
   });
 }
 
+function clearReadyWatchdog(): void {
+  if (readyWatchdogTimer) {
+    clearTimeout(readyWatchdogTimer);
+    readyWatchdogTimer = null;
+  }
+}
+
+function clearSseRetry(): void {
+  if (sseRetryTimer) {
+    clearTimeout(sseRetryTimer);
+    sseRetryTimer = null;
+  }
+}
+
 function stopPolling(): void {
   if (pollTimer) {
     clearInterval(pollTimer);
     pollTimer = null;
+  }
+}
+
+function closeSource(): void {
+  clearReadyWatchdog();
+  if (source) {
+    try {
+      source.close();
+    } catch {
+      // ignore
+    }
+    source = null;
   }
 }
 
@@ -122,12 +150,42 @@ async function pollOnce(): Promise<void> {
   }
 }
 
+function scheduleSseUpgradeRetry(): void {
+  clearSseRetry();
+  if (!activeTenantId || typeof EventSource === 'undefined') return;
+  sseRetryTimer = setTimeout(() => {
+    sseRetryTimer = null;
+    if (!activeTenantId || source) return;
+    startStream();
+  }, 45_000);
+}
+
 function startPolling(): void {
   if (pollTimer) return;
   void pollOnce();
   pollTimer = setInterval(() => {
     void pollOnce();
-  }, 2500);
+  }, 1500);
+  scheduleSseUpgradeRetry();
+}
+
+function bindLifecycleListeners(): void {
+  if (lifecycleListenersBound || typeof window === 'undefined') return;
+  lifecycleListenersBound = true;
+  const triggerCatchup = () => {
+    if (!activeTenantId) return;
+    void pollOnce();
+    if (!source && !pollTimer) {
+      startStream();
+    }
+  };
+  window.addEventListener('focus', triggerCatchup);
+  window.addEventListener('online', triggerCatchup);
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) triggerCatchup();
+    });
+  }
 }
 
 function startStream(): void {
@@ -135,8 +193,21 @@ function startStream(): void {
     startPolling();
     return;
   }
-  const es = new EventSource('/api/v1/realtime/stream', { withCredentials: true });
+  closeSource();
+  const streamUrl = lastSeq > 0 ? `/api/v1/realtime/stream?since=${lastSeq}` : '/api/v1/realtime/stream';
+  const es = new EventSource(streamUrl, { withCredentials: true });
   source = es;
+
+  // If proxy buffering or iframe cookie restriction prevents `ready` within 2.5s,
+  // immediately switch to fast Bearer-authenticated polling instead of stalling.
+  clearReadyWatchdog();
+  readyWatchdogTimer = setTimeout(() => {
+    if (source !== es) return;
+    if (!connected) {
+      closeSource();
+      startPolling();
+    }
+  }, 2500);
 
   for (const type of NAMED_EVENTS) {
     es.addEventListener(type, (event) => {
@@ -147,8 +218,11 @@ function startStream(): void {
         return;
       }
       if (type === 'ready') {
+        clearReadyWatchdog();
+        clearSseRetry();
         connected = true;
         consecutiveErrors = 0;
+        stopPolling();
         const cursor = (data as { cursor?: number } | null)?.cursor;
         if (typeof cursor === 'number' && cursor > lastSeq) lastSeq = cursor;
         return;
@@ -163,6 +237,8 @@ function startStream(): void {
   }
 
   es.onopen = () => {
+    clearReadyWatchdog();
+    clearSseRetry();
     connected = true;
     consecutiveErrors = 0;
     stopPolling();
@@ -171,13 +247,11 @@ function startStream(): void {
   es.onerror = () => {
     connected = false;
     consecutiveErrors += 1;
-    if (consecutiveErrors >= 4) {
-      try {
-        es.close();
-      } catch {
-        // ignore
-      }
-      source = null;
+    // If Bearer token auth is in use (common in iframes where 3P cookies are blocked),
+    // EventSource cannot send Authorization headers — fall back immediately on error 1-2.
+    const maxErrorsBeforeFallback = getAuthToken() ? 2 : 3;
+    if (consecutiveErrors >= maxErrorsBeforeFallback) {
+      closeSource();
       startPolling();
     }
   };
@@ -190,18 +264,14 @@ export function connectRealtime(tenantId: string): void {
   activeTenantId = tenantId;
   lastSeq = 0;
   consecutiveErrors = 0;
+  bindLifecycleListeners();
+  void pollOnce();
   startStream();
 }
 
 export function disconnectRealtime(): void {
-  if (source) {
-    try {
-      source.close();
-    } catch {
-      // ignore
-    }
-    source = null;
-  }
+  closeSource();
+  clearSseRetry();
   stopPolling();
   activeTenantId = null;
   connected = false;

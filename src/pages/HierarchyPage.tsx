@@ -427,8 +427,8 @@ export function HierarchyPage({
                 </h3>
                 <p className="text-xs mt-0.5" style={{ color: 'var(--ar-text-muted)' }}>
                   {isAr
-                    ? 'يديرون الشركات والصلاحيات على مستوى المنصة، بينما يبقى تعديل بيانات الشركات وصفحات السوشيال ميديا مقصوراً على أدمن البزنس.'
-                    : 'Manage platform workspaces and team assignments; business data and social pages stay exclusive to each Business Admin.'}
+                    ? 'يمتلكون نسخة مطابقة لصلاحيات الأونر بالكامل في إدارة المنصة والشركات، باستثناء حذف أو تعديل حساب الأونر الرئيسي.'
+                    : 'Full copy of Owner permissions across the platform and workspaces, except removing or modifying the Root Owner.'}
                 </p>
               </div>
               <button

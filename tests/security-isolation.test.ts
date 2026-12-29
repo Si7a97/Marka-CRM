@@ -2018,10 +2018,10 @@ describe('Feature: Personal User Profile & Account Settings', () => {
       403
     );
 
-    // 3. Equal-role deletion blocked (owner_admin != owner_admin)
+    // 3. Owner Admin has full Owner parity to suspend/delete another Owner Admin (except Root Owner and self)
     assert.equal(
       (await env.req(`/admins/${oa2Res.data.admin.id}`, { method: 'DELETE', token: oa1Token })).status,
-      403
+      200
     );
 
     // 4. Editor cannot delete anyone (403)
@@ -2203,6 +2203,36 @@ describe('Feature: Personal User Profile & Account Settings', () => {
 
     const oaBackups = await env.req('/platform/backups', { token: oaToken });
     assert.equal(oaBackups.status, 200);
+
+    // Owner Admin invited via POST /users/invite with role=Owner gets platformScope='platform', all tenants & exact Owner permissions
+    const inviteOaRes = await env.req('/users/invite', {
+      method: 'POST',
+      token: oaToken,
+      body: { name: 'Invited Owner Admin', email: 'invited-oa@autorebh.test', role: 'Owner' },
+    });
+    assert.equal(inviteOaRes.status, 201);
+    assert.equal(inviteOaRes.data.authAccount.platformScope, 'platform');
+    assert.equal(inviteOaRes.data.authAccount.actorRole, 'owner_admin');
+    assert.equal(inviteOaRes.data.authAccount.role, 'Owner');
+    assert.ok(inviteOaRes.data.authAccount.permissions.includes('platform:hierarchy'));
+    assert.ok(inviteOaRes.data.authAccount.permissions.includes('platform:backups'));
+    assert.ok(inviteOaRes.data.authAccount.permissions.includes('settings:manage'));
+    assert.ok(inviteOaRes.data.authAccount.allowedTenantIds.includes('t_beta'));
+
+    // Promoting an existing tenant Agent to role=Owner via PATCH /users/:id upgrades them to platform owner_admin
+    const promoRes = await env.req(`/users/${edRes.data.user.id}`, {
+      method: 'PATCH',
+      token: oaToken,
+      body: { role: 'Owner' },
+    });
+    assert.equal(promoRes.status, 200);
+    const promoMe = await env.req('/auth/me', { token: edToken });
+    assert.equal(promoMe.status, 200);
+    assert.equal(promoMe.data.user.platformScope, 'platform');
+    assert.equal(promoMe.data.user.actorRole, 'owner_admin');
+    assert.equal(promoMe.data.user.role, 'Owner');
+    assert.ok(promoMe.data.user.permissions.includes('platform:hierarchy'));
+    assert.ok(promoMe.data.user.permissions.includes('platform:backups'));
 
     // Owner Admin CANNOT disable/delete Root Owner or mutate Root Owner locked phone/email
     const rootTeamUser = env.store.users.find(

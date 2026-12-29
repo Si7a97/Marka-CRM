@@ -10,7 +10,7 @@ import {
   type AuthService,
 } from '../auth.ts';
 import { createMediaStorage } from '../mediaStorage.ts';
-import { publishRealtimeEvent } from '../realtime.ts';
+import { hasActiveRealtimeClient, publishRealtimeEvent } from '../realtime.ts';
 import { publishEvent } from '../eventRegistry.ts';
 import { notifyWaitingWorkflowsOfEvent } from '../workflows/graphEngine.ts';
 import type {
@@ -139,6 +139,7 @@ import {
   findSocialAccountsForWebhook,
   getMessageSourcesForConversation,
   isSocialStoreHydrated,
+  listAllSocialAccounts,
   listContactIdentities,
   listContentItems,
   listDueScheduledContentItems,
@@ -3723,6 +3724,8 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       }
     }
 
+    store.conversations.sort((a, b) => new Date(b.lastMessageAt).getTime() - new Date(a.lastMessageAt).getTime());
+
     return {
       duplicate: false,
       dirty,
@@ -3733,8 +3736,26 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     };
   }
 
+  function isOwnProviderId(account: SocialAccountRecord, candidate?: string): boolean {
+    const clean = String(candidate || '').trim();
+    if (!clean) return false;
+    return (
+      account.providerAccountId === clean ||
+      account.providerIdentifiers?.igUserId === clean ||
+      account.providerIdentifiers?.appScopedId === clean ||
+      account.providerIdentifiers?.pageId === clean ||
+      account.providerIdentifiers?.linkedPageId === clean
+    );
+  }
+
+  const inFlightAccountSyncs = new Map<string, Promise<{ conversationsSynced: number; messagesSynced: number }>>();
+  const lastPolledAtByAccount = new Map<string, number>();
+  const syncBackoffByAccount = new Map<string, { untilMs: number; failures: number }>();
+  const lastWebhookAtByAccount = new Map<string, number>();
+
   async function syncAccountConversations(
-    account: SocialAccountRecord
+    account: SocialAccountRecord,
+    options?: { limit?: number }
   ): Promise<{ conversationsSynced: number; messagesSynced: number }> {
     if (
       account.platform === 'tiktok' ||
@@ -3745,6 +3766,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       return { conversationsSynced: 0, messagesSynced: 0 };
     }
 
+    const fetchLimit = Math.min(Math.max(options?.limit ?? 20, 1), 25);
     const token = decryptSocialToken(account.accessTokenEnc);
     let pulled: MetaPulledConversation[] = [];
     const ownIds = [
@@ -3756,12 +3778,12 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     ].filter(Boolean);
 
     if (account.platform === 'facebook') {
-      pulled = await fetchMetaConversations(account.providerAccountId, token, 'facebook', 20, fetchFn, ownIds);
+      pulled = await fetchMetaConversations(account.providerAccountId, token, 'facebook', fetchLimit, fetchFn, ownIds);
     } else if (isInstagramLoginAccount(account)) {
-      pulled = await fetchInstagramLoginConversations(token, ownIds, 20, fetchFn);
+      pulled = await fetchInstagramLoginConversations(token, ownIds, fetchLimit, fetchFn);
     } else {
       const nodeId = account.providerIdentifiers?.linkedPageId || account.providerAccountId;
-      pulled = await fetchMetaConversations(nodeId, token, 'instagram', 20, fetchFn, ownIds);
+      pulled = await fetchMetaConversations(nodeId, token, 'instagram', fetchLimit, fetchFn, ownIds);
     }
 
     const store = storeGetter();
@@ -3824,10 +3846,90 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     return { conversationsSynced, messagesSynced };
   }
 
+  function syncAccountConversationsDeduped(
+    account: SocialAccountRecord,
+    options?: { limit?: number }
+  ): Promise<{ conversationsSynced: number; messagesSynced: number }> {
+    const existing = inFlightAccountSyncs.get(account.id);
+    if (existing) return existing;
+    const job = syncAccountConversations(account, options).finally(() => {
+      inFlightAccountSyncs.delete(account.id);
+    });
+    inFlightAccountSyncs.set(account.id, job);
+    return job;
+  }
+
+  // Automatic background poller for connected Facebook/Instagram accounts so
+  // new messages appear in the inbox automatically even when Meta webhooks are
+  // delayed or unavailable. Disabled during unit tests with injected fetchFn.
+  const enableBackgroundSocialSync =
+    !deps.fetchFn && process.env.NODE_ENV !== 'test' && !process.env.NODE_TEST_CONTEXT;
+  if (enableBackgroundSocialSync) {
+    let bgTickRunning = false;
+    const bgSyncInterval = setInterval(async () => {
+      if (bgTickRunning || !isSocialStoreHydrated()) return;
+      const store = storeGetter();
+      if (!store.tenants || store.tenants.length === 0) return;
+      bgTickRunning = true;
+      try {
+        const accounts = listAllSocialAccounts().filter(
+          (a) =>
+            (a.platform === 'facebook' || a.platform === 'instagram') &&
+            a.enabled !== false &&
+            a.status === 'connected' &&
+            Boolean(a.accessTokenEnc)
+        );
+        const now = Date.now();
+        for (const acc of accounts) {
+          const backoff = syncBackoffByAccount.get(acc.id);
+          if (backoff && now < backoff.untilMs) continue;
+
+          const hasActiveViewer = hasActiveRealtimeClient(acc.tenantId, 30_000);
+          const lastWebhookAt = lastWebhookAtByAccount.get(acc.id) || 0;
+          const recentWebhook = now - lastWebhookAt < 8_000;
+          const minIntervalMs = hasActiveViewer ? (recentWebhook ? 12_000 : 6_000) : 60_000;
+          const lastPolledAt = lastPolledAtByAccount.get(acc.id) || 0;
+          if (now - lastPolledAt < minIntervalMs) continue;
+
+          lastPolledAtByAccount.set(acc.id, now);
+          try {
+            const res = await syncAccountConversationsDeduped(acc, { limit: 10 });
+            syncBackoffByAccount.delete(acc.id);
+            touchSocialAccountSync(acc.id);
+            if (res.messagesSynced > 0) {
+              pushSyncLog({
+                tenantId: acc.tenantId,
+                accountId: acc.id,
+                platform: acc.platform,
+                action: 'auto_sync',
+                status: 'ok',
+                message: `Auto-synced ${res.conversationsSynced} chat(s) & ${res.messagesSynced} message(s).`,
+              });
+            }
+          } catch (err) {
+            const prevFailures = backoff?.failures || 0;
+            const failures = prevFailures + 1;
+            const isAuthExpired = isTokenExpiredError(err);
+            const delayMs = isAuthExpired
+              ? 15 * 60_000
+              : Math.min(30_000 * Math.pow(2, Math.min(failures - 1, 5)), 15 * 60_000);
+            syncBackoffByAccount.set(acc.id, { untilMs: Date.now() + delayMs, failures });
+          }
+        }
+      } finally {
+        bgTickRunning = false;
+      }
+    }, 5_000);
+    if (typeof bgSyncInterval.unref === 'function') {
+      bgSyncInterval.unref();
+    }
+  }
+
   app.post('/api/v1/social/sync-inbox', requireAuth, async (req, res) => {
     if (!hasPermission(req.auth, 'conversations:private_read') && !hasPermission(req.auth, 'settings:view')) {
       return res.status(403).json({ error: 'Forbidden: inbox access required.' });
     }
+    const quick = Boolean((req.body as { quick?: unknown } | undefined)?.quick);
     const tenantId = req.auth!.tenantId;
     const accounts = listSocialAccounts(tenantId).filter(
       (a) =>
@@ -3842,9 +3944,17 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     let messagesSynced = 0;
     const errors: Array<{ accountId: string; accountName: string; platform: string; error: string }> = [];
 
+    const now = Date.now();
     for (const acc of accounts) {
+      const lastPolled = lastPolledAtByAccount.get(acc.id) || 0;
+      if (quick && now - lastPolled < 2_500) {
+        accountsSynced += 1;
+        continue;
+      }
       try {
-        const result = await syncAccountConversations(acc);
+        lastPolledAtByAccount.set(acc.id, Date.now());
+        const result = await syncAccountConversationsDeduped(acc, { limit: quick ? 10 : 20 });
+        syncBackoffByAccount.delete(acc.id);
         accountsSynced += 1;
         conversationsSynced += result.conversationsSynced;
         messagesSynced += result.messagesSynced;
@@ -3959,7 +4069,8 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       markWebhookEventProcessed(dedupeKey);
 
       const secondaryIds = [
-        ev.isEcho ? ev.senderExternalId : ev.recipientExternalId,
+        ev.senderExternalId,
+        ev.recipientExternalId,
       ].filter((v): v is string => Boolean(v && v.trim()));
       const accounts = findSocialAccountsForWebhook(ev.platform, ev.providerAccountId, secondaryIds);
       if (accounts.length === 0) {
@@ -3976,6 +4087,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
 
       for (const account of accounts) {
         const tenantId = account.tenantId;
+        lastWebhookAtByAccount.set(account.id, Date.now());
 
         // Handle delivery & read receipts for outbound messages
         if (ev.kind === 'delivery' || ev.kind === 'read') {
@@ -4025,11 +4137,16 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
           }
         } else if (
           (ev.kind === 'message' || ev.kind === 'postback') &&
-          (ev.isEcho ? ev.recipientExternalId : ev.senderExternalId)
+          (ev.senderExternalId || ev.recipientExternalId)
         ) {
-          const isEcho = Boolean(ev.isEcho);
+          const senderIsOwn = isOwnProviderId(account, ev.senderExternalId);
+          const recipientIsOwn = isOwnProviderId(account, ev.recipientExternalId);
+          const isEcho =
+            Boolean(ev.isEcho) ||
+            (senderIsOwn && Boolean(ev.recipientExternalId) && !recipientIsOwn);
           const rawMid = ev.providerEventId.startsWith('msg:') ? ev.providerEventId.slice(4) : ev.providerEventId;
-          const partnerExt = (isEcho ? ev.recipientExternalId : ev.senderExternalId)!;
+          const partnerExt = (isEcho ? ev.recipientExternalId : ev.senderExternalId) || '';
+          if (!partnerExt) continue;
           const ingestResult = await ingestSocialMessageRecord({
             store,
             account,

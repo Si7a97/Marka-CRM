@@ -164,7 +164,7 @@ export const socialApi = {
       method: 'POST',
     }),
 
-  syncInbox: () =>
+  syncInbox: (opts?: { quick?: boolean }) =>
     socialRequest<{
       ok: boolean;
       accountsSynced: number;
@@ -173,6 +173,7 @@ export const socialApi = {
       errors: Array<{ accountId: string; accountName: string; platform: string; error: string }>;
     }>('/social/sync-inbox', {
       method: 'POST',
+      body: JSON.stringify({ quick: Boolean(opts?.quick) }),
     }),
 
   toggleAccount: (id: string, enabled: boolean) =>

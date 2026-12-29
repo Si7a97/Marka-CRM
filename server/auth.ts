@@ -244,15 +244,12 @@ export function getPermissionsForUser(
   if (
     platformScope === 'platform' &&
     (actorRole === 'owner' || actorRole === 'owner_admin') &&
-    (role === 'Owner' || role === 'Admin')
+    (role === 'Owner' || role === 'Admin' || actorRole === 'owner_admin')
   ) {
+    for (const perm of ROLE_PERMISSIONS.Owner) {
+      base.push(perm);
+    }
     base.push('platform:hierarchy');
-  }
-  if (
-    platformScope === 'platform' &&
-    (actorRole === 'owner' || actorRole === 'owner_admin') &&
-    (role === 'Owner' || role === 'Admin')
-  ) {
     base.push('platform:backups');
   }
   return Array.from(new Set(base));
@@ -575,6 +572,50 @@ export function createAuthService(deps: AuthServiceDeps = {}) {
         ? { locked: true, claimedAt: existingRoot.createdAt, rootOwnerUserId: existingRoot.id }
         : { locked: false };
     }
+
+    // Heal any mis-scoped or promoted Owner Admin accounts so they receive exact platform Owner Admin permissions.
+    const ownerAdminEmails = new Set(
+      (store.accountAdmins || [])
+        .filter((a) => a.scopeType === 'owner' && a.status === 'active')
+        .map((a) => a.email.trim().toLowerCase())
+    );
+    const allTenantIds = (store.tenants || []).map((t) => t.id);
+    const rootId = store.authBootstrap?.rootOwnerUserId;
+    let normalizedOwnerAdmin = false;
+
+    for (const u of store.authUsers) {
+      const isRootOwner =
+        (rootId && u.id === rootId) ||
+        (u.platformScope === 'platform' && u.actorRole === 'owner');
+      if (isRootOwner) continue;
+
+      const emailLower = (u.email || '').trim().toLowerCase();
+      const shouldBeOwnerAdmin =
+        (u.platformScope === 'platform' && u.actorRole === 'owner_admin') ||
+        (u.role === 'Owner' && u.actorRole !== 'owner') ||
+        ownerAdminEmails.has(emailLower);
+
+      if (!shouldBeOwnerAdmin) continue;
+
+      if (
+        u.role !== 'Owner' ||
+        u.actorRole !== 'owner_admin' ||
+        u.platformScope !== 'platform' ||
+        allTenantIds.some((tid) => !u.allowedTenantIds.includes(tid))
+      ) {
+        u.role = 'Owner';
+        u.actorRole = 'owner_admin';
+        u.platformScope = 'platform';
+        u.allowedTenantIds = Array.from(new Set([...(u.allowedTenantIds || []), ...allTenantIds]));
+        u.updatedAt = new Date().toISOString();
+        normalizedOwnerAdmin = true;
+      }
+    }
+
+    if (normalizedOwnerAdmin) {
+      storeSaver();
+    }
+
     return {
       authUsers: store.authUsers,
       authSessions: store.authSessions,

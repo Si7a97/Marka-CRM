@@ -81,6 +81,7 @@ import {
   getRealtimeStats,
   publishRealtimeEvent,
   subscribeRealtime,
+  touchRealtimeClientActivity,
   type RealtimeEvent,
 } from './realtime.ts';
 import { hydrateGhlStore } from './ghl/ghlStore.ts';
@@ -1816,7 +1817,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
           createdAt,
         };
         store.messages.push(msgObj);
-        if (source === 'manual_sync') {
+        if (source === 'manual_sync' || source === 'pair_auto') {
           liveCreatedForRealtime.push({ message: msgObj, conversation: conv });
         }
         const prevCount = msgCountByConv.get(conv.id) || 0;
@@ -2166,7 +2167,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
 
     // Live WhatsApp arrivals are pushed to open chat clients immediately.
     // Bulk history / manual sync batches are large: those emit at most one
-    // summary event per conversation and the client reloads the thread.
+    // summary event per conversation or resync so the client reloads without flooding.
     if (source === 'manual_sync' && liveCreatedForRealtime.length > 0) {
       const isBulk = liveCreatedForRealtime.length > 50;
       const toPublish = isBulk
@@ -2190,6 +2191,36 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
               channel: created.conversation.type === 'group' ? 'whatsapp_group' : 'whatsapp_private',
               origin: created.message.senderType === 'contact' ? 'customer' : 'employee',
             },
+          });
+        } catch {
+          // best-effort
+        }
+      }
+    } else if (source === 'pair_auto' && liveCreatedForRealtime.length > 0) {
+      if (liveCreatedForRealtime.length <= 10) {
+        for (const created of liveCreatedForRealtime) {
+          try {
+            publishRealtimeEvent({
+              tenantId,
+              type: 'message.created',
+              payload: {
+                message: created.message,
+                conversation: created.conversation,
+                conversationType: created.conversation.type,
+                channel: created.conversation.type === 'group' ? 'whatsapp_group' : 'whatsapp_private',
+                origin: created.message.senderType === 'contact' ? 'customer' : 'employee',
+              },
+            });
+          } catch {
+            // best-effort
+          }
+        }
+      } else {
+        try {
+          publishRealtimeEvent({
+            tenantId,
+            type: 'resync',
+            payload: { reason: 'whatsapp_pair_sync', messagesSynced },
           });
         } catch {
           // best-effort
@@ -3567,11 +3598,19 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       if (auth.platformScope !== 'platform') {
         return res.status(409).json({ error: 'An account with this email already exists.' });
       }
-      if (existingAuth.platformScope === 'tenant') {
+      const upgradingToOwnerAdmin =
+        requestedRole === 'Owner' && !authService.isRootOwnerUserId(existingAuth.id);
+      if (upgradingToOwnerAdmin) {
+        existingAuth.platformScope = 'platform';
+        existingAuth.actorRole = 'owner_admin';
+        existingAuth.role = 'Owner';
+        existingAuth.allowedTenantIds = store.tenants.map((t) => t.id);
+        existingAuth.updatedAt = new Date().toISOString();
+      } else if (existingAuth.platformScope === 'tenant') {
         if (!existingAuth.allowedTenantIds.includes(auth.tenantId)) {
           existingAuth.allowedTenantIds = Array.from(new Set([...existingAuth.allowedTenantIds, auth.tenantId]));
         }
-        if ((requestedRole === 'Admin' || requestedRole === 'Owner') && existingAuth.actorRole !== 'business_admin') {
+        if (requestedRole === 'Admin' && existingAuth.actorRole !== 'business_admin') {
           existingAuth.actorRole = 'business_admin';
           existingAuth.role = 'Admin';
         }
@@ -3585,7 +3624,15 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
         email: emailNorm,
         phone: existingAuth.phone,
         role: requestedRole,
-        title: title?.trim() || (requestedRole === 'Owner' ? 'Owner / Business Admin' : requestedRole === 'Admin' ? 'Business Admin' : requestedRole),
+        title:
+          title?.trim() ||
+          (existingAuth.platformScope === 'platform' && existingAuth.actorRole === 'owner'
+            ? 'Owner / Business Admin'
+            : upgradingToOwnerAdmin
+              ? 'Owner Assistant Admin'
+              : requestedRole === 'Admin'
+                ? 'Business Admin'
+                : requestedRole),
         avatarUrl: existingAuth.avatarUrl,
         status: existingAuth.status === 'active' ? 'active' : existingAuth.status === 'disabled' ? 'disabled' : 'invited',
         activeConversations: 0,
@@ -3595,7 +3642,22 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
 
       if (requestedRole === 'Admin' || requestedRole === 'Owner') {
         const { accountAdmins } = ensureHierarchyData();
-        if (
+        if (upgradingToOwnerAdmin) {
+          if (!accountAdmins.some((a) => a.scopeType === 'owner' && a.email.toLowerCase() === emailNorm)) {
+            accountAdmins.unshift({
+              id: `adm_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+              scopeType: 'owner',
+              scopeId: 'owner',
+              name: teamUser.name,
+              email: emailNorm,
+              phone: existingAuth.phone,
+              title: teamUser.title,
+              status: existingAuth.status === 'disabled' ? 'suspended' : 'active',
+              createdByName: auth.name,
+              createdAt: new Date().toISOString(),
+            });
+          }
+        } else if (
           !accountAdmins.some(
             (a) => a.scopeType === 'business' && a.scopeId === auth.tenantId && a.email.toLowerCase() === emailNorm
           )
@@ -3622,13 +3684,23 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       return res.status(201).json({ user: teamUser, authAccount, existingAccountAssigned: true });
     }
 
+    const derivedActorRole =
+      auth.hierarchyRole === 'business_admin'
+        ? 'editor'
+        : requestedRole === 'Owner'
+          ? 'owner_admin'
+          : requestedRole === 'Admin'
+            ? 'business_admin'
+            : 'editor';
+    const isPlatformOwnerAdmin = requestedRole === 'Owner' && derivedActorRole === 'owner_admin';
+
     const teamUser: TeamUser = {
       id: `u_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
       tenantId: auth.tenantId,
       name: name!.trim(),
       email: emailNorm,
       role: requestedRole,
-      title: title?.trim() || requestedRole,
+      title: title?.trim() || (isPlatformOwnerAdmin ? 'Owner Assistant Admin' : requestedRole),
       status: 'active',
       activeConversations: 0,
       avgResponseMinutes: 5,
@@ -3637,14 +3709,6 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     let authAccount: ReturnType<typeof toPublicAuthUser> | undefined;
     if (password) {
       try {
-        const derivedActorRole =
-          auth.hierarchyRole === 'business_admin'
-            ? 'editor'
-            : requestedRole === 'Owner'
-              ? 'owner_admin'
-              : requestedRole === 'Admin'
-                ? 'business_admin'
-                : 'editor';
         const createdAuth = authService.registerAuthUser({
           email: emailNorm,
           name: teamUser.name,
@@ -3652,13 +3716,30 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
           role: requestedRole,
           actorRole: derivedActorRole,
           tenantId: auth.tenantId,
-          allowedTenantIds: [auth.tenantId],
-          platformScope: 'tenant',
+          allowedTenantIds: isPlatformOwnerAdmin ? store.tenants.map((t) => t.id) : [auth.tenantId],
+          platformScope: isPlatformOwnerAdmin ? 'platform' : 'tenant',
           teamUserId: teamUser.id,
         });
-        authAccount = toPublicAuthUser(createdAuth, createdAuth.allowedTenantIds);
+        authAccount = toPublicAuthUser(createdAuth, authService.resolveAllowedTenants(store, createdAuth));
       } catch (err) {
         return res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to create user credentials.' });
+      }
+    }
+
+    if (isPlatformOwnerAdmin) {
+      const { accountAdmins } = ensureHierarchyData();
+      if (!accountAdmins.some((a) => a.scopeType === 'owner' && a.email.toLowerCase() === emailNorm)) {
+        accountAdmins.unshift({
+          id: `adm_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+          scopeType: 'owner',
+          scopeId: 'owner',
+          name: teamUser.name,
+          email: emailNorm,
+          title: teamUser.title,
+          status: 'active',
+          createdByName: auth.name,
+          createdAt: new Date().toISOString(),
+        });
       }
     }
 
@@ -3668,7 +3749,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     res.status(201).json({ user: teamUser, authAccount });
   });
 
-  app.patch('/api/v1/users/:id', requireAuth, requirePermission('users:manage'), (req, res) => {
+  app.patch('/api/v1/users/:id', requireAuth, requirePermission('users:manage'), async (req, res) => {
     const auth = req.auth!;
     const store = storeGetter();
     const target = store.users.find((u) => u.id === req.params.id && u.tenantId === auth.tenantId);
@@ -3728,13 +3809,57 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       }
     }
 
+    const targetEmailLower = target.email.toLowerCase();
     if (linkedAuth && !authService.isRootOwnerUserId(linkedAuth.id)) {
-      if (role) linkedAuth.role = target.role;
+      if (role && ['Owner', 'Admin', 'Manager', 'Agent', 'Viewer'].includes(role)) {
+        linkedAuth.role = target.role;
+        if (target.role === 'Owner') {
+          linkedAuth.actorRole = 'owner_admin';
+          linkedAuth.platformScope = 'platform';
+          linkedAuth.allowedTenantIds = store.tenants.map((t) => t.id);
+          const { accountAdmins } = ensureHierarchyData();
+          if (!accountAdmins.some((a) => a.scopeType === 'owner' && a.email.toLowerCase() === targetEmailLower)) {
+            accountAdmins.unshift({
+              id: `adm_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+              scopeType: 'owner',
+              scopeId: 'owner',
+              name: target.name,
+              email: targetEmailLower,
+              phone: linkedAuth.phone,
+              title: target.title || 'Owner Assistant Admin',
+              status: linkedAuth.status === 'disabled' ? 'suspended' : 'active',
+              createdByName: auth.name,
+              createdAt: new Date().toISOString(),
+            });
+          }
+        } else {
+          linkedAuth.platformScope = 'tenant';
+          linkedAuth.actorRole = target.role === 'Admin' ? 'business_admin' : 'editor';
+          linkedAuth.allowedTenantIds = Array.from(
+            new Set(linkedAuth.allowedTenantIds.length > 0 ? linkedAuth.allowedTenantIds : [auth.tenantId])
+          );
+          if (store.accountAdmins) {
+            store.accountAdmins = store.accountAdmins.filter(
+              (a) => !(a.scopeType === 'owner' && a.email.toLowerCase() === targetEmailLower)
+            );
+          }
+        }
+      }
       if (name?.trim()) linkedAuth.name = target.name;
       if (status === 'disabled') {
         linkedAuth.status = 'disabled';
       } else if (status === 'active' && linkedAuth.status !== 'pending_activation') {
         linkedAuth.status = 'active';
+      }
+      if (status && store.accountAdmins) {
+        for (const a of store.accountAdmins) {
+          if (
+            a.email.toLowerCase() === targetEmailLower &&
+            (a.scopeType === 'owner' || (a.scopeType === 'business' && a.scopeId === auth.tenantId))
+          ) {
+            a.status = status === 'disabled' ? 'suspended' : 'active';
+          }
+        }
       }
       if (password) {
         const pwErr = validatePasswordStrength(password);
@@ -3753,6 +3878,9 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
 
     auditLogger(auth.tenantId, auth.name, `Updated team user ${target.name}`, 'user', target.id);
     storeSaver();
+    if (!deps.getStore && isUsingPostgres()) {
+      await flushStore();
+    }
     res.json({ user: target });
   });
 
@@ -3788,12 +3916,17 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
         return res.status(403).json({ error: 'Only the Root Owner can manage Root Owner business assignments.' });
       }
     } else {
-      const actorRank = getHierarchyRank(auth.hierarchyRole);
-      const targetRank = getTeamUserEffectiveRank(target.role, linkedAuth, false);
-      if (actorRank <= targetRank) {
-        return res.status(403).json({
-          error: 'Forbidden: you can only remove users with a lower role than yours.',
-        });
+      const isOwnerTierActor =
+        auth.platformScope === 'platform' &&
+        (auth.hierarchyRole === 'root_owner' || auth.hierarchyRole === 'owner_admin');
+      if (!isOwnerTierActor) {
+        const actorRank = getHierarchyRank(auth.hierarchyRole);
+        const targetRank = getTeamUserEffectiveRank(target.role, linkedAuth, false);
+        if (actorRank <= targetRank) {
+          return res.status(403).json({
+            error: 'Forbidden: you can only remove users with a lower role than yours.',
+          });
+        }
       }
     }
 
@@ -4478,7 +4611,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
 
     const resolvedRole: RoleName =
       scopeType === 'owner'
-        ? 'Admin'
+        ? 'Owner'
         : wantsOwnerRole
           ? 'Owner'
           : wantsBusinessAdmin
@@ -4522,10 +4655,10 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
           error: 'Only platform administrators can assign existing multi-business accounts.',
         });
       }
-      if (scopeType === 'owner' && existingAuth.platformScope === 'tenant') {
+      if (scopeType === 'owner' && !authService.isRootOwnerUserId(existingAuth.id)) {
         existingAuth.platformScope = 'platform';
         existingAuth.actorRole = 'owner_admin';
-        existingAuth.role = 'Admin';
+        existingAuth.role = 'Owner';
         existingAuth.allowedTenantIds = store.tenants.map((t) => t.id);
         existingAuth.updatedAt = new Date().toISOString();
       } else if (scopeType === 'business') {
@@ -4565,7 +4698,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
           role: resolvedRole,
           actorRole: resolvedActorRole,
           tenantId: scopeType === 'business' ? scopeId : auth.tenantId,
-          allowedTenantIds: scopeType === 'business' ? [scopeId] : auth.allowedTenantIds,
+          allowedTenantIds: scopeType === 'business' ? [scopeId] : store.tenants.map((t) => t.id),
           platformScope: scopeType === 'owner' ? 'platform' : 'tenant',
         });
       } catch (err) {
@@ -4585,7 +4718,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     res.status(201).json({ admin, existingAccountAssigned: Boolean(existingAuth) });
   });
 
-  app.patch('/api/v1/admins/:id', requireAuth, requirePermission('users:manage'), (req, res) => {
+  app.patch('/api/v1/admins/:id', requireAuth, requirePermission('users:manage'), async (req, res) => {
     const auth = req.auth!;
     const store = storeGetter();
     const { accountAdmins } = ensureHierarchyData();
@@ -4604,12 +4737,18 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     if (body.status === 'suspended' && isTargetRootOwner) {
       return res.status(403).json({ error: 'Root Owner account cannot be suspended.' });
     }
-    if (body.status === 'suspended' && linkedAuth && linkedAuth.id !== auth.id && auth.hierarchyRole !== 'root_owner') {
+    const isOwnerTierActor =
+      auth.platformScope === 'platform' &&
+      (auth.hierarchyRole === 'root_owner' || auth.hierarchyRole === 'owner_admin');
+    if (body.status === 'suspended' && linkedAuth && linkedAuth.id !== auth.id && !isOwnerTierActor) {
       const actorRank = getHierarchyRank(auth.hierarchyRole);
       const targetRank = getAccountAdminEffectiveRank(admin.scopeType, linkedAuth, false);
       if (actorRank <= targetRank) {
         return res.status(403).json({ error: 'Forbidden: you can only suspend users with a lower role than yours.' });
       }
+    }
+    if (body.status === 'suspended' && linkedAuth && linkedAuth.id === auth.id) {
+      return res.status(403).json({ error: 'You cannot suspend your own account.' });
     }
     if (body.name?.trim()) admin.name = body.name.trim();
     if (body.title?.trim()) admin.title = body.title.trim();
@@ -4617,11 +4756,17 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     if (body.status === 'active' || body.status === 'suspended') {
       admin.status = body.status;
       syncLinkedAuthUsersStatus(
-        (u) => u.email.toLowerCase() === admin.email.toLowerCase() && u.platformScope === 'tenant' && u.allowedTenantIds.length <= 1,
+        (u) =>
+          u.email.toLowerCase() === admin.email.toLowerCase() &&
+          !authService.isRootOwnerUserId(u.id) &&
+          (admin.scopeType === 'owner' || (u.platformScope === 'tenant' && u.allowedTenantIds.length <= 1)),
         body.status === 'suspended' ? 'disabled' : 'active'
       );
     }
     storeSaver();
+    if (!deps.getStore && isUsingPostgres()) {
+      await flushStore();
+    }
     res.json({ admin });
   });
 
@@ -4658,12 +4803,17 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
         return res.status(403).json({ error: 'Only the Root Owner can remove Root Owner business assignments.' });
       }
     } else {
-      const actorRank = getHierarchyRank(auth.hierarchyRole);
-      const targetRank = getAccountAdminEffectiveRank(target.scopeType, linkedAuth, false);
-      if (actorRank <= targetRank) {
-        return res.status(403).json({
-          error: 'Forbidden: you can only remove users with a lower role than yours.',
-        });
+      const isOwnerTierActor =
+        auth.platformScope === 'platform' &&
+        (auth.hierarchyRole === 'root_owner' || auth.hierarchyRole === 'owner_admin');
+      if (!isOwnerTierActor) {
+        const actorRank = getHierarchyRank(auth.hierarchyRole);
+        const targetRank = getAccountAdminEffectiveRank(target.scopeType, linkedAuth, false);
+        if (actorRank <= targetRank) {
+          return res.status(403).json({
+            error: 'Forbidden: you can only remove users with a lower role than yours.',
+          });
+        }
       }
     }
 
@@ -5854,6 +6004,13 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
   app.get('/api/v1/realtime/stream', requireAuth, (req, res) => {
     const auth = req.auth!;
     const tenantId = auth.tenantId;
+    touchRealtimeClientActivity(tenantId);
+
+    const writeAndFlush = (chunk: string) => {
+      res.write(chunk);
+      const flusher = (res as unknown as { flush?: () => void }).flush;
+      if (typeof flusher === 'function') flusher.call(res);
+    };
 
     res.status(200);
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -5864,6 +6021,13 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       (res as unknown as { flushHeaders: () => void }).flushHeaders();
     }
 
+    // Pad initial stream frame (>2KB) so buffering proxies flush `ready` immediately.
+    try {
+      writeAndFlush(`: init ${' '.repeat(2048)}\n\n`);
+    } catch {
+      // ignore
+    }
+
     let lastSentSeq = 0;
     let closed = false;
 
@@ -5871,7 +6035,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       if (closed) return;
       if (!canReceiveRealtimeEvent(auth, event)) return;
       try {
-        res.write(serializeRealtimeEvent(event));
+        writeAndFlush(serializeRealtimeEvent(event));
         lastSentSeq = event.seq;
       } catch {
         // Connection dropped mid-write; cleanup runs on req close.
@@ -5880,8 +6044,9 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
 
     const heartbeat = setInterval(() => {
       if (closed) return;
+      touchRealtimeClientActivity(tenantId);
       try {
-        res.write(': ping\n\n');
+        writeAndFlush(': ping\n\n');
       } catch {
         // ignore
       }
@@ -5902,7 +6067,9 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       const replay = getRealtimeEventsSince(tenantId, requestedSince);
       if (replay.overflow) {
         try {
-          res.write(`event: resync\ndata: ${JSON.stringify({ cursor: replay.cursor, reason: 'buffer_overflow' })}\n\n`);
+          writeAndFlush(
+            `event: resync\ndata: ${JSON.stringify({ cursor: replay.cursor, tenantId, reason: 'buffer_overflow' })}\n\n`
+          );
         } catch {
           // ignore
         }
@@ -5911,7 +6078,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
           if (event.seq <= lastSentSeq) continue;
           if (!canReceiveRealtimeEvent(auth, event)) continue;
           try {
-            res.write(serializeRealtimeEvent(event));
+            writeAndFlush(serializeRealtimeEvent(event));
             lastSentSeq = event.seq;
           } catch {
             break;
@@ -5921,7 +6088,9 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     }
 
     try {
-      res.write(`event: ready\ndata: ${JSON.stringify({ cursor: lastSentSeq || getRealtimeCursor(tenantId) })}\n\n`);
+      writeAndFlush(
+        `event: ready\ndata: ${JSON.stringify({ cursor: lastSentSeq || getRealtimeCursor(tenantId), tenantId })}\n\n`
+      );
     } catch {
       // ignore
     }
@@ -5930,6 +6099,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
   // Non-streaming fallback (and test hook): returns everything after ?since=.
   app.get('/api/v1/realtime/events', requireAuth, (req, res) => {
     const auth = req.auth!;
+    touchRealtimeClientActivity(auth.tenantId);
     const since = parseRealtimeSince(req.query.since);
     const { events, cursor, overflow } = getRealtimeEventsSince(auth.tenantId, since);
     res.json({
@@ -5940,6 +6110,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
   });
 
   app.get('/api/v1/realtime/ping', requireAuth, (req, res) => {
+    touchRealtimeClientActivity(req.auth!.tenantId);
     res.json({ cursor: getRealtimeCursor(req.auth!.tenantId) });
   });
 

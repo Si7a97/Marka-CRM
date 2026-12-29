@@ -333,8 +333,9 @@ export function TeamManagementPanel({
                   currentUser && u.email.toLowerCase() === currentUser.email.toLowerCase()
                 );
                 const isRootOwner = authAcc?.hierarchyRole === 'root_owner';
+                const mightBeRootOwner = isRootOwner || (!authAcc && u.role === 'Owner');
                 const canManageRow =
-                  canManage && !isSelf && !isRootOwner && canRemoveTeamUser(currentUser, u);
+                  canManage && !isSelf && !mightBeRootOwner && canRemoveTeamUser(currentUser, u, mightBeRootOwner);
                 const effectiveStatus = authAcc?.status || (u.status === 'invited' ? 'pending_activation' : u.status);
                 const latestInv = authAcc?.latestInvitation;
                 const providers = authAcc?.authProviders || [];

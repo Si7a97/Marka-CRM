@@ -466,11 +466,19 @@ export function registerAuthOnboardingRoutes(app: Express, deps: AuthOnboardingD
       }
 
       const nowIso = new Date().toISOString();
-      if (existingAuth.platformScope === 'tenant') {
+      const upgradingToOwnerAdmin =
+        requestedRole === 'Owner' && !authService.isRootOwnerUserId(existingAuth.id);
+      if (upgradingToOwnerAdmin) {
+        existingAuth.platformScope = 'platform';
+        existingAuth.actorRole = 'owner_admin';
+        existingAuth.role = 'Owner';
+        existingAuth.allowedTenantIds = store.tenants.map((t) => t.id);
+        existingAuth.updatedAt = nowIso;
+      } else if (existingAuth.platformScope === 'tenant') {
         if (!existingAuth.allowedTenantIds.includes(auth.tenantId)) {
           existingAuth.allowedTenantIds = Array.from(new Set([...existingAuth.allowedTenantIds, auth.tenantId]));
         }
-        if ((requestedRole === 'Admin' || requestedRole === 'Owner') && existingAuth.actorRole !== 'business_admin') {
+        if (requestedRole === 'Admin' && existingAuth.actorRole !== 'business_admin') {
           existingAuth.actorRole = 'business_admin';
           existingAuth.role = 'Admin';
         }
@@ -488,9 +496,11 @@ export function registerAuthOnboardingRoutes(app: Express, deps: AuthOnboardingD
           (title || '').trim() ||
           (existingAuth.platformScope === 'platform' && existingAuth.actorRole === 'owner'
             ? 'Owner / Business Admin'
-            : requestedRole === 'Admin'
-              ? 'Business Admin'
-              : requestedRole),
+            : upgradingToOwnerAdmin
+              ? 'Owner Assistant Admin'
+              : requestedRole === 'Admin'
+                ? 'Business Admin'
+                : requestedRole),
         avatarUrl: existingAuth.avatarUrl,
         status:
           existingAuth.status === 'active'
@@ -504,7 +514,26 @@ export function registerAuthOnboardingRoutes(app: Express, deps: AuthOnboardingD
 
       if (requestedRole === 'Admin' || requestedRole === 'Owner') {
         if (!Array.isArray(store.accountAdmins)) store.accountAdmins = [];
-        if (
+        if (upgradingToOwnerAdmin) {
+          if (
+            !store.accountAdmins.some(
+              (a) => a.scopeType === 'owner' && a.email.toLowerCase() === emailNorm
+            )
+          ) {
+            store.accountAdmins.unshift({
+              id: `adm_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+              scopeType: 'owner',
+              scopeId: 'owner',
+              name: teamUser.name,
+              email: emailNorm,
+              phone: teamUser.phone,
+              title: teamUser.title || 'Owner Assistant Admin',
+              status: existingAuth.status === 'disabled' ? 'suspended' : 'active',
+              createdByName: auth.name,
+              createdAt: nowIso,
+            });
+          }
+        } else if (
           !store.accountAdmins.some(
             (a) => a.scopeType === 'business' && a.scopeId === auth.tenantId && a.email.toLowerCase() === emailNorm
           )
@@ -543,6 +572,7 @@ export function registerAuthOnboardingRoutes(app: Express, deps: AuthOnboardingD
             .set({
               role: existingAuth.role,
               actorRole: existingAuth.actorRole,
+              platformScope: existingAuth.platformScope,
               allowedTenantIdsJson: existingAuth.allowedTenantIds,
               updatedAt: existingAuth.updatedAt,
             })
@@ -610,6 +640,7 @@ export function registerAuthOnboardingRoutes(app: Express, deps: AuthOnboardingD
             ? 'business_admin'
             : 'editor';
 
+    const isPlatformOwnerAdminInvite = requestedRole === 'Owner' && derivedActorRole === 'owner_admin';
     const tenant = store.tenants.find((t) => t.id === auth.tenantId);
     const nowIso = new Date().toISOString();
 
@@ -620,7 +651,7 @@ export function registerAuthOnboardingRoutes(app: Express, deps: AuthOnboardingD
       email: emailNorm,
       phone: phoneNorm || undefined,
       role: requestedRole,
-      title: (title || '').trim() || requestedRole,
+      title: (title || '').trim() || (isPlatformOwnerAdminInvite ? 'Owner Assistant Admin' : requestedRole),
       status: 'invited',
       activeConversations: 0,
       avgResponseMinutes: 0,
@@ -638,13 +669,31 @@ export function registerAuthOnboardingRoutes(app: Express, deps: AuthOnboardingD
       role: requestedRole,
       actorRole: derivedActorRole,
       tenantId: auth.tenantId,
-      allowedTenantIds: [auth.tenantId],
-      platformScope: 'tenant',
+      allowedTenantIds: isPlatformOwnerAdminInvite ? store.tenants.map((t) => t.id) : [auth.tenantId],
+      platformScope: isPlatformOwnerAdminInvite ? 'platform' : 'tenant',
       teamUserId: teamUser.id,
       status: 'pending_activation',
       createdAt: nowIso,
       updatedAt: nowIso,
     };
+
+    if (isPlatformOwnerAdminInvite) {
+      if (!Array.isArray(store.accountAdmins)) store.accountAdmins = [];
+      if (!store.accountAdmins.some((a) => a.scopeType === 'owner' && a.email.toLowerCase() === emailNorm)) {
+        store.accountAdmins.unshift({
+          id: `adm_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+          scopeType: 'owner',
+          scopeId: 'owner',
+          name: teamUser.name,
+          email: emailNorm,
+          phone: teamUser.phone,
+          title: teamUser.title,
+          status: 'active',
+          createdByName: auth.name,
+          createdAt: nowIso,
+        });
+      }
+    }
 
     try {
       if (usePostgres()) {
@@ -755,11 +804,16 @@ export function registerAuthOnboardingRoutes(app: Express, deps: AuthOnboardingD
       res.status(403).json({ error: 'The Root Owner account is protected from this action.' });
       return null;
     }
-    const actorRank = getHierarchyRank(auth.hierarchyRole);
-    const targetRank = getTeamUserEffectiveRank(teamUser.role, linkedAuth, false);
-    if (actorRank <= targetRank && linkedAuth.id !== auth.id) {
-      res.status(403).json({ error: 'Forbidden: you can only manage users with a lower role than yours.' });
-      return null;
+    const isOwnerTierActor =
+      auth.platformScope === 'platform' &&
+      (auth.hierarchyRole === 'root_owner' || auth.hierarchyRole === 'owner_admin');
+    if (!isOwnerTierActor) {
+      const actorRank = getHierarchyRank(auth.hierarchyRole);
+      const targetRank = getTeamUserEffectiveRank(teamUser.role, linkedAuth, false);
+      if (actorRank <= targetRank && linkedAuth.id !== auth.id) {
+        res.status(403).json({ error: 'Forbidden: you can only manage users with a lower role than yours.' });
+        return null;
+      }
     }
     return { teamUser, linkedAuth };
   }

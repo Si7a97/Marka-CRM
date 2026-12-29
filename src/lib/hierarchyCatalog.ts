@@ -54,19 +54,28 @@ export function getTeamUserDisplayRank(role: RoleName): number {
 
 export function canRemoveTeamUser(
   currentUser: Pick<AuthenticatedContext, 'email' | 'hierarchyRole' | 'permissions'> | null | undefined,
-  target: Pick<TeamUser, 'email' | 'role'>
+  target: Pick<TeamUser, 'email' | 'role'>,
+  isTargetRootOwner = false
 ): boolean {
-  if (!currentUser) return false;
+  if (!currentUser || isTargetRootOwner) return false;
   if (!currentUser.permissions.includes('users:manage')) return false;
   if (target.email.toLowerCase() === currentUser.email.toLowerCase()) return false;
+  if (currentUser.hierarchyRole === 'root_owner' || currentUser.hierarchyRole === 'owner_admin') {
+    return true;
+  }
   return resolveActorHierarchyRank(currentUser.hierarchyRole) > getTeamUserDisplayRank(target.role);
 }
 
 export function canRemoveAccountAdmin(
   activeActor: Pick<ActiveActor, 'email' | 'role'>,
-  target: Pick<AccountAdmin, 'email' | 'scopeType'>
+  target: Pick<AccountAdmin, 'email' | 'scopeType'>,
+  isTargetRootOwner = false
 ): boolean {
+  if (isTargetRootOwner) return false;
   if (target.email.toLowerCase() === activeActor.email.toLowerCase()) return false;
+  if (activeActor.role === 'owner' || activeActor.role === 'owner_admin') {
+    return true;
+  }
   const actorRank = resolveActorHierarchyRank(activeActor.role);
   const targetRank =
     target.scopeType === 'owner'
