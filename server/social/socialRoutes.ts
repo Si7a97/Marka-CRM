@@ -89,7 +89,7 @@ import {
   fetchGrantedMetaPermissions,
   fetchMetaSenderProfile,
   formatMetaMessagingError,
-  getMetaInsights,
+  getMetaInsightsWithFallback,
   listFacebookPagePosts,
   listInstagramMedia,
   listMetaComments,
@@ -3071,8 +3071,12 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         const result = await getInstagramLoginInsights(account.providerAccountId, token, fetchFn);
         return res.json({ platform: 'instagram', metrics: result.metrics, note: result.note });
       }
-      const metrics = await getMetaInsights(account.providerAccountId, token, account.platform, fetchFn);
-      return res.json({ platform: account.platform, metrics });
+      const result = await getMetaInsightsWithFallback(account.providerAccountId, token, account.platform, fetchFn);
+      return res.json({
+        platform: account.platform,
+        metrics: result.metrics,
+        ...(result.note ? { note: result.note } : {}),
+      });
     } catch (err) {
       if (isMetaPermissionError(err)) {
         const requiredScope = isInstagramLoginAccount(account)

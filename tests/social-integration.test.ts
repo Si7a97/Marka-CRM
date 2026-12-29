@@ -9,6 +9,10 @@ import {
   resetSocialOAuthStatesForTests,
 } from '../server/social/socialOAuth.ts';
 import {
+  FACEBOOK_PAGE_INSIGHT_METRICS,
+  getMetaInsightsWithFallback,
+  INSTAGRAM_GRAPH_INSIGHT_METRICS,
+  MetaApiError,
   parseMetaWebhookPayload,
   verifyMetaWebhookSignature,
 } from '../server/social/metaAdapter.ts';
@@ -410,5 +414,131 @@ describe('Social Media Integration (Security, Webhooks, Identities & Manual Merg
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it('uses supported Facebook Page insights metrics and never sends deprecated metric names', async () => {
+    const requestedUrls: string[] = [];
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      return new Response(
+        JSON.stringify({
+          data: [
+            { name: 'page_total_media_view_unique', title: 'Unique Media Views', period: 'day', values: [{ value: 142 }] },
+            { name: 'page_media_view', title: 'Media Views', period: 'day', values: [{ value: 380 }] },
+            { name: 'page_post_engagements', title: 'Post Engagements', period: 'day', values: [{ value: 27 }] },
+            { name: 'page_follows', title: 'Page Followers', period: 'day', values: [{ value: 910 }] },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    const result = await getMetaInsightsWithFallback('12345', 'fake_token', 'facebook', mockFetch);
+    assert.equal(requestedUrls.length, 1);
+    const parsed = new URL(requestedUrls[0]);
+    const requestedMetrics = parsed.searchParams.get('metric') || '';
+    assert.equal(requestedMetrics, FACEBOOK_PAGE_INSIGHT_METRICS.map((m) => m.name).join(','));
+    assert.ok(!requestedMetrics.includes('page_impressions_unique'));
+    assert.ok(!requestedMetrics.includes('page_fans'));
+    assert.equal(parsed.searchParams.get('period'), 'day');
+    assert.equal(result.unsupportedMetrics.length, 0);
+    assert.equal(result.metrics.length, 4);
+    assert.equal(result.metrics[0].value, 142);
+    assert.equal(result.metrics[3].value, 910);
+  });
+
+  it('retries individually on (#100) invalid metric error and returns supported metrics with note', async () => {
+    const mockFetch: typeof fetch = async (input) => {
+      const parsed = new URL(String(input));
+      const metric = parsed.searchParams.get('metric') || '';
+      if (metric.includes(',')) {
+        return new Response(
+          JSON.stringify({ error: { message: '(#100) The value must be a valid insights metric', code: 100 } }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (metric === 'page_total_media_view_unique') {
+        return new Response(
+          JSON.stringify({ error: { message: '(#100) The value must be a valid insights metric', code: 100 } }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({ data: [{ name: metric, period: 'day', values: [{ value: 55 }] }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    const result = await getMetaInsightsWithFallback('12345', 'fake_token', 'facebook', mockFetch);
+    assert.deepEqual(result.unsupportedMetrics, ['page_total_media_view_unique']);
+    assert.equal(result.metrics.length, 3);
+    assert.ok(result.metrics.every((m) => m.value === 55));
+    assert.ok(result.note?.includes('page_total_media_view_unique'));
+  });
+
+  it('falls back to real Facebook Page followers_count/fan_count when all insights metrics return #100', async () => {
+    const mockFetch: typeof fetch = async (input) => {
+      const parsed = new URL(String(input));
+      if (parsed.pathname.endsWith('/insights')) {
+        return new Response(
+          JSON.stringify({ error: { message: '(#100) The value must be a valid insights metric', code: 100 } }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({ followers_count: 1204, fan_count: 980 }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    const result = await getMetaInsightsWithFallback('12345', 'fake_token', 'facebook', mockFetch);
+    assert.equal(result.unsupportedMetrics.length, FACEBOOK_PAGE_INSIGHT_METRICS.length);
+    assert.deepEqual(
+      result.metrics.map((m) => ({ name: m.name, value: m.value })),
+      [
+        { name: 'followers_count', value: 1204 },
+        { name: 'fan_count', value: 980 },
+      ]
+    );
+    assert.ok(result.note?.includes('live Page totals'));
+  });
+
+  it('does not swallow Meta permission errors on insights', async () => {
+    const mockFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({ error: { message: '(#200) Requires read_insights permission', code: 200 } }),
+        { status: 403, headers: { 'Content-Type': 'application/json' } }
+      );
+
+    await assert.rejects(
+      () => getMetaInsightsWithFallback('12345', 'fake_token', 'facebook', mockFetch),
+      (err: unknown) => err instanceof MetaApiError && err.code === 200
+    );
+  });
+
+  it('uses modern Instagram Graph insights metrics without deprecated impressions/profile_views', async () => {
+    let seenUrl = '';
+    const mockFetch: typeof fetch = async (input) => {
+      seenUrl = String(input);
+      return new Response(
+        JSON.stringify({
+          data: [
+            { name: 'reach', title: 'Reach', period: 'day', total_value: { value: 412 } },
+            { name: 'views', title: 'Views', period: 'day', total_value: { value: 789 } },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    const result = await getMetaInsightsWithFallback('ig_999', 'fake_token', 'instagram', mockFetch);
+    const parsed = new URL(seenUrl);
+    assert.equal(parsed.searchParams.get('metric'), INSTAGRAM_GRAPH_INSIGHT_METRICS.map((m) => m.name).join(','));
+    assert.equal(parsed.searchParams.get('metric_type'), 'total_value');
+    assert.ok(!(parsed.searchParams.get('metric') || '').includes('impressions'));
+    assert.ok(!(parsed.searchParams.get('metric') || '').includes('profile_views'));
+    assert.equal(result.metrics[0].value, 412);
+    assert.equal(result.metrics[1].value, 789);
   });
 });

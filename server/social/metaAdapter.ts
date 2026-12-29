@@ -659,46 +659,244 @@ export interface SocialInsightMetric {
   value: number | string | null;
 }
 
+export interface SocialInsightsResult {
+  metrics: SocialInsightMetric[];
+  unsupportedMetrics: string[];
+  note?: string;
+}
+
+interface InsightMetricDef {
+  name: string;
+  title: string;
+  period: string;
+  metricType?: 'total_value';
+}
+
+// Supported Facebook Page Insights metrics for Meta Graph API v23.0+.
+// Deprecated metrics (page_impressions_unique, page_impressions, page_fans,
+// page_engaged_users) trigger "(#100) The value must be a valid insights metric"
+// globally and fail the entire batch request.
+export const FACEBOOK_PAGE_INSIGHT_METRICS: ReadonlyArray<InsightMetricDef> = [
+  { name: 'page_total_media_view_unique', title: 'Unique Media Views', period: 'day' },
+  { name: 'page_media_view', title: 'Media Views', period: 'day' },
+  { name: 'page_post_engagements', title: 'Post Engagements', period: 'day' },
+  { name: 'page_follows', title: 'Page Followers', period: 'day' },
+];
+
+// Supported Instagram Graph API metrics for v22.0+/v23.0+ (replaces deprecated
+// impressions and profile_views metrics).
+export const INSTAGRAM_GRAPH_INSIGHT_METRICS: ReadonlyArray<InsightMetricDef> = [
+  { name: 'reach', title: 'Reach', period: 'day', metricType: 'total_value' },
+  { name: 'views', title: 'Views', period: 'day', metricType: 'total_value' },
+  { name: 'accounts_engaged', title: 'Accounts Engaged', period: 'day', metricType: 'total_value' },
+  { name: 'profile_links_taps', title: 'Profile Link Taps', period: 'day', metricType: 'total_value' },
+];
+
+interface MetaInsightsApiResponse {
+  data?: Array<{
+    name: string;
+    title?: string;
+    period?: string;
+    total_value?: { value?: number | string | Record<string, unknown> };
+    values?: Array<{ value?: number | string | Record<string, unknown> }>;
+  }>;
+}
+
+function isInvalidInsightMetricError(err: unknown): boolean {
+  if (!(err instanceof MetaApiError)) return false;
+  return (
+    err.code === 100 &&
+    /valid insights metric|unsupported metric|deprecated|does not exist|not supported|invalid metric|\bmetric\b/i.test(
+      err.message
+    )
+  );
+}
+
+function isMetaInsightsPermissionError(err: unknown): boolean {
+  if (!(err instanceof MetaApiError)) return false;
+  return (
+    err.code === 10 ||
+    err.code === 200 ||
+    err.code === 230 ||
+    err.status === 403 ||
+    /permission|requires|not authorized|capability/i.test(err.message)
+  );
+}
+
+function normalizeInsightValue(raw: unknown): number | string | null {
+  if (typeof raw === 'number' || typeof raw === 'string') return raw;
+  if (raw && typeof raw === 'object') return JSON.stringify(raw);
+  return null;
+}
+
+function normalizeInsightRows(
+  rows: MetaInsightsApiResponse['data'],
+  defs: ReadonlyArray<InsightMetricDef>,
+  fallbackPeriod: string
+): SocialInsightMetric[] {
+  const titleByName = new Map(defs.map((d) => [d.name, d.title]));
+  return (rows || []).map((m) => {
+    const latest =
+      m.total_value?.value !== undefined
+        ? m.total_value.value
+        : m.values?.[m.values.length - 1]?.value;
+    return {
+      name: m.name,
+      title: m.title || titleByName.get(m.name) || m.name.replace(/_/g, ' '),
+      period: m.period || fallbackPeriod,
+      value: normalizeInsightValue(latest),
+    };
+  });
+}
+
+async function fetchFacebookPageCountersFallback(
+  pageId: string,
+  pageAccessToken: string,
+  fetchFn: typeof fetch
+): Promise<SocialInsightMetric[]> {
+  try {
+    const url = graphUrl(`/${encodeURIComponent(pageId)}`, {
+      fields: 'followers_count,fan_count',
+      access_token: pageAccessToken,
+    });
+    const profile = await metaFetchJson<{
+      followers_count?: number;
+      fan_count?: number;
+    }>(url, { method: 'GET' }, fetchFn);
+
+    const metrics: SocialInsightMetric[] = [];
+    if (typeof profile.followers_count === 'number') {
+      metrics.push({
+        name: 'followers_count',
+        title: 'Followers',
+        period: 'lifetime',
+        value: profile.followers_count,
+      });
+    }
+    if (typeof profile.fan_count === 'number') {
+      metrics.push({
+        name: 'fan_count',
+        title: 'Page Likes',
+        period: 'lifetime',
+        value: profile.fan_count,
+      });
+    }
+    return metrics;
+  } catch {
+    return [];
+  }
+}
+
+export async function getMetaInsightsWithFallback(
+  nodeId: string,
+  pageAccessToken: string,
+  platform: 'facebook' | 'instagram',
+  fetchFn: typeof fetch = fetch
+): Promise<SocialInsightsResult> {
+  const defs =
+    platform === 'facebook'
+      ? FACEBOOK_PAGE_INSIGHT_METRICS
+      : INSTAGRAM_GRAPH_INSIGHT_METRICS;
+  const period = defs[0]?.period || 'day';
+  const metricType = defs.every((d) => d.metricType === 'total_value') ? 'total_value' : undefined;
+
+  // Attempt single batch request first using current valid metrics.
+  try {
+    const url = graphUrl(`/${encodeURIComponent(nodeId)}/insights`, {
+      metric: defs.map((d) => d.name).join(','),
+      period,
+      ...(metricType ? { metric_type: metricType } : {}),
+      access_token: pageAccessToken,
+    });
+    const data = await metaFetchJson<MetaInsightsApiResponse>(url, { method: 'GET' }, fetchFn);
+    return {
+      metrics: normalizeInsightRows(data.data, defs, period),
+      unsupportedMetrics: [],
+    };
+  } catch (batchErr) {
+    if (!isInvalidInsightMetricError(batchErr)) {
+      throw batchErr;
+    }
+
+    // Retry each metric individually so unsupported metrics never fail the whole refresh.
+    const collected: SocialInsightMetric[] = [];
+    const unsupportedMetrics: string[] = [];
+    let firstPermErr: MetaApiError | null = null;
+    let firstOtherErr: unknown = null;
+
+    for (const def of defs) {
+      try {
+        const url = graphUrl(`/${encodeURIComponent(nodeId)}/insights`, {
+          metric: def.name,
+          period: def.period,
+          ...(def.metricType ? { metric_type: def.metricType } : {}),
+          access_token: pageAccessToken,
+        });
+        const single = await metaFetchJson<MetaInsightsApiResponse>(url, { method: 'GET' }, fetchFn);
+        const rows = normalizeInsightRows(single.data, [def], def.period);
+        collected.push(...rows);
+      } catch (singleErr) {
+        if (isInvalidInsightMetricError(singleErr)) {
+          unsupportedMetrics.push(def.name);
+        } else if (isMetaInsightsPermissionError(singleErr)) {
+          if (!firstPermErr && singleErr instanceof MetaApiError) firstPermErr = singleErr;
+        } else if (!firstOtherErr) {
+          firstOtherErr = singleErr;
+        }
+      }
+    }
+
+    if (collected.length > 0) {
+      return {
+        metrics: collected,
+        unsupportedMetrics,
+        note:
+          unsupportedMetrics.length > 0
+            ? `Some metrics are not supported by this Meta Page/API version and were skipped: ${unsupportedMetrics.join(', ')}.`
+            : undefined,
+      };
+    }
+
+    if (firstPermErr) {
+      throw firstPermErr;
+    }
+
+    // If all insights metrics were rejected as unsupported for a Facebook Page,
+    // fall back to real Page node counters (never fabricated values).
+    if (platform === 'facebook' && unsupportedMetrics.length > 0) {
+      const counters = await fetchFacebookPageCountersFallback(nodeId, pageAccessToken, fetchFn);
+      if (counters.length > 0) {
+        return {
+          metrics: counters,
+          unsupportedMetrics,
+          note: `Page Insights metrics unavailable for this API version (${unsupportedMetrics.join(', ')}). Showing live Page totals.`,
+        };
+      }
+    }
+
+    if (firstOtherErr) {
+      throw firstOtherErr;
+    }
+
+    return {
+      metrics: [],
+      unsupportedMetrics,
+      note:
+        unsupportedMetrics.length > 0
+          ? `No supported insights metrics were returned by Meta (skipped: ${unsupportedMetrics.join(', ')}).`
+          : undefined,
+    };
+  }
+}
+
 export async function getMetaInsights(
   nodeId: string,
   pageAccessToken: string,
   platform: 'facebook' | 'instagram',
   fetchFn: typeof fetch = fetch
 ): Promise<SocialInsightMetric[]> {
-  const metric =
-    platform === 'facebook'
-      ? 'page_impressions_unique,page_post_engagements,page_fans'
-      : 'impressions,reach,profile_views';
-  const period = platform === 'facebook' ? 'day' : 'day';
-  const url = graphUrl(`/${encodeURIComponent(nodeId)}/insights`, {
-    metric,
-    period,
-    access_token: pageAccessToken,
-  });
-  const data = await metaFetchJson<{
-    data?: Array<{
-      name: string;
-      title?: string;
-      period?: string;
-      values?: Array<{ value?: number | string | Record<string, unknown> }>;
-    }>;
-  }>(url, { method: 'GET' }, fetchFn);
-
-  return (data.data || []).map((m) => {
-    const latest = m.values?.[m.values.length - 1]?.value;
-    const normalized =
-      typeof latest === 'number' || typeof latest === 'string'
-        ? latest
-        : latest && typeof latest === 'object'
-          ? JSON.stringify(latest)
-          : null;
-    return {
-      name: m.name,
-      title: m.title,
-      period: m.period,
-      value: normalized,
-    };
-  });
+  const result = await getMetaInsightsWithFallback(nodeId, pageAccessToken, platform, fetchFn);
+  return result.metrics;
 }
 
 // ==================== WEBHOOK SIGNATURE & PARSING ====================
