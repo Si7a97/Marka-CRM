@@ -5,6 +5,7 @@ import path from 'node:path';
 import {
   addAuditLog,
   flushStore,
+  getLastPersistError,
   getPersistenceDiagnostics,
   getStore,
   getStoreInitError,
@@ -3917,8 +3918,13 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
         targetId
       );
       storeSaver();
-      if (usePg) {
+      if (!deps.getStore) {
         await flushStore();
+        await flushSocialStore();
+        const persistErr = getLastPersistError();
+        if (persistErr) {
+          return res.status(500).json({ error: `Failed to persist business deletion: ${persistErr}` });
+        }
       }
 
       return res.json({
@@ -3937,107 +3943,119 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     }
   });
 
-  app.post('/api/v1/tenants', requireAuth, requirePermission('settings:manage'), (req, res) => {
-    const auth = req.auth!;
-    if (auth.platformScope !== 'platform') {
-      return res.status(403).json({ error: 'Only the platform Owner or Owner Admin can create new company workspaces.' });
-    }
-    const store = storeGetter();
-    ensureHierarchyData();
+  app.post('/api/v1/tenants', requireAuth, requirePermission('settings:manage'), async (req, res) => {
+    try {
+      const auth = req.auth!;
+      if (auth.platformScope !== 'platform') {
+        return res.status(403).json({ error: 'Only the platform Owner or Owner Admin can create new company workspaces.' });
+      }
+      const store = storeGetter();
+      ensureHierarchyData();
 
-    const {
-      name,
-      industry,
-      plan,
-      currency,
-      logoUrl,
-      description,
-      contactEmail,
-      contactPhone,
-      website,
-      address,
-      aiActionLimit,
-    } = req.body as Partial<Tenant>;
-    if (!name?.trim()) {
-      return res.status(400).json({ error: 'Company name is required.' });
-    }
-    if (!isValidLogoUrl(logoUrl)) {
-      return res.status(400).json({ error: 'Invalid logo URL. Use https://, http://, or a PNG/JPG/WebP image upload.' });
-    }
+      const {
+        name,
+        industry,
+        plan,
+        currency,
+        logoUrl,
+        description,
+        contactEmail,
+        contactPhone,
+        website,
+        address,
+        aiActionLimit,
+      } = req.body as Partial<Tenant>;
+      if (!name?.trim()) {
+        return res.status(400).json({ error: 'Company name is required.' });
+      }
+      if (!isValidLogoUrl(logoUrl)) {
+        return res.status(400).json({ error: 'Invalid logo URL. Use https://, http://, or a PNG/JPG/WebP image upload.' });
+      }
 
-    const id = `t_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
-    const slug =
-      name
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, '-')
-        .replace(/^-|-$/g, '') || id;
-    const resolvedPlan = plan || 'Starter Plan';
-    const tenant: Tenant = {
-      id,
-      name: name.trim(),
-      slug,
-      industry: industry?.trim() || 'General Business',
-      status: 'active',
-      plan: resolvedPlan,
-      aiActionLimit: getPlanActionLimit(resolvedPlan, aiActionLimit),
-      timezone: 'Africa/Cairo',
-      currency: currency || 'USD',
-      logoUrl: logoUrl?.trim() || undefined,
-      description: description?.trim() || undefined,
-      contactEmail: contactEmail?.trim() || undefined,
-      contactPhone: contactPhone?.trim() || undefined,
-      website: website?.trim() || undefined,
-      address: address?.trim() || undefined,
-      createdAt: new Date().toISOString(),
-    };
-    store.tenants.push(tenant);
-    store.sessions.push({
-      id: `wa_${id}`,
-      tenantId: id,
-      phoneNumber: 'Not linked yet',
-      displayName: `${tenant.name} WhatsApp`,
-      status: 'Disconnected',
-      library: 'Baileys',
-      workerId: `worker-${id}-01`,
-      credentialsEncrypted: isEncryptionKeyConfigured(deps.encryptionKeyOverride),
-      credentialEncryptionStatus: isEncryptionKeyConfigured(deps.encryptionKeyOverride) ? 'encrypted' : 'key_missing',
-      lastSeenAt: new Date().toISOString(),
-      messagesToday: 0,
-      reconnectAttempts: 0,
-    });
-    store.pipelines.push({
-      id: `pipe_${id}`,
-      tenantId: id,
-      name: 'Primary Sales Pipeline',
-      stages: [
-        { id: `st_${id}_new`, name: 'New Lead', position: 0, probability: 15 },
-        { id: `st_${id}_qual`, name: 'Qualified', position: 1, probability: 50 },
-        { id: `st_${id}_prop`, name: 'Proposal Sent', position: 2, probability: 75 },
-        { id: `st_${id}_won`, name: 'Won', position: 3, probability: 100 },
-      ],
-    });
-    store.aiAgents.push({
-      id: `ag_${id}`,
-      tenantId: id,
-      name: `${tenant.name} Assistant`,
-      description: 'Default lead qualification and FAQ support agent.',
-      provider: 'Google Gemini',
-      model: 'gemini-helium',
-      systemPrompt: `You are a helpful sales and support assistant for ${tenant.name}. Reply in the customer's language.`,
-      responseLanguage: 'Auto (Match Customer)',
-      confidenceThreshold: 0.78,
-      handoffRules: 'Escalate unknown questions or complaints to a human team member.',
-      groupPolicy: 'mention_only',
-      allowedActions: ['Detect Intent', 'Suggest Reply', 'Create Handoff'],
-      operatingSchedule: '24/7',
-      status: 'active',
-      totalRuns: 0,
-      resolutionRate: 0,
-      handoffs: 0,
-    });
-    auditLogger(id, auth.name, `Created tenant ${tenant.name}`, 'tenant', id);
-    storeSaver();
-    res.status(201).json({ tenant: serializeTenantForStore(store, tenant, auth) });
+      const id = `t_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
+      const slug =
+        name
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-|-$/g, '') || id;
+      const resolvedPlan = plan || 'Starter Plan';
+      const tenant: Tenant = {
+        id,
+        name: name.trim(),
+        slug,
+        industry: industry?.trim() || 'General Business',
+        status: 'active',
+        plan: resolvedPlan,
+        aiActionLimit: getPlanActionLimit(resolvedPlan, aiActionLimit),
+        timezone: 'Africa/Cairo',
+        currency: currency || 'USD',
+        logoUrl: logoUrl?.trim() || undefined,
+        description: description?.trim() || undefined,
+        contactEmail: contactEmail?.trim() || undefined,
+        contactPhone: contactPhone?.trim() || undefined,
+        website: website?.trim() || undefined,
+        address: address?.trim() || undefined,
+        createdAt: new Date().toISOString(),
+      };
+      store.tenants.push(tenant);
+      store.sessions.push({
+        id: `wa_${id}`,
+        tenantId: id,
+        phoneNumber: 'Not linked yet',
+        displayName: `${tenant.name} WhatsApp`,
+        status: 'Disconnected',
+        library: 'Baileys',
+        workerId: `worker-${id}-01`,
+        credentialsEncrypted: isEncryptionKeyConfigured(deps.encryptionKeyOverride),
+        credentialEncryptionStatus: isEncryptionKeyConfigured(deps.encryptionKeyOverride) ? 'encrypted' : 'key_missing',
+        lastSeenAt: new Date().toISOString(),
+        messagesToday: 0,
+        reconnectAttempts: 0,
+      });
+      store.pipelines.push({
+        id: `pipe_${id}`,
+        tenantId: id,
+        name: 'Primary Sales Pipeline',
+        stages: [
+          { id: `st_${id}_new`, name: 'New Lead', position: 0, probability: 15 },
+          { id: `st_${id}_qual`, name: 'Qualified', position: 1, probability: 50 },
+          { id: `st_${id}_prop`, name: 'Proposal Sent', position: 2, probability: 75 },
+          { id: `st_${id}_won`, name: 'Won', position: 3, probability: 100 },
+        ],
+      });
+      store.aiAgents.push({
+        id: `ag_${id}`,
+        tenantId: id,
+        name: `${tenant.name} Assistant`,
+        description: 'Default lead qualification and FAQ support agent.',
+        provider: 'Google Gemini',
+        model: 'gemini-helium',
+        systemPrompt: `You are a helpful sales and support assistant for ${tenant.name}. Reply in the customer's language.`,
+        responseLanguage: 'Auto (Match Customer)',
+        confidenceThreshold: 0.78,
+        handoffRules: 'Escalate unknown questions or complaints to a human team member.',
+        groupPolicy: 'mention_only',
+        allowedActions: ['Detect Intent', 'Suggest Reply', 'Create Handoff'],
+        operatingSchedule: '24/7',
+        status: 'active',
+        totalRuns: 0,
+        resolutionRate: 0,
+        handoffs: 0,
+      });
+      auditLogger(id, auth.name, `Created tenant ${tenant.name}`, 'tenant', id);
+      storeSaver();
+      if (!deps.getStore) {
+        await flushStore();
+        const persistErr = getLastPersistError();
+        if (persistErr) {
+          return res.status(500).json({ error: `Failed to persist new business workspace: ${persistErr}` });
+        }
+      }
+      return res.status(201).json({ tenant: serializeTenantForStore(store, tenant, auth) });
+    } catch (err) {
+      console.error('[Tenants] Create failed:', err);
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to create business workspace.' });
+    }
   });
 
   app.patch('/api/v1/tenants/current', requireAuth, (req, res) => {

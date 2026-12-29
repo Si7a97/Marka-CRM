@@ -146,6 +146,10 @@ export function getStoreInitError(): string | null {
   return lastInitError;
 }
 
+export function getLastPersistError(): string | null {
+  return lastPersistError;
+}
+
 export function getPersistenceDiagnostics() {
   const usingPg = isUsingPostgres();
   const integrity = memoryStore ? verifyStoreIntegrity(memoryStore) : null;

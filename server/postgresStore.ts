@@ -1480,6 +1480,13 @@ export async function saveAppStoreToPostgres(store: AppStoreData): Promise<void>
             },
           });
       }
+      if (waSessionsList.length > 0) {
+        await tx
+          .delete(schema.whatsappSessions)
+          .where(notInArray(schema.whatsappSessions.id, waSessionsList.map((x) => x.id)));
+      } else {
+        await tx.delete(schema.whatsappSessions);
+      }
 
       // 7. Tags & Custom Fields
       const tagsList = store.tags || [];
@@ -2131,6 +2138,13 @@ export async function saveAppStoreToPostgres(store: AppStoreData): Promise<void>
             },
           });
       }
+      if (execList.length > 0) {
+        await tx
+          .delete(schema.workflowExecutions)
+          .where(notInArray(schema.workflowExecutions.id, execList.map((x) => x.id)));
+      } else {
+        await tx.delete(schema.workflowExecutions);
+      }
 
       // 12. AI Providers, Agents & Knowledge Docs
       const providersList = store.aiProviders || [];
@@ -2292,6 +2306,22 @@ export async function saveAppStoreToPostgres(store: AppStoreData): Promise<void>
           target: schema.appMeta.key,
           set: { valueJson: { version: store.schemaVersion || 2 }, updatedAt: nowIso },
         });
+
+      // 14. Prune removed tenants (and their orphaned audit logs / invitations).
+      // Guarded with activeTenantIds.length > 0 so an empty or corrupt snapshot can never wipe all tenants.
+      // All tenant-scoped child tables use ON DELETE CASCADE in src/db/schema.ts.
+      const activeTenantIds = (store.tenants || []).map((t) => t.id).filter(Boolean);
+      if (activeTenantIds.length > 0) {
+        await tx
+          .delete(schema.auditLogs)
+          .where(notInArray(schema.auditLogs.tenantId, activeTenantIds));
+        await tx
+          .delete(schema.userInvitations)
+          .where(notInArray(schema.userInvitations.tenantId, activeTenantIds));
+        await tx
+          .delete(schema.tenants)
+          .where(notInArray(schema.tenants.id, activeTenantIds));
+      }
     });
     for (const [tableName, hashes] of committedHashes) {
       persistedTableHashes.set(tableName, hashes);
