@@ -39,6 +39,7 @@ interface AIAgentsTabProps {
   tenantId: string;
   planName: string;
   maxActions: number;
+  maxPromptWords?: number;
   agents: AIAgent[];
   providers: AIProviderRecordPublic[];
   actions: AIActionDefinitionPublic[];
@@ -87,6 +88,7 @@ export function AIAgentsTab({
   tenantId,
   planName,
   maxActions,
+  maxPromptWords,
   agents,
   providers,
   actions,
@@ -98,6 +100,7 @@ export function AIAgentsTab({
   onToast,
 }: AIAgentsTabProps) {
   const isAr = lang === 'ar';
+  const effectiveMaxPromptWords = maxPromptWords ?? MAX_AGENT_PROMPT_WORDS;
   const [selectedId, setSelectedId] = useState(agents[0]?.id || '');
   const activeAgent = agents.find((a) => a.id === selectedId) || agents[0] || null;
 
@@ -249,10 +252,17 @@ export function AIAgentsTab({
     [providers, runtime.providerId]
   );
 
+  const loadedPromptWords = useMemo(
+    () => countWords(activeAgent?.systemPrompt || ''),
+    [activeAgent?.id, activeAgent?.systemPrompt]
+  );
   const promptWords = useMemo(() => countWords(systemPrompt), [systemPrompt]);
-  const promptOverLimit = promptWords > MAX_AGENT_PROMPT_WORDS;
+  const promptOverLimit = promptWords > effectiveMaxPromptWords;
+  const promptExpansionBlocked =
+    promptWords > effectiveMaxPromptWords && promptWords > loadedPromptWords;
 
   const customActions = runtime.customActions || [];
+  const loadedActionsCount = useMemo(() => customActions.length, [activeAgent?.id]);
   const atActionLimit = customActions.length >= maxActions;
 
   const handoverWordsUsed = useMemo(() => countWords(handoffRulesList.join(' ')), [handoffRulesList]);
@@ -438,16 +448,16 @@ export function AIAgentsTab({
 
   async function handleSave() {
     if (!activeAgent) return;
-    if (promptOverLimit) {
+    if (promptExpansionBlocked) {
       onToast(
         isAr
-          ? `الـ System Prompt يتجاوز ${MAX_AGENT_PROMPT_WORDS.toLocaleString()} كلمة.`
-          : 'System prompt exceeds word limit.',
+          ? `الـ System Prompt يتجاوز حد باقة ${planName} (${effectiveMaxPromptWords.toLocaleString()} كلمة).`
+          : `System prompt exceeds your ${planName} plan limit (${effectiveMaxPromptWords.toLocaleString()} words).`,
         'err'
       );
       return;
     }
-    if (customActions.length > maxActions) {
+    if (customActions.length > maxActions && customActions.length > loadedActionsCount) {
       onToast(
         isAr
           ? `باقتك (${planName}) تسمح بحد أقصى ${maxActions} إجراءات.`
@@ -863,14 +873,14 @@ export function AIAgentsTab({
                     {isAr ? 'التعليمات الأساسية (System Prompt)' : 'AI System Prompt'}
                   </label>
                   <span
-                    className="text-[10px] font-mono"
+                    className="text-[10px] font-mono tabular-nums"
                     style={{ color: promptOverLimit ? 'var(--ar-danger)' : 'var(--ar-text-muted)' }}
                   >
-                    {promptWords.toLocaleString()} / {MAX_AGENT_PROMPT_WORDS.toLocaleString()} {isAr ? 'كلمة' : 'words'}
+                    {promptWords.toLocaleString()} / {effectiveMaxPromptWords.toLocaleString()} {isAr ? 'كلمة' : 'words'}
                   </span>
                 </div>
                 <div className="flex items-center gap-2">
-                  <span className="text-[10px] font-mono" style={{ color: atActionLimit ? 'var(--ar-danger)' : 'var(--ar-text-muted)' }}>
+                  <span className="text-[10px] font-mono tabular-nums" style={{ color: atActionLimit ? 'var(--ar-danger)' : 'var(--ar-text-muted)' }}>
                     {customActions.length} / {maxActions} {isAr ? 'إجراء' : 'actions'}
                   </span>
                   <button
@@ -893,6 +903,21 @@ export function AIAgentsTab({
                 </div>
               </div>
 
+              {promptOverLimit && (
+                <div
+                  className="rounded-lg border px-3 py-2 text-[11px]"
+                  style={{
+                    backgroundColor: 'var(--ar-warning-soft)',
+                    borderColor: 'var(--ar-warning)',
+                    color: 'var(--ar-text)',
+                  }}
+                >
+                  {isAr
+                    ? `النص الحالي (${promptWords.toLocaleString()} كلمة) يتجاوز حد باقة ${planName} (${effectiveMaxPromptWords.toLocaleString()} كلمة). تم الحفاظ على النص كاملاً دون قص، ولا يمكن زيادته عن طوله الحالي.`
+                    : `Current prompt (${promptWords.toLocaleString()} words) exceeds the ${planName} plan limit (${effectiveMaxPromptWords.toLocaleString()} words). Existing text is preserved without truncation, and further expansion is blocked.`}
+                </div>
+              )}
+
               <textarea
                 rows={7}
                 value={systemPrompt}
@@ -900,7 +925,7 @@ export function AIAgentsTab({
                 dir="auto"
                 placeholder={isAr ? 'عرّف شخصية الوكيل ونبرته وقواعد الإجابة...' : 'Define agent identity, tone, rules, and restrictions...'}
                 className="w-full px-3 py-2.5 rounded-lg border text-xs leading-relaxed"
-                style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+                style={{ backgroundColor: 'var(--ar-bg)', borderColor: promptOverLimit ? 'var(--ar-warning)' : 'var(--ar-border)', color: 'var(--ar-text)' }}
               />
             </div>
 

@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import { Keyboard, Loader2, Plus, Search } from 'lucide-react';
 import {
   api,
   setAuthToken,
@@ -18,26 +19,65 @@ import type {
 import { navLabels, type Lang, type PageKey } from './lib/i18n.ts';
 import { connectRealtime, disconnectRealtime, subscribeRealtimeEvents } from './lib/realtime.ts';
 import { socialApi } from './lib/socialApi.ts';
+import {
+  productivityApi,
+  type RecentItem,
+  type SearchResultItem,
+} from './lib/productivityApi.ts';
 import { Sidebar } from './components/Sidebar.tsx';
 import { TopBar } from './components/TopBar.tsx';
 import { NotificationBell } from './components/NotificationBell.tsx';
 import { MarkaLogo } from './components/MarkaLogo.tsx';
 import { AuthPortal } from './components/AuthPortal.tsx';
 import { DashboardPage } from './pages/DashboardPage.tsx';
-import { ContactsPage } from './pages/ContactsPage.tsx';
 import { InboxPage } from './pages/InboxPage.tsx';
-import { OpportunitiesPage } from './pages/OpportunitiesPage.tsx';
-import { AutomationPage } from './pages/AutomationPage.tsx';
-import { AnalyticsPage } from './pages/AnalyticsPage.tsx';
-import { SettingsPage, type SettingsTab } from './pages/SettingsPage.tsx';
-import { BusinessBuildPage } from './pages/BusinessBuildPage.tsx';
-import { HierarchyPage } from './pages/HierarchyPage.tsx';
-import { SocialMediaPage } from './pages/SocialMediaPage.tsx';
-import { CalendarPage } from './pages/CalendarPage.tsx';
-import { UXSettingsPage } from './pages/UXSettingsPage.tsx';
-import { StoragePage } from './pages/StoragePage.tsx';
-import { TeamPage } from './pages/TeamPage.tsx';
-import { NotificationsPage } from './pages/NotificationsPage.tsx';
+import type { SettingsTab } from './pages/SettingsPage.tsx';
+import { GlobalSearchModal } from './components/productivity/GlobalSearchModal.tsx';
+import {
+  QuickCreateModal,
+  ShortcutsHelpModal,
+  useGlobalShortcuts,
+} from './components/productivity/KeyboardShortcuts.tsx';
+
+const ContactsPage = lazy(() =>
+  import('./pages/ContactsPage.tsx').then((m) => ({ default: m.ContactsPage }))
+);
+const OpportunitiesPage = lazy(() =>
+  import('./pages/OpportunitiesPage.tsx').then((m) => ({ default: m.OpportunitiesPage }))
+);
+const AutomationPage = lazy(() =>
+  import('./pages/AutomationPage.tsx').then((m) => ({ default: m.AutomationPage }))
+);
+const AnalyticsPage = lazy(() =>
+  import('./pages/AnalyticsPage.tsx').then((m) => ({ default: m.AnalyticsPage }))
+);
+const SettingsPage = lazy(() =>
+  import('./pages/SettingsPage.tsx').then((m) => ({ default: m.SettingsPage }))
+);
+const BusinessBuildPage = lazy(() =>
+  import('./pages/BusinessBuildPage.tsx').then((m) => ({ default: m.BusinessBuildPage }))
+);
+const HierarchyPage = lazy(() =>
+  import('./pages/HierarchyPage.tsx').then((m) => ({ default: m.HierarchyPage }))
+);
+const SocialMediaPage = lazy(() =>
+  import('./pages/SocialMediaPage.tsx').then((m) => ({ default: m.SocialMediaPage }))
+);
+const CalendarPage = lazy(() =>
+  import('./pages/CalendarPage.tsx').then((m) => ({ default: m.CalendarPage }))
+);
+const UXSettingsPage = lazy(() =>
+  import('./pages/UXSettingsPage.tsx').then((m) => ({ default: m.UXSettingsPage }))
+);
+const StoragePage = lazy(() =>
+  import('./pages/StoragePage.tsx').then((m) => ({ default: m.StoragePage }))
+);
+const TeamPage = lazy(() =>
+  import('./pages/TeamPage.tsx').then((m) => ({ default: m.TeamPage }))
+);
+const NotificationsPage = lazy(() =>
+  import('./pages/NotificationsPage.tsx').then((m) => ({ default: m.NotificationsPage }))
+);
 
 const BUSINESS_USER_ALLOWED_PAGES: PageKey[] = [
   'dashboard',
@@ -72,8 +112,8 @@ const BUSINESS_ADMIN_ALLOWED_PAGES: PageKey[] = [
   'ux_settings',
 ];
 
-const BUSINESS_USER_SETTINGS_TABS: SettingsTab[] = ['profile', 'snippets'];
-const BUSINESS_ADMIN_SETTINGS_TABS: SettingsTab[] = ['company', 'team', 'social', 'profile', 'snippets'];
+const BUSINESS_USER_SETTINGS_TABS: SettingsTab[] = ['profile', 'snippets', 'subscription'];
+const BUSINESS_ADMIN_SETTINGS_TABS: SettingsTab[] = ['company', 'team', 'subscription', 'social', 'profile', 'snippets'];
 
 const DEFAULT_UX_PREFS: UserUXPreferences = {
   displayName: 'Business User',
@@ -114,6 +154,7 @@ export default function App() {
   const [jumpContactId, setJumpContactId] = useState<string | null>(null);
   const [notificationUnread, setNotificationUnread] = useState<number>(0);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('company');
+  const [hierarchyInitialTab, setHierarchyInitialTab] = useState<'owner' | 'businesses' | 'subscriptions'>('owner');
   const [settingsIntegrationsSubTab, setSettingsIntegrationsSubTab] = useState<'ghl' | 'social' | 'google'>('ghl');
   const [settingsGhlLocationId, setSettingsGhlLocationId] = useState<string | undefined>(undefined);
   const [uxPrefs, setUxPrefs] = useState<UserUXPreferences>(() => {
@@ -126,6 +167,24 @@ export default function App() {
     return DEFAULT_UX_PREFS;
   });
   const [toast, setToast] = useState<{ msg: string; tone: 'ok' | 'err' } | null>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [quickCreateOpen, setQuickCreateOpen] = useState(false);
+  const [shortcutsHelpOpen, setShortcutsHelpOpen] = useState(false);
+  const [shortcutsEnabled, setShortcutsEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('ar_shortcuts_enabled') !== 'false';
+    } catch {
+      return true;
+    }
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('ar_shortcuts_enabled', shortcutsEnabled ? 'true' : 'false');
+    } catch {
+      // ignore
+    }
+  }, [shortcutsEnabled]);
 
   useEffect(() => {
     try {
@@ -544,6 +603,111 @@ export default function App() {
     [clampSettingsTabForRole, handleSafeNavigate]
   );
 
+  useEffect(() => {
+    if (!authUser) return;
+    if (activePage === 'dashboard' || activePage === 'notifications' || activePage === 'ux_settings') {
+      return;
+    }
+    const label = navLabels[activePage]?.[lang] || activePage;
+    void productivityApi
+      .recordRecentItem({
+        entityType: 'page',
+        entityId: activePage,
+        title: label,
+        subtitle: lang === 'ar' ? 'صفحة' : 'Page',
+        actionPage: activePage,
+      })
+      .catch(() => undefined);
+  }, [activePage, authUser, lang]);
+
+  const handleSelectSearchResult = useCallback(
+    (item: SearchResultItem) => {
+      if (item.type === 'contact') {
+        setJumpContactId(item.id);
+        handleSafeNavigate('contacts');
+        void productivityApi
+          .recordRecentItem({
+            entityType: 'contact',
+            entityId: item.id,
+            title: item.title,
+            subtitle: item.subtitle,
+            actionPage: 'contacts',
+          })
+          .catch(() => undefined);
+        return;
+      }
+      if (item.type === 'conversation') {
+        setJumpConversationId(item.id);
+        handleSafeNavigate('inbox');
+        void productivityApi
+          .recordRecentItem({
+            entityType: 'conversation',
+            entityId: item.id,
+            title: item.title,
+            subtitle: item.subtitle,
+            actionPage: 'inbox',
+          })
+          .catch(() => undefined);
+        return;
+      }
+      const target = (item.actionPage || '') as PageKey;
+      if (target && target in navLabels) {
+        handleSafeNavigate(target);
+        if (
+          item.type === 'opportunity' ||
+          item.type === 'task' ||
+          item.type === 'appointment' ||
+          item.type === 'invoice' ||
+          item.type === 'quote'
+        ) {
+          void productivityApi
+            .recordRecentItem({
+              entityType: item.type,
+              entityId: item.id,
+              title: item.title,
+              subtitle: item.subtitle,
+              actionPage: target,
+            })
+            .catch(() => undefined);
+        }
+      }
+    },
+    [handleSafeNavigate]
+  );
+
+  const handleSelectRecentItem = useCallback(
+    (item: RecentItem) => {
+      if (item.entityType === 'contact') {
+        setJumpContactId(item.entityId);
+        handleSafeNavigate('contacts');
+        return;
+      }
+      if (item.entityType === 'conversation') {
+        setJumpConversationId(item.entityId);
+        handleSafeNavigate('inbox');
+        return;
+      }
+      const target = (item.actionPage || '') as PageKey;
+      if (target && target in navLabels) {
+        handleSafeNavigate(target);
+      }
+    },
+    [handleSafeNavigate]
+  );
+
+  useGlobalShortcuts({
+    enabled: Boolean(authUser) && shortcutsEnabled,
+    onOpenSearch: () => setSearchOpen(true),
+    onOpenQuickCreate: () => setQuickCreateOpen(true),
+    onOpenHelp: () => setShortcutsHelpOpen(true),
+    onNavigate: handleSafeNavigate,
+    onEscape: () => {
+      setSearchOpen(false);
+      setQuickCreateOpen(false);
+      setShortcutsHelpOpen(false);
+    },
+  });
+
   if (authChecking) {
     return (
       <div className="h-full flex flex-col gap-3 items-center justify-center" style={{ backgroundColor: 'var(--ar-bg)', color: 'var(--ar-text-muted)' }}>
@@ -641,6 +805,60 @@ export default function App() {
           activePage={effectivePage}
           lang={lang}
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
+          quickActions={
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setSearchOpen(true)}
+                className="h-9 px-2.5 sm:px-3 rounded-lg border flex items-center gap-2 text-xs transition-colors cursor-pointer"
+                style={{
+                  backgroundColor: 'var(--ar-surface-muted)',
+                  borderColor: 'var(--ar-border)',
+                  color: 'var(--ar-text-muted)',
+                }}
+                title={lang === 'ar' ? 'بحث شامل (Ctrl+K)' : 'Global Search (Ctrl+K)'}
+              >
+                <Search className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden md:inline whitespace-nowrap">
+                  {lang === 'ar' ? 'بحث...' : 'Search...'}
+                </span>
+                <kbd
+                  className="hidden lg:inline px-1.5 py-0.5 rounded text-[10px] font-mono border"
+                  style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-text-muted)' }}
+                >
+                  ⌘K
+                </kbd>
+              </button>
+              <button
+                type="button"
+                onClick={() => setQuickCreateOpen(true)}
+                className="h-9 w-9 rounded-lg border flex items-center justify-center transition-colors cursor-pointer"
+                style={{
+                  backgroundColor: 'var(--ar-surface-muted)',
+                  borderColor: 'var(--ar-border)',
+                  color: 'var(--ar-text)',
+                }}
+                aria-label={lang === 'ar' ? 'إنشاء سريع' : 'Quick Create'}
+                title={lang === 'ar' ? 'إنشاء سريع (Ctrl+N)' : 'Quick Create (Ctrl+N)'}
+              >
+                <Plus className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setShortcutsHelpOpen(true)}
+                className="hidden sm:flex h-9 w-9 rounded-lg border items-center justify-center transition-colors cursor-pointer"
+                style={{
+                  backgroundColor: 'var(--ar-surface-muted)',
+                  borderColor: 'var(--ar-border)',
+                  color: 'var(--ar-text-muted)',
+                }}
+                aria-label={lang === 'ar' ? 'اختصارات لوحة المفاتيح' : 'Keyboard shortcuts'}
+                title={lang === 'ar' ? 'اختصارات لوحة المفاتيح (?)' : 'Keyboard shortcuts (?)'}
+              >
+                <Keyboard className="w-4 h-4" />
+              </button>
+            </div>
+          }
           notificationBell={
             <NotificationBell
               tenantId={tenantId}
@@ -655,6 +873,17 @@ export default function App() {
         />
 
         <main className="flex-1 min-h-0 overflow-y-auto">
+          <Suspense
+            fallback={
+              <div
+                className="flex items-center justify-center h-64 gap-2 text-xs"
+                style={{ color: 'var(--ar-text-muted)' }}
+              >
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>{lang === 'ar' ? 'جارٍ التحميل...' : 'Loading...'}</span>
+              </div>
+            }
+          >
           {effectivePage === 'dashboard' && (
             <DashboardPage
               summary={dashboard}
@@ -994,6 +1223,7 @@ export default function App() {
                 showToast('Opportunity removed.');
                 refreshDashboard();
               }}
+              onRefresh={() => void loadData(tenantId)}
             />
           )}
 
@@ -1070,6 +1300,24 @@ export default function App() {
                 refreshDashboard();
                 return res.execution;
               }}
+              onWorkflowInstalled={(wf) => {
+                setWorkspace((prev) =>
+                  prev ? { ...prev, workflows: [wf, ...prev.workflows] } : prev
+                );
+                refreshDashboard();
+              }}
+              onExecutionRetried={(exec) => {
+                setWorkspace((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        executions: [exec, ...prev.executions.filter((e) => e.id !== exec.id)],
+                      }
+                    : prev
+                );
+                refreshDashboard();
+              }}
+              onToast={showToast}
             />
           )}
 
@@ -1405,8 +1653,12 @@ export default function App() {
                 showToast(lang === 'ar' ? 'تم حذف الفرصة.' : 'Opportunity deleted.');
                 refreshDashboard();
               }}
+              onOpenPlatformSubscriptions={() => {
+                setHierarchyInitialTab('subscriptions');
+                setActivePage('hierarchy');
+              }}
               onUpdateTenantPlan={async (targetTenantId, body) => {
-                const res = await api.updateTenantPlan(targetTenantId, body);
+                const res = await api.updateTenantPlan(targetTenantId, { ...body, confirmed: true });
                 setWorkspace((prev) =>
                   prev
                     ? {
@@ -1612,6 +1864,10 @@ export default function App() {
               accountAdmins={workspace.accountAdmins || []}
               tenants={workspace.tenants}
               lang={lang}
+              initialTab={hierarchyInitialTab}
+              onReloadWorkspace={async () => {
+                await loadData(tenantId);
+              }}
               onClaimOwnerPhone={async (phone) => {
                 const res = await api.claimOwnerPhone(tenantId, phone);
                 setWorkspace((prev) => (prev ? { ...prev, ownerProfile: res.ownerProfile } : prev));
@@ -1739,8 +1995,31 @@ export default function App() {
               onToast={showToast}
             />
           )}
+          </Suspense>
         </main>
       </div>
+
+      {/* Productivity Modals */}
+      <GlobalSearchModal
+        open={searchOpen}
+        onClose={() => setSearchOpen(false)}
+        lang={lang}
+        onSelectResult={handleSelectSearchResult}
+        onSelectRecent={handleSelectRecentItem}
+      />
+      <QuickCreateModal
+        open={quickCreateOpen}
+        onClose={() => setQuickCreateOpen(false)}
+        lang={lang}
+        onNavigate={handleSafeNavigate}
+      />
+      <ShortcutsHelpModal
+        open={shortcutsHelpOpen}
+        onClose={() => setShortcutsHelpOpen(false)}
+        lang={lang}
+        shortcutsEnabled={shortcutsEnabled}
+        onToggleShortcuts={setShortcutsEnabled}
+      />
 
       {/* Toast Notification */}
       {toast && (

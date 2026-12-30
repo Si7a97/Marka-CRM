@@ -109,6 +109,22 @@ import { registerTeamRoutes, runOverdueTaskSweep } from './team/teamRoutes.ts';
 import { flushNotificationStore, hydrateNotificationStore } from './notifications/notificationStore.ts';
 import { initNotificationRouter, runNotificationSweeps } from './notifications/notificationRouter.ts';
 import { registerNotificationRoutes } from './notifications/notificationRoutes.ts';
+import { flushProductivityStore, hydrateProductivityStore } from './productivity/productivityStore.ts';
+import { registerProductivityRoutes } from './productivity/productivityRoutes.ts';
+import {
+  flushSubscriptionStore,
+  hydrateSubscriptionStore,
+} from './subscriptions/subscriptionStore.ts';
+import {
+  assignOrUpdateTenantSubscription,
+  canConsumeResource,
+  ensureTenantSubscription,
+  getEffectivePlanConfig,
+  getTenantEntitlementSnapshot,
+  registerQueuedAutomationDrainHandler,
+} from './subscriptions/entitlementService.ts';
+import { registerSubscriptionRoutes } from './subscriptions/subscriptionRoutes.ts';
+import { normalizeSubscriptionPlanId } from './subscriptions/subscriptionConfig.ts';
 import {
   buildFrameAncestorsCsp,
   clearSessionCookie as clearSessionCookieHeader,
@@ -145,6 +161,7 @@ import {
   getAgentRuntimeConfig,
   getLegacyBackup,
   getStoredProvider,
+  getTenantActionOverride,
   hydrateAIEngineStore,
   isAIEngineStoreHydrated,
   listAIActionExecutions,
@@ -296,6 +313,7 @@ import {
   MAX_HANDOFF_RULES_WORDS,
   countWords,
   getPlanActionLimit,
+  getPlanPromptWordLimit,
 } from '../src/lib/aiCatalog.ts';
 import { isValidLogoUrl } from '../src/lib/hierarchyCatalog.ts';
 
@@ -366,6 +384,10 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
   flushTeamStore: () => Promise<void>;
   hydrateNotificationStore: () => Promise<void>;
   flushNotificationStore: () => Promise<void>;
+  hydrateProductivityStore: () => Promise<void>;
+  flushProductivityStore: () => Promise<void>;
+  hydrateSubscriptionStore: () => Promise<void>;
+  flushSubscriptionStore: () => Promise<void>;
   stopBackgroundWorkers: () => void;
 } {
   const storeGetter = deps.getStore || getStore;
@@ -672,6 +694,8 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       void hydrateStorageStore();
       void hydrateStructuredKBStore();
       void hydrateNotificationStore();
+      void hydrateProductivityStore();
+      void hydrateSubscriptionStore();
     }
     initNotificationRouter();
     void hydrateAIWorkers();
@@ -945,6 +969,41 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     auditLogger,
   });
 
+  // UX & Productivity Upgrade (Global Search, Saved Views, Bulk Actions, Recent Items, Import Assistant, Automation Extras)
+  registerProductivityRoutes(app, {
+    authService,
+    storeGetter,
+    storeSaver,
+    auditLogger,
+  });
+
+  // Manual SaaS Subscriptions, Centralized Entitlements & Platform Admin Subscription Console
+  registerQueuedAutomationDrainHandler((item) => {
+    try {
+      publishEvent(
+        storeGetter(),
+        {
+          eventName: item.eventType,
+          tenantId: item.tenantId,
+          idempotencyKey: `drained:${item.id}`,
+          source: 'system',
+          origin: 'system',
+          payload: item.payload,
+        },
+        { saveStore: storeSaver }
+      );
+    } catch (err) {
+      console.warn('[SubscriptionDrain] Failed replaying queued event:', err);
+    }
+  });
+  registerSubscriptionRoutes({
+    app,
+    requireAuth: authService.requireAuth,
+    storeGetter,
+    storeSaver,
+    auditLogger,
+  });
+
   // Social Media integration (Facebook Pages, Instagram Professional, TikTok Login Kit v2,
   // encrypted token storage, signed webhooks, multi-channel identities, manual contact merge).
   registerSocialRoutes(app, {
@@ -1208,9 +1267,12 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
   }
 
   function serializeTenantForStore(store: AppStoreData, tenant: Tenant, auth?: AuthenticatedContext): Tenant {
+    const sub = ensureTenantSubscription(store, tenant.id);
+    const plan = getEffectivePlanConfig(sub.planId);
     return {
       ...tenant,
-      aiActionLimit: getPlanActionLimit(tenant.plan, tenant.aiActionLimit),
+      plan: plan.name,
+      aiActionLimit: plan.limits.aiActions as 5 | 10 | 20,
       isOwnerCompany: tenant.id === getOwnerCompanyTenantId(store),
       canManageBusiness: auth ? canManageBusinessWorkspace(auth, store, tenant.id) : undefined,
     };
@@ -3803,6 +3865,18 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       return res.status(409).json({ error: 'A team user with this email already exists in this workspace.' });
     }
 
+    const seatCheck = canConsumeResource(store, auth.tenantId, 'teamMembers');
+    if (!seatCheck.allowed) {
+      return res.status(seatCheck.statusCode).json({
+        error: seatCheck.message,
+        code: seatCheck.code,
+        resource: seatCheck.resource,
+        used: seatCheck.used,
+        limit: seatCheck.limit,
+        planId: seatCheck.planId,
+      });
+    }
+
     // Assign an already-existing platform Owner or Admin/IT Admin to this business
     if (existingAuth) {
       if (auth.platformScope !== 'platform') {
@@ -4015,6 +4089,19 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       if (status === 'active' && linkedAuth?.status === 'pending_activation') {
         target.status = 'invited';
       } else {
+        if (status === 'active' && target.status === 'disabled') {
+          const seatCheck = canConsumeResource(store, auth.tenantId, 'teamMembers');
+          if (!seatCheck.allowed) {
+            return res.status(seatCheck.statusCode).json({
+              error: seatCheck.message,
+              code: seatCheck.code,
+              resource: seatCheck.resource,
+              used: seatCheck.used,
+              limit: seatCheck.limit,
+              planId: seatCheck.planId,
+            });
+          }
+        }
         target.status = status;
       }
     }
@@ -4409,7 +4496,9 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
           .toLowerCase()
           .replace(/[^a-z0-9]+/g, '-')
           .replace(/^-|-$/g, '') || id;
-      const resolvedPlan = plan || 'Starter Plan';
+      const normalizedPlanId = normalizeSubscriptionPlanId(plan, aiActionLimit);
+      const planSpec = getEffectivePlanConfig(normalizedPlanId);
+      const resolvedPlan = planSpec.name;
       const tenant: Tenant = {
         id,
         name: name.trim(),
@@ -4417,7 +4506,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
         industry: industry?.trim() || 'General Business',
         status: 'active',
         plan: resolvedPlan,
-        aiActionLimit: getPlanActionLimit(resolvedPlan, aiActionLimit),
+        aiActionLimit: planSpec.limits.aiActions as 5 | 10 | 20,
         timezone: 'Africa/Cairo',
         currency: currency || 'USD',
         logoUrl: logoUrl?.trim() || undefined,
@@ -4429,6 +4518,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
         createdAt: new Date().toISOString(),
       };
       store.tenants.push(tenant);
+      ensureTenantSubscription(store, id);
       store.sessions.push({
         id: `wa_${id}`,
         tenantId: id,
@@ -4522,45 +4612,72 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     });
   });
 
-  app.patch('/api/v1/tenants/:id/plan', requireAuth, requirePermission('settings:manage'), (req, res) => {
+  app.patch('/api/v1/tenants/:id/plan', requireAuth, (req, res) => {
     const auth = req.auth!;
-    if (!authService.canAccessTenant(auth, req.params.id)) {
-      return res.status(403).json({ error: 'Forbidden: cannot modify plan for another company workspace.' });
-    }
-    if (auth.platformScope !== 'platform') {
-      return res.status(403).json({ error: 'Only platform owners can modify subscription plans.' });
+    if (auth.platformScope !== 'platform' || (auth.actorRole !== 'owner' && auth.actorRole !== 'owner_admin')) {
+      return res.status(403).json({
+        error: 'Forbidden: Only MARKA platform administrators can modify subscription plans.',
+        code: 'PLATFORM_ADMIN_REQUIRED',
+      });
     }
     const store = storeGetter();
     const tenant = store.tenants.find((t) => t.id === req.params.id);
     if (!tenant) return res.status(404).json({ error: 'Tenant not found.' });
-    const { plan, aiActionLimit } = req.body as { plan?: string; aiActionLimit?: 5 | 10 | 20 };
+
+    const { plan, aiActionLimit, startDate, expirationDate, note, confirmed } = (req.body || {}) as {
+      plan?: string;
+      aiActionLimit?: 5 | 10 | 20;
+      startDate?: string;
+      expirationDate?: string;
+      note?: string;
+      confirmed?: boolean;
+    };
+    if (confirmed !== true) {
+      return res.status(400).json({
+        error: 'Explicit administrator confirmation is required before changing subscription plans.',
+        code: 'CONFIRMATION_REQUIRED',
+      });
+    }
+
+    const existingSub = ensureTenantSubscription(store, tenant.id);
+    const targetPlanId = normalizeSubscriptionPlanId(plan ?? existingSub.planId, aiActionLimit);
     const previousPlan = tenant.plan;
-    if (plan?.trim()) tenant.plan = plan.trim();
-    tenant.aiActionLimit = getPlanActionLimit(tenant.plan, aiActionLimit);
+    const result = assignOrUpdateTenantSubscription(
+      store,
+      tenant.id,
+      {
+        planId: targetPlanId,
+        startDate: startDate || existingSub.startDate,
+        expirationDate: expirationDate || existingSub.expirationDate,
+        note,
+      },
+      { userId: auth.id, name: auth.name, role: auth.actorRole }
+    );
+
     auditLogger(
       tenant.id,
       auth.name,
-      `Updated plan to ${tenant.plan} (${tenant.aiActionLimit} AI actions)`,
+      `Updated plan to ${result.snapshot.plan.name} (${result.snapshot.plan.limits.aiActions} AI actions)`,
       'tenant',
       tenant.id
     );
     storeSaver();
-    if (previousPlan !== tenant.plan) {
+    if (previousPlan !== result.snapshot.plan.name) {
       try {
         publishEvent(
           store,
           {
             eventName: 'subscription.plan_changed',
             tenantId: tenant.id,
-            idempotencyKey: `plan_change:${tenant.id}:${tenant.plan}:${Date.now()}`,
+            idempotencyKey: `plan_change:${tenant.id}:${result.snapshot.plan.id}:${Date.now()}`,
             source: 'system',
             origin: 'employee',
             actor: { id: auth.id, name: auth.name, type: 'employee' },
             payload: {
-              title: `Plan Changed: ${tenant.plan}`,
-              message: `Subscription plan updated from "${previousPlan}" to "${tenant.plan}" (${tenant.aiActionLimit} AI actions).`,
+              title: `Plan Changed: ${result.snapshot.plan.name}`,
+              message: `Subscription plan updated from "${previousPlan}" to "${result.snapshot.plan.name}".`,
               previousPlan,
-              newPlan: tenant.plan,
+              newPlan: result.snapshot.plan.name,
             },
           },
           { saveStore: storeSaver }
@@ -4569,7 +4686,11 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
         // non-fatal
       }
     }
-    res.json({ tenant: serializeTenantForStore(store, tenant, auth) });
+    res.json({
+      tenant: serializeTenantForStore(store, tenant, auth),
+      subscription: result.snapshot,
+      compatibility: result.compatibility,
+    });
   });
 
   app.patch('/api/v1/tenants/:id/build', requireAuth, (req, res) => {
@@ -4844,6 +4965,25 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       return res.status(409).json({ error: 'This user is already assigned to this workspace scope.' });
     }
 
+    if (scopeType === 'business') {
+      const alreadyCountedInTenant = store.users.some(
+        (u) => u.tenantId === scopeId && u.status === 'active' && u.email.toLowerCase() === emailNorm
+      );
+      if (!alreadyCountedInTenant) {
+        const seatCheck = canConsumeResource(store, scopeId, 'teamMembers');
+        if (!seatCheck.allowed) {
+          return res.status(seatCheck.statusCode).json({
+            error: seatCheck.message,
+            code: seatCheck.code,
+            resource: seatCheck.resource,
+            used: seatCheck.used,
+            limit: seatCheck.limit,
+            planId: seatCheck.planId,
+          });
+        }
+      }
+    }
+
     const resolvedRole: RoleName =
       scopeType === 'owner'
         ? 'Owner'
@@ -4989,6 +5129,27 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     if (body.title?.trim()) admin.title = body.title.trim();
     if (body.phone !== undefined) admin.phone = body.phone.trim() || undefined;
     if (body.status === 'active' || body.status === 'suspended') {
+      if (body.status === 'active' && admin.status === 'suspended' && admin.scopeType === 'business') {
+        const alreadyActiveMember = store.users.some(
+          (u) =>
+            u.tenantId === admin.scopeId &&
+            u.status === 'active' &&
+            u.email.toLowerCase() === admin.email.toLowerCase()
+        );
+        if (!alreadyActiveMember) {
+          const seatCheck = canConsumeResource(store, admin.scopeId, 'teamMembers');
+          if (!seatCheck.allowed) {
+            return res.status(seatCheck.statusCode).json({
+              error: seatCheck.message,
+              code: seatCheck.code,
+              resource: seatCheck.resource,
+              used: seatCheck.used,
+              limit: seatCheck.limit,
+              planId: seatCheck.planId,
+            });
+          }
+        }
+      }
       admin.status = body.status;
       syncLinkedAuthUsersStatus(
         (u) =>
@@ -5254,20 +5415,23 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       workflowSuccessRate: totalRuns > 0 ? Math.round((successRuns / totalRuns) * 100) : 100,
       aiRequests: totalAiRuns,
       aiResolutionRate: avgResolution,
-      usage: {
-        usersCount: users.length,
-        usersLimit: tenantId === 't_autorebh' ? 10 : 5,
-        contactsCount: contacts.length,
-        contactsLimit: tenantId === 't_autorebh' ? 15000 : 2500,
-        messagesThisMonth: messages.length * 142 + (session?.messagesToday || 0) * 6,
-        messagesLimit: tenantId === 't_autorebh' ? 50000 : 10000,
-        aiRequestsThisMonth: totalAiRuns,
-        aiRequestsLimit: tenantId === 't_autorebh' ? 5000 : 1000,
-        aiTokensUsed: totalAiRuns * 612,
-        activeWorkflows: workflows.filter((w) => w.status === 'active').length,
-        workflowsLimit: tenantId === 't_autorebh' ? 50 : 5,
-        storageMb: 342,
-      },
+      usage: (() => {
+        const subSnap = getTenantEntitlementSnapshot(store, tenantId);
+        return {
+          usersCount: subSnap.usage.teamMembers.used,
+          usersLimit: subSnap.usage.teamMembers.limit,
+          contactsCount: contacts.length,
+          contactsLimit: 0,
+          messagesThisMonth: messages.length * 142 + (session?.messagesToday || 0) * 6,
+          messagesLimit: 0,
+          aiRequestsThisMonth: totalAiRuns,
+          aiRequestsLimit: 0,
+          aiTokensUsed: totalAiRuns * 612,
+          activeWorkflows: subSnap.usage.activeWorkflows.used,
+          workflowsLimit: subSnap.usage.activeWorkflows.limit,
+          storageMb: 342,
+        };
+      })(),
       session,
       teamActivity: users.map((u) => ({
         id: u.id,
@@ -7189,6 +7353,17 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     const auth = req.auth!;
     const tenantId = auth.tenantId;
     const store = storeGetter();
+    const limitCheck = canConsumeResource(store, tenantId, 'pipelines');
+    if (!limitCheck.allowed) {
+      return res.status(limitCheck.statusCode).json({
+        error: limitCheck.message,
+        code: limitCheck.code,
+        resource: limitCheck.resource,
+        used: limitCheck.used,
+        limit: limitCheck.limit,
+        planId: limitCheck.planId,
+      });
+    }
     const { name, stages } = req.body as { name?: string; stages?: Array<{ name: string; probability?: number }> };
     if (!name?.trim()) return res.status(400).json({ error: 'Pipeline name is required.' });
     const id = `pipe_${Date.now()}`;
@@ -7395,12 +7570,26 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     const store = storeGetter();
     const body = req.body as Partial<Workflow>;
     if (!body.name?.trim()) return res.status(400).json({ error: 'Workflow name is required.' });
+    const desiredStatus = body.status === 'active' ? 'active' : 'draft';
+    if (desiredStatus === 'active') {
+      const wfCheck = canConsumeResource(store, tenantId, 'activeWorkflows');
+      if (!wfCheck.allowed) {
+        return res.status(wfCheck.statusCode).json({
+          error: wfCheck.message,
+          code: wfCheck.code,
+          resource: wfCheck.resource,
+          used: wfCheck.used,
+          limit: wfCheck.limit,
+          planId: wfCheck.planId,
+        });
+      }
+    }
     const wf: Workflow = {
       id: `wf_${Date.now()}`,
       tenantId,
       name: body.name.trim(),
       description: body.description?.trim() || 'Automated multi-step workflow.',
-      status: 'draft',
+      status: desiredStatus,
       version: 1,
       triggerType: body.triggerType || 'Private Message Received',
       settings: { ...DEFAULT_WORKFLOW_SETTINGS, ...(body.settings || {}) },
@@ -7457,6 +7646,19 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     const wf = store.workflows.find((w) => w.id === req.params.id && w.tenantId === tenantId);
     if (!wf) return res.status(404).json({ error: 'Workflow not found.' });
     const body = req.body as Partial<Workflow>;
+    if (body.status === 'active' && wf.status !== 'active') {
+      const wfCheck = canConsumeResource(store, tenantId, 'activeWorkflows');
+      if (!wfCheck.allowed) {
+        return res.status(wfCheck.statusCode).json({
+          error: wfCheck.message,
+          code: wfCheck.code,
+          resource: wfCheck.resource,
+          used: wfCheck.used,
+          limit: wfCheck.limit,
+          planId: wfCheck.planId,
+        });
+      }
+    }
     let bumped = false;
     if (body.status) wf.status = body.status;
     if (body.name?.trim()) wf.name = body.name.trim();
@@ -7772,6 +7974,19 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     const validation = validateWorkflowGraph(graph, { userPermissions: auth.permissions });
     if (!validation.valid) {
       return res.status(400).json({ error: 'Workflow validation failed before publish.', validation });
+    }
+    if (wf.status !== 'active') {
+      const wfCheck = canConsumeResource(store, auth.tenantId, 'activeWorkflows');
+      if (!wfCheck.allowed) {
+        return res.status(wfCheck.statusCode).json({
+          error: wfCheck.message,
+          code: wfCheck.code,
+          resource: wfCheck.resource,
+          used: wfCheck.used,
+          limit: wfCheck.limit,
+          planId: wfCheck.planId,
+        });
+      }
     }
     const snapshot = publishWorkflowVersion(wf, auth.name, req.body?.note);
     storeSaver();
@@ -8129,9 +8344,18 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       }
     }
     const promptText = body.systemPrompt || '';
-    if (countWords(promptText) > MAX_AGENT_PROMPT_WORDS) {
-      return res.status(400).json({
-        error: `System prompt exceeds the ${MAX_AGENT_PROMPT_WORDS.toLocaleString()} word limit.`,
+    const promptWordsCount = countWords(promptText);
+    const promptCheck = canConsumeResource(store, tenantId, 'aiSystemPromptWords', {
+      absoluteValue: promptWordsCount,
+    });
+    if (!promptCheck.allowed) {
+      return res.status(promptCheck.statusCode).json({
+        error: promptCheck.message,
+        code: promptCheck.code,
+        resource: promptCheck.resource,
+        used: promptCheck.used,
+        limit: promptCheck.limit,
+        planId: promptCheck.planId,
       });
     }
     if (body.handoffRules !== undefined && countWords(body.handoffRules) > MAX_HANDOFF_RULES_WORDS) {
@@ -8139,12 +8363,21 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
         error: `Handover rules exceed the ${MAX_HANDOFF_RULES_WORDS} word limit.`,
       });
     }
-    const actions = Array.isArray(body.allowedActions) ? body.allowedActions.slice(0, maxActions) : [];
-    if (Array.isArray(body.allowedActions) && body.allowedActions.length > maxActions) {
-      return res.status(400).json({
-        error: `Your plan (${tenant.plan}) allows up to ${maxActions} AI actions per agent.`,
+    const actionsCount = Array.isArray(body.allowedActions) ? body.allowedActions.length : 0;
+    const actionsCheck = canConsumeResource(store, tenantId, 'aiActions', {
+      absoluteValue: actionsCount,
+    });
+    if (!actionsCheck.allowed) {
+      return res.status(actionsCheck.statusCode).json({
+        error: actionsCheck.message,
+        code: actionsCheck.code,
+        resource: actionsCheck.resource,
+        used: actionsCheck.used,
+        limit: actionsCheck.limit,
+        planId: actionsCheck.planId,
       });
     }
+    const actions = Array.isArray(body.allowedActions) ? body.allowedActions.slice(0, maxActions) : [];
     const agent: AIAgent = {
       id: `ag_${Date.now()}`,
       tenantId,
@@ -8183,20 +8416,44 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     const agent = store.aiAgents.find((a) => a.id === req.params.id && a.tenantId === tenantId);
     if (!agent) return res.status(404).json({ error: 'AI Agent not found.' });
     const body = req.body as Partial<AIAgent>;
-    if (body.systemPrompt !== undefined && countWords(body.systemPrompt) > MAX_AGENT_PROMPT_WORDS) {
-      return res.status(400).json({
-        error: `System prompt exceeds the ${MAX_AGENT_PROMPT_WORDS.toLocaleString()} word limit.`,
+    if (body.systemPrompt !== undefined) {
+      const nextWords = countWords(body.systemPrompt);
+      const prevWords = countWords(agent.systemPrompt || '');
+      const promptCheck = canConsumeResource(store, tenantId, 'aiSystemPromptWords', {
+        absoluteValue: nextWords,
+        previousValue: prevWords,
       });
+      if (!promptCheck.allowed) {
+        return res.status(promptCheck.statusCode).json({
+          error: promptCheck.message,
+          code: promptCheck.code,
+          resource: promptCheck.resource,
+          used: promptCheck.used,
+          limit: promptCheck.limit,
+          planId: promptCheck.planId,
+        });
+      }
     }
     if (body.handoffRules !== undefined && countWords(body.handoffRules) > MAX_HANDOFF_RULES_WORDS) {
       return res.status(400).json({
         error: `Handover rules exceed the ${MAX_HANDOFF_RULES_WORDS} word limit.`,
       });
     }
-    if (Array.isArray(body.allowedActions) && body.allowedActions.length > maxActions) {
-      return res.status(400).json({
-        error: `Your plan (${tenant.plan}) allows up to ${maxActions} AI actions per agent.`,
+    if (Array.isArray(body.allowedActions)) {
+      const actionsCheck = canConsumeResource(store, tenantId, 'aiActions', {
+        absoluteValue: body.allowedActions.length,
+        previousValue: (agent.allowedActions || []).length,
       });
+      if (!actionsCheck.allowed) {
+        return res.status(actionsCheck.statusCode).json({
+          error: actionsCheck.message,
+          code: actionsCheck.code,
+          resource: actionsCheck.resource,
+          used: actionsCheck.used,
+          limit: actionsCheck.limit,
+          planId: actionsCheck.planId,
+        });
+      }
     }
     if (body.name?.trim()) agent.name = body.name.trim();
     if (body.description !== undefined) agent.description = body.description;
@@ -8497,13 +8754,37 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
   });
 
   app.patch('/api/v1/ai/v2/actions/:actionId', requireAuth, requirePermission('ai:manage'), (req, res) => {
+    const auth = req.auth!;
+    const tenantId = auth.tenantId;
+    const store = storeGetter();
     const { enabled, config } = req.body as { enabled?: boolean; config?: Record<string, unknown> };
-    setTenantActionOverride(req.auth!.tenantId, req.params.actionId, {
+    const existingOv = getTenantActionOverride(tenantId, req.params.actionId);
+    const wasEnabled = Boolean(existingOv?.enabled);
+    if (enabled && !wasEnabled) {
+      const currentEnabled = listRegisteredAIActions(tenantId).filter(
+        (a) => Boolean(getTenantActionOverride(tenantId, a.id)?.enabled)
+      ).length;
+      const check = canConsumeResource(store, tenantId, 'aiActions', {
+        absoluteValue: currentEnabled + 1,
+        previousValue: currentEnabled,
+      });
+      if (!check.allowed) {
+        return res.status(check.statusCode).json({
+          error: check.message,
+          code: check.code,
+          resource: check.resource,
+          used: check.used,
+          limit: check.limit,
+          planId: check.planId,
+        });
+      }
+    }
+    setTenantActionOverride(tenantId, req.params.actionId, {
       enabled: Boolean(enabled),
       config: config && typeof config === 'object' ? config : undefined,
     });
-    auditLogger(req.auth!.tenantId, req.auth!.name, `${enabled ? 'Enabled' : 'Disabled'} AI action ${req.params.actionId}`, 'ai_action', req.params.actionId);
-    res.json({ actions: listRegisteredAIActions(req.auth!.tenantId) });
+    auditLogger(tenantId, auth.name, `${enabled ? 'Enabled' : 'Disabled'} AI action ${req.params.actionId}`, 'ai_action', req.params.actionId);
+    res.json({ actions: listRegisteredAIActions(tenantId) });
   });
 
   app.post('/api/v1/ai/v2/actions/:actionId/test', requireAuth, requirePermission('ai:manage'), async (req, res) => {
@@ -8681,10 +8962,25 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     delete patch.timeoutMs;
 
     if (Array.isArray(rawBody.customActions)) {
-      const maxActions = getPlanActionLimit(tenant?.plan, tenant?.aiActionLimit);
-      if (rawBody.customActions.length > maxActions) {
-        return res.status(400).json({
-          error: `Your plan (${tenant?.plan || 'Starter'}) allows up to ${maxActions} actions per agent.`,
+      const prevCfg = getAgentRuntimeConfig(auth.tenantId, agent.id);
+      const prevEnabledCount = Array.isArray(prevCfg.customActions)
+        ? prevCfg.customActions.filter((c) => c && c.enabled !== false).length
+        : 0;
+      const nextEnabledCount = rawBody.customActions.filter(
+        (c) => c && (c as Record<string, unknown>).enabled !== false
+      ).length;
+      const actionsCheck = canConsumeResource(store, auth.tenantId, 'aiActions', {
+        absoluteValue: nextEnabledCount,
+        previousValue: prevEnabledCount,
+      });
+      if (!actionsCheck.allowed) {
+        return res.status(actionsCheck.statusCode).json({
+          error: actionsCheck.message,
+          code: actionsCheck.code,
+          resource: actionsCheck.resource,
+          used: actionsCheck.used,
+          limit: actionsCheck.limit,
+          planId: actionsCheck.planId,
         });
       }
       for (let i = 0; i < rawBody.customActions.length; i += 1) {
@@ -8946,5 +9242,5 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     }
   });
 
-  return { app, authService, outgoingDispatcher, hydrateAIWorkers, flushAIWorkers, hydrateSocialStore, flushSocialStore, hydrateCalendarStore, flushCalendarStore, hydrateStorageStore, flushStorageStore, hydrateStructuredKBStore, flushStructuredKBStore, hydrateSalesStore, flushSalesStore, hydrateTeamStore, flushTeamStore, hydrateNotificationStore, flushNotificationStore, stopBackgroundWorkers };
+  return { app, authService, outgoingDispatcher, hydrateAIWorkers, flushAIWorkers, hydrateSocialStore, flushSocialStore, hydrateCalendarStore, flushCalendarStore, hydrateStorageStore, flushStorageStore, hydrateStructuredKBStore, flushStructuredKBStore, hydrateSalesStore, flushSalesStore, hydrateTeamStore, flushTeamStore, hydrateNotificationStore, flushNotificationStore, hydrateProductivityStore, flushProductivityStore, hydrateSubscriptionStore, flushSubscriptionStore, stopBackgroundWorkers };
 }

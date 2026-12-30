@@ -10,6 +10,7 @@ interface TopBarProps {
   lang: Lang;
   onOpenMobileMenu: () => void;
   primaryAction?: ReactNode;
+  quickActions?: ReactNode;
   notificationBell?: ReactNode;
 }
 
@@ -21,6 +22,7 @@ export function TopBar({
   lang,
   onOpenMobileMenu,
   primaryAction,
+  quickActions,
   notificationBell,
 }: TopBarProps) {
   return (
@@ -62,7 +64,8 @@ export function TopBar({
         </div>
       </div>
 
-      <div className="flex items-center gap-3 shrink-0">
+      <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+        {quickActions}
         {primaryAction}
         {notificationBell}
         {tenantLogoUrl && (

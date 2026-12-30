@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Building2,
   Check,
+  CreditCard,
   KeyRound,
   Lock,
   Plus,
@@ -21,6 +22,7 @@ import type {
 import { canRemoveAccountAdmin } from '../lib/hierarchyCatalog.ts';
 import { getPlanActionLimit } from '../lib/aiCatalog.ts';
 import type { Lang } from '../lib/i18n.ts';
+import { PlatformSubscriptionsPanel } from '../components/PlatformSubscriptionsPanel.tsx';
 
 interface HierarchyPageProps {
   activeActor: ActiveActor;
@@ -48,6 +50,8 @@ interface HierarchyPageProps {
   onOpenBusinessTeam: (tenantId: string) => void;
   onCreateBusiness: (body: Partial<Tenant>) => Promise<void>;
   onToast: (msg: string, tone?: 'ok' | 'err') => void;
+  initialTab?: 'owner' | 'businesses' | 'subscriptions';
+  onReloadWorkspace?: () => Promise<void>;
 }
 
 export function HierarchyPage({
@@ -66,11 +70,25 @@ export function HierarchyPage({
   onOpenBusinessTeam,
   onCreateBusiness,
   onToast,
+  initialTab,
+  onReloadWorkspace,
 }: HierarchyPageProps) {
   const isAr = lang === 'ar';
   const isRootOwner = activeActor.role === 'owner';
   const isOwnerTier = activeActor.role === 'owner' || activeActor.role === 'owner_admin';
-  const [tab, setTab] = useState<'owner' | 'businesses'>(isOwnerTier ? 'owner' : 'businesses');
+  const [tab, setTab] = useState<'owner' | 'businesses' | 'subscriptions'>(
+    initialTab && (isOwnerTier || initialTab === 'businesses')
+      ? initialTab
+      : isOwnerTier
+        ? 'owner'
+        : 'businesses'
+  );
+
+  useEffect(() => {
+    if (initialTab && (isOwnerTier || initialTab === 'businesses')) {
+      setTab(initialTab);
+    }
+  }, [initialTab, isOwnerTier]);
 
   // Owner locked email/phone states
   const [claimPhone, setClaimPhone] = useState('');
@@ -137,6 +155,21 @@ export function HierarchyPage({
                 : `Businesses (${tenants.length})`}
             </span>
           </button>
+          {isOwnerTier && (
+            <button
+              type="button"
+              onClick={() => setTab('subscriptions')}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium cursor-pointer"
+              style={
+                tab === 'subscriptions'
+                  ? { backgroundColor: 'var(--ar-surface)', color: 'var(--ar-text)' }
+                  : { color: 'var(--ar-text-muted)' }
+              }
+            >
+              <CreditCard className="w-3.5 h-3.5" />
+              <span>{isAr ? 'الاشتراكات والباقات' : 'Subscriptions'}</span>
+            </button>
+          )}
         </div>
 
         <div className="text-xs" style={{ color: 'var(--ar-text-muted)' }}>
@@ -694,6 +727,16 @@ export function HierarchyPage({
             })}
           </div>
         </div>
+      )}
+
+      {/* TAB 3: PLATFORM MANUAL SUBSCRIPTIONS */}
+      {tab === 'subscriptions' && isOwnerTier && (
+        <PlatformSubscriptionsPanel
+          activeActor={activeActor}
+          lang={lang}
+          onToast={onToast}
+          onReloadWorkspace={onReloadWorkspace}
+        />
       )}
     </div>
   );

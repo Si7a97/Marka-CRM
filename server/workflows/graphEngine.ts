@@ -26,6 +26,10 @@ import {
   listWaitingExecutions,
   saveDurableExecution,
 } from './workflowStore.ts';
+import {
+  consumeMonthlyExecutionQuota,
+  enqueueAutomationEventSafely,
+} from '../subscriptions/entitlementService.ts';
 
 export interface GraphExecutionDeps {
   store: AppStoreData;
@@ -203,6 +207,51 @@ export async function startWorkflowGraphExecution(params: {
     graph.nodes[0];
 
   const execId = createExecutionId();
+
+  if (!testMode) {
+    const quotaKey = params.idempotencyKey
+      ? `graph:${workflow.id}:${params.idempotencyKey}`
+      : `graph:${workflow.id}:${execId}`;
+    const quota = consumeMonthlyExecutionQuota(deps.store, deps.tenantId, quotaKey);
+    if (!quota.allowed) {
+      const qReason =
+        quota.reason === 'subscription_expired' || quota.reason === 'subscription_suspended'
+          ? quota.reason
+          : 'monthly_limit_reached';
+      enqueueAutomationEventSafely(
+        deps.tenantId,
+        params.triggerEvent,
+        params.triggerPayload || {},
+        qReason
+      );
+      const queuedExec: DurableWorkflowExecution = {
+        id: execId,
+        tenantId: deps.tenantId,
+        workflowId: workflow.id,
+        workflowName: workflow.name,
+        pinnedVersion: workflow.publishedVersion || workflow.version,
+        contactId: params.contactId,
+        conversationId: params.conversationId,
+        triggerEvent: params.triggerEvent,
+        triggerIdempotencyKey: params.idempotencyKey,
+        testMode: false,
+        status: 'paused',
+        variables: {},
+        actionOutputs: {},
+        loopCounters: {},
+        executedIdempotencyKeys: [],
+        nodeTraces: [],
+        retryCount: 0,
+        finalOutcome: `${qReason}_queued`,
+        startedAt: now.toISOString(),
+        updatedAt: now.toISOString(),
+        durationMs: 0,
+      };
+      saveDurableExecution(queuedExec);
+      return queuedExec;
+    }
+  }
+
   const runtimeVars = buildRuntimeVariableContext({
     store: deps.store,
     tenantId: deps.tenantId,

@@ -27,6 +27,10 @@ import {
   normalizeToConditionGroup,
 } from './conditionEngine.ts';
 import { getAppMeta, isPostgresConfigured, saveAppMeta } from './postgresStore.ts';
+import {
+  consumeMonthlyExecutionQuota,
+  enqueueAutomationEventSafely,
+} from './subscriptions/entitlementService.ts';
 
 export const TRIGGER_LIBRARY_CATEGORIES: TriggerLibraryCategory[] = [
   'All Events',
@@ -2572,13 +2576,31 @@ export function publishEvent(
         continue;
       }
 
+      const executionId = `ex_${nowMs}_${crypto.randomBytes(3).toString('hex')}`;
+      const quotaRunKey = input.idempotencyKey
+        ? `evt:${wf.id}:${input.idempotencyKey}`
+        : `evt:${wf.id}:${executionId}`;
+      const quota = consumeMonthlyExecutionQuota(store, input.tenantId, quotaRunKey);
+      if (!quota.allowed) {
+        const qReason =
+          quota.reason === 'subscription_expired' || quota.reason === 'subscription_suspended'
+            ? quota.reason
+            : 'monthly_limit_reached';
+        enqueueAutomationEventSafely(input.tenantId, canonicalEventId, payload, qReason);
+        skippedWorkflows.push({
+          workflowId: wf.id,
+          workflowName: wf.name,
+          reason: `${qReason}_queued`,
+        });
+        continue;
+      }
+
       recent.push(nowMs);
       workflowRateBuckets.set(rateKey, recent);
       if (entityKey) {
         workflowLastRunByContact.set(`${input.tenantId}:${wf.id}:${entityKey}`, nowMs);
       }
 
-      const executionId = `ex_${nowMs}_${crypto.randomBytes(3).toString('hex')}`;
       wf.runsTotal += 1;
       wf.runsSuccess += 1;
       wf.lastRunAt = occurredAt;

@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Bell,
   CheckCircle2,
+  CheckSquare,
   Circle,
   Clock,
+  FileSpreadsheet,
   MessageSquare,
   Paperclip,
   Plus,
@@ -27,7 +29,13 @@ import type {
 import type { Lang } from '../lib/i18n.ts';
 import { teamApi, type TaskSummaryCounts } from '../lib/teamApi.ts';
 import { formatCurrency } from '../lib/format.ts';
+import { productivityApi, type SavedViewFilters } from '../lib/productivityApi.ts';
 import { MarkaFilePickerModal } from '../components/storage/MarkaFilePickerModal.tsx';
+import { ContextualTipBanner } from '../components/productivity/ContextualHelp.tsx';
+import { SavedViewsBar } from '../components/productivity/SavedViewsBar.tsx';
+import { BulkActionsBar, type BulkActionControl } from '../components/productivity/BulkActionsBar.tsx';
+import { SmartEmptyState } from '../components/productivity/SmartEmptyState.tsx';
+import { ImportAssistantModal } from '../components/productivity/ImportAssistantModal.tsx';
 
 interface TeamPageProps {
   tenantId: string;
@@ -60,6 +68,14 @@ export function TeamPage({
   const isAr = lang === 'ar';
   const [tab, setTab] = useState<TeamTab>('my');
   const [search, setSearch] = useState('');
+  const [priorityFilter, setPriorityFilter] = useState('all');
+  const [assigneeFilter, setAssigneeFilter] = useState('all');
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [bulkAssignee, setBulkAssignee] = useState('');
+  const [bulkStatus, setBulkStatus] = useState('');
+  const [bulkPriority, setBulkPriority] = useState('');
+  const [bulkDueDate, setBulkDueDate] = useState('');
+  const [showImport, setShowImport] = useState(false);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [notesByTask, setNotesByTask] = useState<Record<string, TeamTaskNote[]>>({});
   const [summary, setSummary] = useState<TaskSummaryCounts>({ myOpen: 0, teamOpen: 0, today: 0, overdue: 0, completed: 0 });
@@ -175,6 +191,83 @@ export function TeamPage({
 
   const isTaskTab = ['my', 'team', 'today', 'upcoming', 'overdue', 'completed'].includes(tab);
 
+  const visibleTasks = useMemo(() => {
+    return tasks.filter((tk) => {
+      if (priorityFilter !== 'all' && (tk.priority || 'medium') !== priorityFilter) return false;
+      if (assigneeFilter !== 'all') {
+        if (assigneeFilter === 'unassigned' && tk.assignedUserId) return false;
+        if (assigneeFilter !== 'unassigned' && tk.assignedUserId !== assigneeFilter) return false;
+      }
+      return true;
+    });
+  }, [tasks, priorityFilter, assigneeFilter]);
+
+  const currentFilters: SavedViewFilters = useMemo(
+    () => ({
+      teamView: isTaskTab ? tab : undefined,
+      search: search || undefined,
+      priority: priorityFilter !== 'all' ? priorityFilter : undefined,
+      assignedUserId: assigneeFilter !== 'all' ? assigneeFilter : undefined,
+    }),
+    [isTaskTab, tab, search, priorityFilter, assigneeFilter]
+  );
+
+  const bulkActions: BulkActionControl[] = [
+    ...(bulkAssignee
+      ? [
+          {
+            id: 'assign',
+            labelEn: 'Assign',
+            labelAr: 'إسناد',
+            onExecute: () =>
+              productivityApi.bulkTasks(selectedIds, 'assign', {
+                assignedUserId: bulkAssignee === '__none__' ? null : bulkAssignee,
+              }),
+          },
+        ]
+      : []),
+    ...(bulkStatus
+      ? [
+          {
+            id: 'status',
+            labelEn: 'Set Status',
+            labelAr: 'تغيير الحالة',
+            onExecute: () => productivityApi.bulkTasks(selectedIds, 'status', { status: bulkStatus }),
+          },
+        ]
+      : []),
+    ...(bulkPriority
+      ? [
+          {
+            id: 'priority',
+            labelEn: 'Set Priority',
+            labelAr: 'الأولوية',
+            onExecute: () => productivityApi.bulkTasks(selectedIds, 'priority', { priority: bulkPriority }),
+          },
+        ]
+      : []),
+    ...(bulkDueDate
+      ? [
+          {
+            id: 'due_date',
+            labelEn: 'Set Due Date',
+            labelAr: 'تاريخ الاستحقاق',
+            onExecute: () =>
+              productivityApi.bulkTasks(selectedIds, 'due_date', {
+                dueAt: new Date(bulkDueDate).toISOString(),
+              }),
+          },
+        ]
+      : []),
+    {
+      id: 'delete',
+      labelEn: 'Delete',
+      labelAr: 'حذف',
+      destructive: true,
+      onExecute: () => productivityApi.bulkTasks(selectedIds, 'delete'),
+    },
+  ];
+
   return (
     <div className="p-4 sm:p-6 space-y-5 max-w-[1440px] mx-auto">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -186,15 +279,25 @@ export function TeamPage({
             {isAr ? 'تنظيم مهام الفريق والملاحظات الداخلية والإشعارات ومتابعة الأداء.' : 'Coordinate tasks, internal notes with @mentions, notifications, and team workload.'}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => setCreateOpen(true)}
-          className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-sm font-medium text-white cursor-pointer"
-          style={{ backgroundColor: 'var(--ar-primary)' }}
-        >
-          <Plus size={15} />
-          {isAr ? 'مهمة جديدة' : 'New Task'}
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowImport(true)}
+            className="ar-btn-secondary flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium cursor-pointer"
+          >
+            <FileSpreadsheet size={14} />
+            {isAr ? 'استيراد مهام' : 'Import Tasks'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setCreateOpen(true)}
+            className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-sm font-medium text-white cursor-pointer"
+            style={{ backgroundColor: 'var(--ar-primary)' }}
+          >
+            <Plus size={15} />
+            {isAr ? 'مهمة جديدة' : 'New Task'}
+          </button>
+        </div>
       </div>
 
       {/* Tabs */}
@@ -203,7 +306,10 @@ export function TeamPage({
           <button
             key={item.key}
             type="button"
-            onClick={() => setTab(item.key)}
+            onClick={() => {
+              setTab(item.key);
+              setSelectedIds([]);
+            }}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap cursor-pointer"
             style={
               tab === item.key
@@ -230,39 +336,170 @@ export function TeamPage({
       {/* Task Views */}
       {isTaskTab && (
         <div className="space-y-3">
-          <div className="relative max-w-sm">
-            <Search size={14} className="absolute top-1/2 -translate-y-1/2 start-3" style={{ color: 'var(--ar-text-muted)' }} />
-            <input
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder={isAr ? 'ابحث في المهام...' : 'Search tasks...'}
-              className="w-full ps-9 pe-3 py-2 rounded-lg border text-sm"
-              style={{ backgroundColor: 'var(--ar-surface)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
-            />
+          <ContextualTipBanner
+            tipId="tasks_productivity_tip"
+            titleEn="Work faster"
+            titleAr="أنجز بسرعة"
+            bodyEn="Save your favorite task filters as Views, select multiple tasks for bulk updates, or import task lists from Excel/CSV."
+            bodyAr="احفظ فلاتر المهام كعروض جاهزة، وحدد عدة مهام لتعديلها جماعيًا، أو استورد قوائم المهام من Excel وCSV."
+            lang={lang}
+          />
+          <SavedViewsBar
+            entity="tasks"
+            currentFilters={currentFilters}
+            lang={lang}
+            onApplyFilters={(filters) => {
+              if (filters.teamView && ['my', 'team', 'today', 'upcoming', 'overdue', 'completed'].includes(filters.teamView)) {
+                setTab(filters.teamView as TeamTab);
+              }
+              setSearch(filters.search || '');
+              setPriorityFilter(filters.priority || 'all');
+              setAssigneeFilter(filters.assignedUserId || 'all');
+            }}
+            onToast={onToast}
+          />
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative flex-1 min-w-[200px] max-w-sm">
+              <Search size={14} className="absolute top-1/2 -translate-y-1/2 start-3" style={{ color: 'var(--ar-text-muted)' }} />
+              <input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder={isAr ? 'ابحث في المهام...' : 'Search tasks...'}
+                className="w-full ps-9 pe-3 py-2 rounded-lg border text-sm"
+                style={{ backgroundColor: 'var(--ar-surface)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+              />
+            </div>
+            <select
+              value={priorityFilter}
+              onChange={(e) => setPriorityFilter(e.target.value)}
+              className="ar-input h-9 rounded-lg px-2.5 text-xs"
+            >
+              <option value="all">{isAr ? 'كل الأولويات' : 'All priorities'}</option>
+              <option value="low">{isAr ? 'منخفضة' : 'Low'}</option>
+              <option value="medium">{isAr ? 'متوسطة' : 'Medium'}</option>
+              <option value="high">{isAr ? 'مرتفعة' : 'High'}</option>
+              <option value="urgent">{isAr ? 'عاجلة' : 'Urgent'}</option>
+            </select>
+            <select
+              value={assigneeFilter}
+              onChange={(e) => setAssigneeFilter(e.target.value)}
+              className="ar-input h-9 rounded-lg px-2.5 text-xs"
+            >
+              <option value="all">{isAr ? 'كل الأعضاء' : 'All assignees'}</option>
+              <option value="unassigned">{isAr ? 'غير مسند' : 'Unassigned'}</option>
+              {users.map((u) => (
+                <option key={u.id} value={u.id}>{u.name}</option>
+              ))}
+            </select>
           </div>
+
+          <BulkActionsBar
+            selectedCount={selectedIds.length}
+            totalMatchingCount={visibleTasks.length}
+            onSelectAllMatching={() => setSelectedIds(visibleTasks.map((t) => t.id))}
+            onClearSelection={() => setSelectedIds([])}
+            actions={bulkActions}
+            lang={lang}
+            extraControls={
+              <>
+                <select
+                  value={bulkAssignee}
+                  onChange={(e) => setBulkAssignee(e.target.value)}
+                  className="ar-input h-7 rounded-md px-2 text-[11px]"
+                >
+                  <option value="">{isAr ? 'المسؤول...' : 'Owner...'}</option>
+                  <option value="__none__">{isAr ? 'إلغاء الإسناد' : 'Unassign'}</option>
+                  {users.map((u) => (
+                    <option key={u.id} value={u.id}>{u.name}</option>
+                  ))}
+                </select>
+                <select
+                  value={bulkStatus}
+                  onChange={(e) => setBulkStatus(e.target.value)}
+                  className="ar-input h-7 rounded-md px-2 text-[11px]"
+                >
+                  <option value="">{isAr ? 'الحالة...' : 'Status...'}</option>
+                  <option value="open">{isAr ? 'مفتوحة' : 'Open'}</option>
+                  <option value="in_progress">{isAr ? 'قيد التنفيذ' : 'In Progress'}</option>
+                  <option value="done">{isAr ? 'مكتملة' : 'Done'}</option>
+                  <option value="cancelled">{isAr ? 'ملغاة' : 'Cancelled'}</option>
+                </select>
+                <select
+                  value={bulkPriority}
+                  onChange={(e) => setBulkPriority(e.target.value)}
+                  className="ar-input h-7 rounded-md px-2 text-[11px]"
+                >
+                  <option value="">{isAr ? 'الأولوية...' : 'Priority...'}</option>
+                  <option value="low">{isAr ? 'منخفضة' : 'Low'}</option>
+                  <option value="medium">{isAr ? 'متوسطة' : 'Medium'}</option>
+                  <option value="high">{isAr ? 'مرتفعة' : 'High'}</option>
+                  <option value="urgent">{isAr ? 'عاجلة' : 'Urgent'}</option>
+                </select>
+                <input
+                  type="date"
+                  value={bulkDueDate}
+                  onChange={(e) => setBulkDueDate(e.target.value)}
+                  className="ar-input h-7 rounded-md px-2 text-[11px]"
+                />
+              </>
+            }
+            onComplete={(res) => {
+              if (res.succeeded > 0) {
+                setSelectedIds([]);
+                void loadTasks();
+              }
+            }}
+          />
 
           {loading ? (
             <div className="py-12 text-center text-sm" style={{ color: 'var(--ar-text-muted)' }}>{isAr ? 'جاري التحميل...' : 'Loading tasks...'}</div>
-          ) : tasks.length === 0 ? (
-            <div className="rounded-xl border p-12 text-center text-sm" style={{ backgroundColor: 'var(--ar-surface)', borderColor: 'var(--ar-border)', color: 'var(--ar-text-muted)' }}>
-              {isAr ? 'لا توجد مهام في هذا القسم.' : 'No tasks in this view.'}
-            </div>
+          ) : visibleTasks.length === 0 ? (
+            <SmartEmptyState
+              compact
+              icon={CheckSquare}
+              title={isAr ? 'لا توجد مهام في هذا العرض' : 'No tasks in this view'}
+              description={
+                isAr
+                  ? 'أنشئ مهمة جديدة لتنسيق متابعات الفريق أو استورد المهام من ملف Excel/CSV.'
+                  : 'Create a task to coordinate follow-ups or import tasks from an Excel/CSV file.'
+              }
+              primaryLabel={isAr ? 'مهمة جديدة' : 'New Task'}
+              onPrimary={() => setCreateOpen(true)}
+              secondaryLabel={isAr ? 'استيراد مهام' : 'Import Tasks'}
+              onSecondary={() => setShowImport(true)}
+            />
           ) : (
             <div className="space-y-2">
-              {tasks.map((task) => {
+              {visibleTasks.map((task) => {
                 const assignee = users.find((u) => u.id === task.assignedUserId);
                 const contact = contacts.find((c) => c.id === task.contactId);
                 const opp = opportunities.find((o) => o.id === task.opportunityId);
                 const prio = task.priority || 'medium';
                 const notes = notesByTask[task.id] || [];
                 const overdue = task.status !== 'done' && task.status !== 'cancelled' && Date.parse(task.dueAt) < Date.now();
+                const checked = selectedIds.includes(task.id);
                 return (
                   <div
                     key={task.id}
                     className="rounded-xl border p-3.5 flex flex-wrap items-center justify-between gap-3"
-                    style={{ backgroundColor: 'var(--ar-surface)', borderColor: 'var(--ar-border)' }}
+                    style={{
+                      backgroundColor: checked ? 'var(--ar-primary-soft)' : 'var(--ar-surface)',
+                      borderColor: checked ? 'var(--ar-primary)' : 'var(--ar-border)',
+                    }}
                   >
                     <div className="flex items-start gap-3 min-w-0 flex-1">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() =>
+                          setSelectedIds((prev) =>
+                            prev.includes(task.id) ? prev.filter((x) => x !== task.id) : [...prev, task.id]
+                          )
+                        }
+                        className="mt-1"
+                        aria-label={`Select ${task.title}`}
+                      />
                       <button type="button" onClick={() => void toggleDone(task)} className="mt-0.5 cursor-pointer" style={{ color: task.status === 'done' ? '#059669' : 'var(--ar-text-muted)' }}>
                         {task.status === 'done' ? <CheckCircle2 size={18} /> : <Circle size={18} />}
                       </button>
@@ -522,6 +759,15 @@ export function TeamPage({
           }}
         />
       )}
+      <ImportAssistantModal
+        open={showImport}
+        entity="tasks"
+        lang={lang}
+        onClose={() => setShowImport(false)}
+        onCompleted={() => {
+          void loadTasks();
+        }}
+      />
     </div>
   );
 }

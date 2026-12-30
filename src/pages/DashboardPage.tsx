@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import {
   Area,
   AreaChart,
@@ -9,9 +10,10 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { ArrowUpRight, Calendar, Layers } from 'lucide-react';
-import type { DashboardSummary, Tenant } from '../types.ts';
-import { getPlanActionLimit } from '../lib/aiCatalog.ts';
+import { ArrowUpRight, Calendar, Clock, Infinity as InfinityIcon, Layers } from 'lucide-react';
+import type { DashboardSummary, SubscriptionEntitlementSnapshot, Tenant } from '../types.ts';
+import { getPlanActionLimit, getSubscriptionPlanSpec } from '../lib/aiCatalog.ts';
+import { subscriptionApi } from '../lib/subscriptionApi.ts';
 import { formatCurrency } from '../lib/format.ts';
 import { t, type Lang, type PageKey } from '../lib/i18n.ts';
 import { Avatar } from '../components/Avatar.tsx';
@@ -34,6 +36,27 @@ export function DashboardPage({
   onNavigate,
 }: DashboardPageProps) {
   const isAr = lang === 'ar';
+  const [subSnapshot, setSubSnapshot] = useState<SubscriptionEntitlementSnapshot | null>(null);
+
+  useEffect(() => {
+    if (!tenant?.id) {
+      setSubSnapshot(null);
+      return;
+    }
+    let cancelled = false;
+    subscriptionApi
+      .getCurrentSubscription()
+      .then((res) => {
+        if (!cancelled) setSubSnapshot(res.snapshot);
+      })
+      .catch(() => {
+        if (!cancelled) setSubSnapshot(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [tenant?.id, tenant?.plan]);
+
   if (loading || !summary) {
     return (
       <div className="p-6 max-w-[1360px] mx-auto space-y-6">
@@ -262,61 +285,92 @@ export function DashboardPage({
         ))}
       </section>
 
-      {/* Plan, Dates & Quota Usage (no subscription monetary amounts) */}
+      {/* Plan, Dates & Quota Usage (Read-only — no subscription monetary amounts) */}
       {tenant && (() => {
-        const actionLimit = getPlanActionLimit(tenant.plan, tenant.aiActionLimit);
-        const startDate = tenant.createdAt
-          ? new Date(tenant.createdAt).toLocaleDateString(isAr ? 'ar-EG' : 'en-US', {
-              year: 'numeric',
-              month: 'short',
-              day: 'numeric',
-            })
-          : null;
+        const planSpec = subSnapshot?.plan || getSubscriptionPlanSpec(tenant.plan, tenant.aiActionLimit);
+        const actionLimit = subSnapshot?.plan.limits.aiActions || getPlanActionLimit(tenant.plan, tenant.aiActionLimit);
+        const locale = isAr ? 'ar-EG' : 'en-US';
+        const fmtDate = (iso?: string) => {
+          if (!iso) return null;
+          const ms = Date.parse(iso);
+          if (!Number.isFinite(ms)) return null;
+          return new Date(ms).toLocaleDateString(locale, {
+            year: 'numeric',
+            month: 'short',
+            day: 'numeric',
+          });
+        };
+        const startDate = fmtDate(subSnapshot?.subscription.startDate || tenant.createdAt);
+        const expirationDate = fmtDate(subSnapshot?.subscription.expirationDate);
+        const effectiveStatus = subSnapshot?.effectiveStatus || (tenant.status === 'active' ? 'ACTIVE' : 'SUSPENDED');
         const statusLabel =
-          tenant.status === 'active'
-            ? isAr
-              ? 'نشطة'
-              : 'Active'
-            : tenant.status === 'trial'
-              ? isAr
-                ? 'تجريبية'
-                : 'Trial'
-              : isAr
-                ? 'موقوفة'
-                : 'Suspended';
+          effectiveStatus === 'ACTIVE'
+            ? isAr ? 'نشط' : 'Active'
+            : effectiveStatus === 'EXPIRED'
+              ? isAr ? 'منتهي' : 'Expired'
+              : isAr ? 'معلق' : 'Suspended';
         const statusColor =
-          tenant.status === 'active'
+          effectiveStatus === 'ACTIVE'
             ? 'var(--ar-success)'
-            : tenant.status === 'trial'
+            : effectiveStatus === 'EXPIRED'
               ? 'var(--ar-warning)'
               : 'var(--ar-danger)';
-        const usageItems = [
-          {
-            label: isAr ? 'الرسائل الشهرية' : 'Monthly Messages',
-            used: summary.usage.messagesThisMonth,
-            limit: summary.usage.messagesLimit,
-          },
-          {
-            label: isAr ? 'طلبات الذكاء الاصطناعي' : 'AI Requests',
-            used: summary.usage.aiRequestsThisMonth,
-            limit: summary.usage.aiRequestsLimit,
-          },
-          {
-            label: isAr ? 'جهات الاتصال' : 'Contacts',
-            used: summary.usage.contactsCount,
-            limit: summary.usage.contactsLimit,
-          },
-          {
-            label: isAr ? 'أعضاء الفريق' : 'Team Members',
-            used: summary.usage.usersCount,
-            limit: summary.usage.usersLimit,
-          },
-          {
-            label: isAr ? 'الأتمتة النشطة' : 'Active Workflows',
-            used: summary.usage.activeWorkflows,
-            limit: summary.usage.workflowsLimit,
-          },
-        ];
+
+        const usageItems = subSnapshot
+          ? [
+              {
+                label: isAr ? 'أعضاء الفريق' : 'Team Members',
+                used: subSnapshot.usage.teamMembers.used,
+                limit: subSnapshot.usage.teamMembers.limit,
+              },
+              {
+                label: isAr ? 'الأتمتة النشطة' : 'Active Workflows',
+                used: subSnapshot.usage.activeWorkflows.used,
+                limit: subSnapshot.usage.activeWorkflows.limit,
+              },
+              {
+                label: isAr ? 'التنفيذات الشهرية' : 'Monthly Executions',
+                used: subSnapshot.usage.monthlyExecutions.used,
+                limit: subSnapshot.usage.monthlyExecutions.limit,
+              },
+              {
+                label: isAr ? 'حسابات التواصل' : 'Social Accounts',
+                used: subSnapshot.usage.connectedSocialAccounts.used,
+                limit: subSnapshot.usage.connectedSocialAccounts.limit,
+              },
+              {
+                label: isAr ? 'مسارات المبيعات وصفحات الحجز' : 'Pipelines & Bookings',
+                used: subSnapshot.usage.pipelines.used + subSnapshot.usage.bookingPages.used,
+                limit: subSnapshot.usage.pipelines.limit + subSnapshot.usage.bookingPages.limit,
+              },
+            ]
+          : [
+              {
+                label: isAr ? 'أعضاء الفريق' : 'Team Members',
+                used: summary.usage.usersCount,
+                limit: summary.usage.usersLimit,
+              },
+              {
+                label: isAr ? 'الأتمتة النشطة' : 'Active Workflows',
+                used: summary.usage.activeWorkflows,
+                limit: summary.usage.workflowsLimit,
+              },
+              {
+                label: isAr ? 'التنفيذات الشهرية' : 'Monthly Executions',
+                used: summary.usage.messagesThisMonth,
+                limit: summary.usage.messagesLimit,
+              },
+              {
+                label: isAr ? 'إجراءات الذكاء' : 'AI Actions',
+                used: actionLimit,
+                limit: actionLimit,
+              },
+              {
+                label: isAr ? 'كلمات تعليمات AI' : 'AI Prompt Words',
+                used: 0,
+                limit: planSpec.limits.aiSystemPromptWords,
+              },
+            ];
 
         return (
           <section className="ar-surface rounded-xl p-5 space-y-5">
@@ -334,13 +388,17 @@ export function DashboardPage({
                   </div>
                   <div className="flex flex-wrap items-center gap-2.5 mt-0.5">
                     <h2 className="font-display font-bold text-base" style={{ color: 'var(--ar-text)' }}>
-                      {tenant.plan}
+                      {planSpec.name}
                     </h2>
                     <span className="text-xs font-medium" style={{ color: statusColor }}>
                       {statusLabel}
                     </span>
                     <span className="text-xs tabular-nums" style={{ color: 'var(--ar-text-secondary)' }}>
                       · {isAr ? `${actionLimit} إجراء ذكاء / وكيل` : `${actionLimit} AI actions / agent`}
+                      {' · '}
+                      {isAr
+                        ? `${planSpec.limits.aiSystemPromptWords.toLocaleString()} كلمة`
+                        : `${planSpec.limits.aiSystemPromptWords.toLocaleString()} prompt words`}
                     </span>
                   </div>
                 </div>
@@ -358,6 +416,21 @@ export function DashboardPage({
                     </span>
                   </div>
                 )}
+                {expirationDate && (
+                  <div className="flex items-center gap-1.5 tabular-nums">
+                    <Clock className="w-3.5 h-3.5" style={{ color: subSnapshot?.isExpired ? 'var(--ar-warning)' : 'var(--ar-text-muted)' }} />
+                    <span style={{ color: 'var(--ar-text-muted)' }}>
+                      {isAr ? 'ينتهي:' : 'Expires:'}
+                    </span>
+                    <span className="font-medium" style={{ color: subSnapshot?.isExpired ? 'var(--ar-warning)' : 'var(--ar-text)' }}>
+                      {expirationDate}
+                    </span>
+                  </div>
+                )}
+                <span className="inline-flex items-center gap-1 text-[11px]" style={{ color: 'var(--ar-success)' }}>
+                  <InfinityIcon className="w-3.5 h-3.5" />
+                  <span>{isAr ? 'جهات الاتصال والتخزين والرسائل غير محدودة' : 'Contacts, Storage & Messages Unlimited'}</span>
+                </span>
               </div>
             </div>
 

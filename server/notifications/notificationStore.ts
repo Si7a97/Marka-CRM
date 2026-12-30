@@ -886,3 +886,14 @@ export function setSweepFlag(
   state.sweepFlags[bucket][key] = value;
   schedulePersist();
 }
+
+export function resetNotificationStoreForTests(): void {
+  if (flushTimer) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+  state = structuredClone(DEFAULT_STATE);
+  hydrated = true;
+  rateBuckets.clear();
+}
+

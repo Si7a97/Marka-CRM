@@ -10,6 +10,7 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  CreditCard,
   Download,
   GitBranch,
   Globe,
@@ -49,10 +50,11 @@ import type {
   WhatsAppSession,
 } from '../types.ts';
 import { api, type TenantArchiveMetadata } from '../lib/api.ts';
-import { PLAN_TIERS, getPlanActionLimit, type AIActionLimit } from '../lib/aiCatalog.ts';
+import { getPlanActionLimit, getSubscriptionPlanSpec, type AIActionLimit } from '../lib/aiCatalog.ts';
 import { formatCurrency, formatRelativeTime } from '../lib/format.ts';
 import type { Lang } from '../lib/i18n.ts';
 import { AISettingsPanel } from '../components/AISettingsPanel.tsx';
+import { CustomerSubscriptionPanel } from '../components/CustomerSubscriptionPanel.tsx';
 import { GoHighLevelSettingsPanel } from '../components/GoHighLevelSettingsPanel.tsx';
 import { SocialMediaSettingsPanel } from '../components/SocialMediaSettingsPanel.tsx';
 import { GoogleWorkspaceSettingsPanel } from '../components/GoogleWorkspaceSettingsPanel.tsx';
@@ -60,7 +62,7 @@ import { MyProfileSettingsPanel } from '../components/MyProfileSettingsPanel.tsx
 import { SnippetsSettingsPanel } from '../components/SnippetsSettingsPanel.tsx';
 import { TeamManagementPanel } from '../components/TeamManagementPanel.tsx';
 
-export type SettingsTab = 'profile' | 'snippets' | 'whatsapp' | 'social' | 'integrations' | 'company' | 'team' | 'schema' | 'ai' | 'platform' | 'audit';
+export type SettingsTab = 'profile' | 'snippets' | 'subscription' | 'whatsapp' | 'social' | 'integrations' | 'company' | 'team' | 'schema' | 'ai' | 'platform' | 'audit';
 type QuickAddKind = 'tag' | 'opportunity' | 'stage';
 
 interface SettingsPageProps {
@@ -127,10 +129,11 @@ interface SettingsPageProps {
   aiProviders: AIProviderConfig[];
   aiAgents: AIAgent[];
   knowledgeDocs: KnowledgeDocument[];
-  onUpdateTenantPlan: (
+  onUpdateTenantPlan?: (
     targetTenantId: string,
     body: { plan: string; aiActionLimit: AIActionLimit }
   ) => Promise<void>;
+  onOpenPlatformSubscriptions?: () => void;
   onCreateAIProvider: (body: Partial<AIProviderConfig>) => Promise<void>;
   onDeleteAIProvider: (id: string) => Promise<void>;
   onCreateAgent: (body: Partial<AIAgent>) => Promise<AIAgent>;
@@ -195,7 +198,7 @@ export function SettingsPage({
   aiProviders,
   aiAgents,
   knowledgeDocs,
-  onUpdateTenantPlan,
+  onOpenPlatformSubscriptions,
   onCreateAIProvider,
   onDeleteAIProvider,
   onCreateAgent,
@@ -571,6 +574,7 @@ export function SettingsPage({
   const settingsTabs: ReadonlyArray<readonly [SettingsTab, string, boolean]> = [
     ['company', isAr ? 'ملف البزنس' : 'Business Profile', canSeeBusinessMgmt],
     ['team', isAr ? 'الفريق والصلاحيات' : 'Team & Roles', canSeeBusinessMgmt],
+    ['subscription', isAr ? 'الاشتراك والاستخدام' : 'Subscription & Usage', true],
     ['schema', isAr ? 'التاجات والبايب لاين' : 'Tags & Pipeline', isPlatformScope],
     ['profile', isAr ? 'الملف الشخصي' : 'My Profile', true],
     ['snippets', isAr ? 'القوالب السريعة' : 'Snippets', true],
@@ -692,6 +696,7 @@ export function SettingsPage({
                 >
                   {k === 'profile' && <User className="w-3.5 h-3.5" />}
                   {k === 'snippets' && <MessageSquareQuote className="w-3.5 h-3.5" />}
+                  {k === 'subscription' && <CreditCard className="w-3.5 h-3.5" />}
                   {k === 'social' && <Globe className="w-3.5 h-3.5" />}
                   {k === 'integrations' && <Plug className="w-3.5 h-3.5" />}
                   <span>{label}</span>
@@ -699,6 +704,10 @@ export function SettingsPage({
               ))}
           </div>
         </div>
+      )}
+
+      {tab === 'subscription' && (
+        <CustomerSubscriptionPanel tenantId={tenant.id} lang={lang} onToast={onToast} />
       )}
 
       {tab === 'profile' && (
@@ -1973,7 +1982,11 @@ export function SettingsPage({
           agents={aiAgents}
           knowledgeDocs={knowledgeDocs}
           lang={lang}
-          onJumpToPlans={() => setTab('platform')}
+          onJumpToPlans={() =>
+            isOwnerTier && onOpenPlatformSubscriptions
+              ? onOpenPlatformSubscriptions()
+              : setTab('subscription')
+          }
           onCreateProvider={onCreateAIProvider}
           onDeleteProvider={onDeleteAIProvider}
           onCreateAgent={onCreateAgent}
@@ -2012,11 +2025,24 @@ export function SettingsPage({
           )}
 
           <div className="ar-surface rounded-xl p-5 space-y-4">
-            <h3 className="font-display font-semibold text-sm" style={{ color: 'var(--ar-text)' }}>
-              {isAr ? 'حسابات الشركات (مساحات العمل المعزولة)' : 'Platform Tenants (Isolated Workspaces)'}
-            </h3>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="font-display font-semibold text-sm" style={{ color: 'var(--ar-text)' }}>
+                {isAr ? 'حسابات الشركات (مساحات العمل المعزولة)' : 'Platform Tenants (Isolated Workspaces)'}
+              </h3>
+              {isOwnerTier && onOpenPlatformSubscriptions && (
+                <button
+                  type="button"
+                  onClick={onOpenPlatformSubscriptions}
+                  className="ar-btn-primary inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer"
+                >
+                  <CreditCard className="w-3.5 h-3.5" />
+                  <span>{isAr ? 'إدارة الاشتراكات والباقات' : 'Manage Subscriptions'}</span>
+                </button>
+              )}
+            </div>
             <div className="divide-y" style={{ borderColor: 'var(--ar-border-subtle)' }}>
               {tenants.map((ten) => {
+                const spec = getSubscriptionPlanSpec(ten.plan, ten.aiActionLimit);
                 const limit = getPlanActionLimit(ten.plan, ten.aiActionLimit);
                 return (
                 <div key={ten.id} className="flex flex-wrap items-center justify-between py-3 gap-3">
@@ -2027,29 +2053,12 @@ export function SettingsPage({
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
-                    <select
-                      aria-label={isAr ? `باقة ${ten.name}` : `${ten.name} plan`}
-                      value={ten.plan}
-                      onChange={async (e) => {
-                        const selected = PLAN_TIERS.find((p) => p.name === e.target.value);
-                        if (!selected) return;
-                        try {
-                          await onUpdateTenantPlan(ten.id, {
-                            plan: selected.name,
-                            aiActionLimit: selected.aiActionLimit,
-                          });
-                        } catch (err) {
-                          onToast(err instanceof Error ? err.message : 'Failed to update plan.', 'err');
-                        }
-                      }}
-                      className="ar-input rounded-md px-2.5 py-1.5 text-xs font-medium cursor-pointer tabular-nums"
+                    <span
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-semibold tabular-nums"
+                      style={{ backgroundColor: 'var(--ar-surface-muted)', color: 'var(--ar-text)' }}
                     >
-                      {PLAN_TIERS.map((tier) => (
-                        <option key={tier.name} value={tier.name}>
-                          {isAr ? `${tier.labelAr} (${tier.aiActionLimit} AI)` : `${tier.name} (${tier.aiActionLimit} AI)`}
-                        </option>
-                      ))}
-                    </select>
+                      {spec.name} ({limit} AI)
+                    </span>
                     <div className="relative">
                       <button
                         type="button"

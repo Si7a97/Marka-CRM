@@ -481,10 +481,10 @@ export const api = {
     request<{ tenant: Tenant }>('/tenants', tenantId, { method: 'POST', body: JSON.stringify(body) }),
   updateTenant: (tenantId: string, body: Partial<Tenant>) =>
     request<{ tenant: Tenant }>('/tenants/current', tenantId, { method: 'PATCH', body: JSON.stringify(body) }),
-  updateTenantPlan: (targetTenantId: string, body: { plan: string; aiActionLimit: 5 | 10 | 20 }) =>
+  updateTenantPlan: (targetTenantId: string, body: { plan: string; aiActionLimit: 5 | 10 | 20; confirmed?: boolean }) =>
     request<{ tenant: Tenant }>(`/tenants/${targetTenantId}/plan`, targetTenantId, {
       method: 'PATCH',
-      body: JSON.stringify(body),
+      body: JSON.stringify({ ...body, confirmed: body.confirmed ?? true }),
     }),
   listTenantArchives: () =>
     request<{ archives: TenantArchiveMetadata[] }>('/tenants/archives', ''),

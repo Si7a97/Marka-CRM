@@ -16,6 +16,7 @@ import type {
   ReminderChannel,
 } from '../../src/types.ts';
 import { hasPermission, type AuthService } from '../auth.ts';
+import { canConsumeResource } from '../subscriptions/entitlementService.ts';
 import {
   computeAvailableSlots,
   formatDateInZone,
@@ -998,7 +999,19 @@ export function registerCalendarRoutes(app: Express, deps: CalendarRouteDeps): v
 
   app.post('/api/v1/booking-pages', requireAuth, requirePerm('settings:manage'), (req: Request, res: Response) => {
     const tenantId = req.auth!.tenantId;
-    const tenant = storeGetter().tenants.find((t) => t.id === tenantId);
+    const store = storeGetter();
+    const limitCheck = canConsumeResource(store, tenantId, 'bookingPages');
+    if (!limitCheck.allowed) {
+      return res.status(limitCheck.statusCode).json({
+        error: limitCheck.message,
+        code: limitCheck.code,
+        resource: limitCheck.resource,
+        used: limitCheck.used,
+        limit: limitCheck.limit,
+        planId: limitCheck.planId,
+      });
+    }
+    const tenant = store.tenants.find((t) => t.id === tenantId);
     const defaultCal = ensureDefaultCalendarForTenant(tenantId, tenant?.timezone || 'Africa/Cairo');
     const b = req.body || {};
     const title = String(b.title || '').trim();
@@ -1080,6 +1093,17 @@ export function registerCalendarRoutes(app: Express, deps: CalendarRouteDeps): v
 
   app.post('/api/v1/booking-pages/:id/duplicate', requireAuth, requirePerm('settings:manage'), (req: Request, res: Response) => {
     const tenantId = req.auth!.tenantId;
+    const limitCheck = canConsumeResource(storeGetter(), tenantId, 'bookingPages');
+    if (!limitCheck.allowed) {
+      return res.status(limitCheck.statusCode).json({
+        error: limitCheck.message,
+        code: limitCheck.code,
+        resource: limitCheck.resource,
+        used: limitCheck.used,
+        limit: limitCheck.limit,
+        planId: limitCheck.planId,
+      });
+    }
     const orig = getBookingPage(tenantId, req.params.id);
     if (!orig) return res.status(404).json({ error: 'Booking page not found.' });
     const nowIso = new Date().toISOString();

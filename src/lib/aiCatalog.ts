@@ -1,3 +1,9 @@
+import type {
+  SubscriptionPlanConfig,
+  SubscriptionPlanId,
+  SubscriptionUnlimitedFeature,
+} from '../types.ts';
+
 export type AIActionLimit = 5 | 10 | 20;
 
 export interface AIActionDefinition {
@@ -10,46 +16,135 @@ export interface AIActionDefinition {
 export const MAX_AGENT_PROMPT_WORDS = 6000;
 export const MAX_HANDOFF_RULES_WORDS = 500;
 
+export const UNLIMITED_PLAN_FEATURES: SubscriptionUnlimitedFeature[] = [
+  { key: 'contacts', labelEn: 'Unlimited Contacts & Custom Fields', labelAr: 'جهات اتصال وحقول مخصصة غير محدودة' },
+  { key: 'storage', labelEn: 'Unlimited Customer Storage (Google Drive)', labelAr: 'تخزين ملفات غير محدود (Google Drive)' },
+  { key: 'sales', labelEn: 'Unlimited Opportunities, Quotes & Invoices', labelAr: 'فرص بيع وعروض أسعار وفواتير غير محدودة' },
+  { key: 'social_posts', labelEn: 'Unlimited Scheduled Social Posts', labelAr: 'منشورات مجدولة غير محدودة على السوشيال ميديا' },
+  { key: 'analytics', labelEn: 'Full Analytics & Reporting', labelAr: 'التقارير والتحليلات الكاملة' },
+  { key: 'rbac', labelEn: 'Full Team Permissions & RBAC', labelAr: 'صلاحيات الفريق الكاملة (RBAC)' },
+  { key: 'ai_provider', labelEn: 'Unlimited Customer AI Provider Usage', labelAr: 'استخدام غير محدود لمزود الذكاء الاصطناعي الخاص بالعميل' },
+  { key: 'webhooks', labelEn: 'Unlimited Inbound Messages & Webhooks', labelAr: 'استقبال رسائل وويب هوك غير محدود' },
+];
+
+export const OFFICIAL_SUBSCRIPTION_PLANS: Record<SubscriptionPlanId, SubscriptionPlanConfig> = {
+  starter: {
+    id: 'starter',
+    name: 'Starter',
+    labelAr: 'Starter — الأساسية',
+    usdPriceMonthly: 20,
+    egpPriceMonthly: 1000,
+    descriptionEn: 'Essential CRM workspace with 3 seats, 5 workflows, 2,000 monthly runs, 3 social accounts, and 5 AI actions.',
+    descriptionAr: 'مساحة عمل أساسية: 3 أعضاء، 5 مسارات أتمتة، 2,000 تنفيذ شهرياً، 3 حسابات تواصل، و5 إجراءات AI.',
+    limits: {
+      teamMembers: 3,
+      activeWorkflows: 5,
+      monthlyExecutions: 2000,
+      connectedSocialAccounts: 3,
+      pipelines: 1,
+      bookingPages: 1,
+      aiSystemPromptWords: 2000,
+      aiActions: 5,
+    },
+    unlimitedFeatures: UNLIMITED_PLAN_FEATURES,
+  },
+  pro: {
+    id: 'pro',
+    name: 'Pro',
+    labelAr: 'Pro — الاحترافية',
+    usdPriceMonthly: 40,
+    egpPriceMonthly: 2000,
+    descriptionEn: 'Growing team plan with 10 seats, 20 workflows, 10,000 monthly runs, 10 social accounts, 5 pipelines & booking pages.',
+    descriptionAr: 'باقة النمو: 10 أعضاء، 20 مسار أتمتة، 10,000 تنفيذ شهرياً، 10 حسابات تواصل، 5 مسارات بيع وصفحات حجز، و10 إجراءات AI.',
+    limits: {
+      teamMembers: 10,
+      activeWorkflows: 20,
+      monthlyExecutions: 10000,
+      connectedSocialAccounts: 10,
+      pipelines: 5,
+      bookingPages: 5,
+      aiSystemPromptWords: 4000,
+      aiActions: 10,
+    },
+    unlimitedFeatures: UNLIMITED_PLAN_FEATURES,
+  },
+  ultra: {
+    id: 'ultra',
+    name: 'Ultra',
+    labelAr: 'Ultra — المتقدمة',
+    usdPriceMonthly: 70,
+    egpPriceMonthly: 3500,
+    descriptionEn: 'Full-scale workspace with 25 seats, 60 workflows, 40,000 monthly runs, 25 social accounts, 15 pipelines & 20 AI actions.',
+    descriptionAr: 'أعلى باقة: 25 عضواً، 60 مسار أتمتة، 40,000 تنفيذ شهرياً، 25 حساب تواصل، 15 مسار بيع وصفحة حجز، و20 إجراء AI.',
+    limits: {
+      teamMembers: 25,
+      activeWorkflows: 60,
+      monthlyExecutions: 40000,
+      connectedSocialAccounts: 25,
+      pipelines: 15,
+      bookingPages: 15,
+      aiSystemPromptWords: 6000,
+      aiActions: 20,
+    },
+    unlimitedFeatures: UNLIMITED_PLAN_FEATURES,
+  },
+};
+
+export const SUBSCRIPTION_PLAN_ORDER: SubscriptionPlanId[] = ['starter', 'pro', 'ultra'];
+
+export function normalizeSubscriptionPlanId(plan?: string | null, explicitActionLimit?: number): SubscriptionPlanId {
+  const p = String(plan || '').trim().toLowerCase();
+  if (p === 'ultra' || p.includes('ultra') || p.includes('enterprise') || p.includes('unlimited') || p.includes('pro max')) {
+    return 'ultra';
+  }
+  if (p === 'pro' || p.includes('pro') || p.includes('growth') || p.includes('scale') || p.includes('business')) {
+    return 'pro';
+  }
+  if (p === 'starter' || p.includes('starter') || p.includes('basic')) {
+    return 'starter';
+  }
+  if (explicitActionLimit === 20) return 'ultra';
+  if (explicitActionLimit === 10) return 'pro';
+  return 'starter';
+}
+
+export function getSubscriptionPlanSpec(plan?: string | null, explicitActionLimit?: number): SubscriptionPlanConfig {
+  const planId = normalizeSubscriptionPlanId(plan, explicitActionLimit);
+  return OFFICIAL_SUBSCRIPTION_PLANS[planId];
+}
+
 export const PLAN_TIERS: Array<{
+  id: SubscriptionPlanId;
   name: string;
   labelAr: string;
   aiActionLimit: AIActionLimit;
+  aiSystemPromptWords: number;
   descriptionEn: string;
   descriptionAr: string;
-}> = [
-  {
-    name: 'Starter Plan',
-    labelAr: 'الباقة الأساسية (Starter)',
-    aiActionLimit: 5,
-    descriptionEn: 'Up to 5 AI actions per agent',
-    descriptionAr: 'حتى 5 إجراءات ذكاء اصطناعي لكل وكيل',
-  },
-  {
-    name: 'Growth Plan',
-    labelAr: 'باقة النمو (Growth)',
-    aiActionLimit: 10,
-    descriptionEn: 'Up to 10 AI actions per agent',
-    descriptionAr: 'حتى 10 إجراءات ذكاء اصطناعي لكل وكيل',
-  },
-  {
-    name: 'Enterprise Plan',
-    labelAr: 'باقة الشركات (Enterprise)',
-    aiActionLimit: 20,
-    descriptionEn: 'Full 20 AI actions per agent',
-    descriptionAr: 'جميع إجراءات الذكاء الاصطناعي (20 إجراء)',
-  },
-];
+}> = SUBSCRIPTION_PLAN_ORDER.map((id) => {
+  const spec = OFFICIAL_SUBSCRIPTION_PLANS[id];
+  return {
+    id,
+    name: spec.name,
+    labelAr: spec.labelAr,
+    aiActionLimit: spec.limits.aiActions as AIActionLimit,
+    aiSystemPromptWords: spec.limits.aiSystemPromptWords,
+    descriptionEn: spec.descriptionEn,
+    descriptionAr: spec.descriptionAr,
+  };
+});
 
 export function getPlanActionLimit(plan?: string, explicitLimit?: number): AIActionLimit {
   if (explicitLimit === 5 || explicitLimit === 10 || explicitLimit === 20) return explicitLimit;
-  const p = (plan || '').toLowerCase();
-  if (p.includes('enterprise') || p.includes('unlimited') || p.includes('pro max')) return 20;
-  if (p.includes('growth') || p.includes('scale') || p.includes('pro') || p.includes('business')) return 10;
-  return 5;
+  return getSubscriptionPlanSpec(plan).limits.aiActions as AIActionLimit;
+}
+
+export function getPlanPromptWordLimit(plan?: string, explicitActionLimit?: number): number {
+  return getSubscriptionPlanSpec(plan, explicitActionLimit).limits.aiSystemPromptWords;
 }
 
 export function countWords(text: string): number {
-  const trimmed = text.trim();
+  const trimmed = String(text || '').trim();
   if (!trimmed) return 0;
   return trimmed.split(/\s+/).length;
 }

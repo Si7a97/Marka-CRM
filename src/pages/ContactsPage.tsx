@@ -1,12 +1,18 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Download, Plus, RefreshCw, Search, Trash2, UploadCloud, X } from 'lucide-react';
+import { Download, FileSpreadsheet, Plus, RefreshCw, Search, Trash2, UploadCloud, Users, X } from 'lucide-react';
 import type { Contact, CustomField, Opportunity, Pipeline, Tag, TeamUser } from '../types.ts';
 import { calendarApi } from '../lib/calendarApi.ts';
 import { formatRelativeTime } from '../lib/format.ts';
 import { t, type Lang } from '../lib/i18n.ts';
+import { productivityApi, type SavedViewFilters } from '../lib/productivityApi.ts';
 import { Avatar } from '../components/Avatar.tsx';
 import { ContactSidePanel } from '../components/ContactSidePanel.tsx';
 import { GoogleContactsModal } from '../components/GoogleContactsModal.tsx';
+import { ContextualTipBanner } from '../components/productivity/ContextualHelp.tsx';
+import { SavedViewsBar } from '../components/productivity/SavedViewsBar.tsx';
+import { BulkActionsBar, type BulkActionControl } from '../components/productivity/BulkActionsBar.tsx';
+import { SmartEmptyState } from '../components/productivity/SmartEmptyState.tsx';
+import { ImportAssistantModal } from '../components/productivity/ImportAssistantModal.tsx';
 
 interface ContactsPageProps {
   contacts: Contact[];
@@ -60,8 +66,15 @@ export function ContactsPage({
   const isAr = lang === 'ar';
   const [query, setQuery] = useState('');
   const [tagFilter, setTagFilter] = useState('all');
+  const [assignedFilter, setAssignedFilter] = useState('all');
+  const [statusFilter, setStatusFilter] = useState('all');
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [bulkAssignee, setBulkAssignee] = useState('');
+  const [bulkTag, setBulkTag] = useState('');
+  const [bulkStatus, setBulkStatus] = useState('');
   const [showCreate, setShowCreate] = useState(false);
+  const [showImport, setShowImport] = useState(false);
   const [showGoogleModal, setShowGoogleModal] = useState(false);
   const [confirmPushContact, setConfirmPushContact] = useState<Contact | null>(null);
   const [pushingGoogle, setPushingGoogle] = useState(false);
@@ -96,9 +109,82 @@ export function ContactsPage({
         (c.email || '').toLowerCase().includes(q) ||
         (c.city || '').toLowerCase().includes(q);
       const matchesTag = tagFilter === 'all' || c.tags.includes(tagFilter);
-      return matchesQ && matchesTag;
+      const matchesAssignee =
+        assignedFilter === 'all' ||
+        (assignedFilter === 'unassigned' ? !c.assignedUserId : c.assignedUserId === assignedFilter);
+      const matchesStatus = statusFilter === 'all' || (c.leadStatus || 'new') === statusFilter;
+      return matchesQ && matchesTag && matchesAssignee && matchesStatus;
     });
-  }, [contacts, query, tagFilter]);
+  }, [contacts, query, tagFilter, assignedFilter, statusFilter]);
+
+  const currentFilters: SavedViewFilters = useMemo(
+    () => ({
+      search: query || undefined,
+      tag: tagFilter !== 'all' ? tagFilter : undefined,
+      assignedUserId: assignedFilter !== 'all' ? assignedFilter : undefined,
+      status: statusFilter !== 'all' ? statusFilter : undefined,
+    }),
+    [query, tagFilter, assignedFilter, statusFilter]
+  );
+
+  const allPageSelected =
+    filtered.length > 0 && filtered.every((c) => selectedIds.includes(c.id));
+
+  const toggleSelectOne = (id: string) => {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
+
+  const bulkActions: BulkActionControl[] = [
+    ...(bulkAssignee
+      ? [
+          {
+            id: 'assign',
+            labelEn: 'Assign',
+            labelAr: 'إسناد',
+            onExecute: () =>
+              productivityApi.bulkContacts(selectedIds, 'assign', {
+                assignedUserId: bulkAssignee === '__none__' ? null : bulkAssignee,
+              }),
+          },
+        ]
+      : []),
+    ...(bulkTag
+      ? [
+          {
+            id: 'add_tag',
+            labelEn: 'Add Tag',
+            labelAr: 'إضافة تاج',
+            onExecute: () => productivityApi.bulkContacts(selectedIds, 'add_tag', { tag: bulkTag }),
+          },
+          {
+            id: 'remove_tag',
+            labelEn: 'Remove Tag',
+            labelAr: 'إزالة تاج',
+            onExecute: () => productivityApi.bulkContacts(selectedIds, 'remove_tag', { tag: bulkTag }),
+          },
+        ]
+      : []),
+    ...(bulkStatus
+      ? [
+          {
+            id: 'update_status',
+            labelEn: 'Set Status',
+            labelAr: 'تغيير الحالة',
+            onExecute: () =>
+              productivityApi.bulkContacts(selectedIds, 'update_status', { leadStatus: bulkStatus }),
+          },
+        ]
+      : []),
+    {
+      id: 'delete',
+      labelEn: 'Delete',
+      labelAr: 'حذف',
+      destructive: true,
+      onExecute: () => productivityApi.bulkContacts(selectedIds, 'delete'),
+    },
+  ];
 
   const selected = contacts.find((c) => c.id === selectedId) || null;
 
@@ -177,8 +263,31 @@ export function ContactsPage({
   return (
     <div className="h-full flex relative overflow-hidden">
       <div className="flex-1 flex flex-col min-w-0 p-4 sm:p-6 overflow-y-auto">
+        <div className="space-y-3 mb-3">
+          <ContextualTipBanner
+            tipId="contacts_productivity_tip"
+            titleEn="Pro tip"
+            titleAr="نصيحة سريعة"
+            bodyEn="Save frequent filters as reusable Views, select multiple contacts for bulk actions, or import Excel/CSV files directly from your device or MARKA Storage."
+            bodyAr="احفظ الفلاتر المتكررة كعروض قابلة لإعادة الاستخدام، وحدد عدة جهات اتصال لتنفيذ إجراءات جماعية، أو استورد ملفات Excel وCSV مباشرة."
+            lang={lang}
+          />
+          <SavedViewsBar
+            entity="contacts"
+            currentFilters={currentFilters}
+            lang={lang}
+            onApplyFilters={(filters) => {
+              setQuery(filters.search || '');
+              setTagFilter(filters.tag || 'all');
+              setAssignedFilter(filters.assignedUserId || 'all');
+              setStatusFilter(filters.status || 'all');
+            }}
+            onToast={onToast}
+          />
+        </div>
+
         {/* Toolbar */}
-        <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
           <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[240px]">
             <div className="relative flex-1 max-w-sm">
               <Search className="w-3.5 h-3.5 absolute start-3 top-1/2 -translate-y-1/2" style={{ color: 'var(--ar-text-muted)' }} />
@@ -189,6 +298,35 @@ export function ContactsPage({
                 className="ar-input w-full rounded-lg ps-9 pe-3 py-2 text-xs"
               />
             </div>
+
+            <select
+              value={assignedFilter}
+              onChange={(e) => setAssignedFilter(e.target.value)}
+              className="ar-input h-8 rounded-lg px-2 text-xs"
+              aria-label="Filter by assignee"
+            >
+              <option value="all">{isAr ? 'كل المسؤولين' : 'All owners'}</option>
+              <option value="unassigned">{isAr ? 'غير مسند' : 'Unassigned'}</option>
+              {users.map((u) => (
+                <option key={u.id} value={u.id}>
+                  {u.name}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value)}
+              className="ar-input h-8 rounded-lg px-2 text-xs"
+              aria-label="Filter by lead status"
+            >
+              <option value="all">{isAr ? 'كل الحالات' : 'All statuses'}</option>
+              <option value="new">{isAr ? 'جديد' : 'New'}</option>
+              <option value="contacted">{isAr ? 'تم التواصل' : 'Contacted'}</option>
+              <option value="qualified">{isAr ? 'مؤهل' : 'Qualified'}</option>
+              <option value="won">{isAr ? 'مكسوب' : 'Won'}</option>
+              <option value="lost">{isAr ? 'مفقود' : 'Lost'}</option>
+            </select>
 
             <div className="flex items-center gap-1 p-1 rounded-lg overflow-x-auto max-w-full" style={{ backgroundColor: 'var(--ar-surface-muted)' }}>
               <button
@@ -219,7 +357,15 @@ export function ContactsPage({
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-2 shrink-0 flex-wrap">
+            <button
+              type="button"
+              onClick={() => setShowImport(true)}
+              className="ar-btn-secondary flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium whitespace-nowrap cursor-pointer"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5" />
+              <span>{isAr ? 'استيراد' : 'Import'}</span>
+            </button>
             <button
               type="button"
               onClick={() => setShowGoogleModal(true)}
@@ -245,13 +391,77 @@ export function ContactsPage({
           </div>
         </div>
 
+        <div className="mb-3">
+          <BulkActionsBar
+            selectedCount={selectedIds.length}
+            totalMatchingCount={filtered.length}
+            onSelectAllMatching={() => setSelectedIds(filtered.map((c) => c.id))}
+            onClearSelection={() => setSelectedIds([])}
+            actions={bulkActions}
+            lang={lang}
+            extraControls={
+              <>
+                <select
+                  value={bulkAssignee}
+                  onChange={(e) => setBulkAssignee(e.target.value)}
+                  className="ar-input h-7 rounded-md px-2 text-[11px]"
+                >
+                  <option value="">{isAr ? 'اختر مسؤول...' : 'Owner...'}</option>
+                  <option value="__none__">{isAr ? 'إلغاء الإسناد' : 'Unassign'}</option>
+                  {users.map((u) => (
+                    <option key={u.id} value={u.id}>{u.name}</option>
+                  ))}
+                </select>
+                <select
+                  value={bulkTag}
+                  onChange={(e) => setBulkTag(e.target.value)}
+                  className="ar-input h-7 rounded-md px-2 text-[11px]"
+                >
+                  <option value="">{isAr ? 'اختر تاج...' : 'Tag...'}</option>
+                  {tags.map((tg) => (
+                    <option key={tg.id} value={tg.name}>{tg.name}</option>
+                  ))}
+                </select>
+                <select
+                  value={bulkStatus}
+                  onChange={(e) => setBulkStatus(e.target.value)}
+                  className="ar-input h-7 rounded-md px-2 text-[11px]"
+                >
+                  <option value="">{isAr ? 'اختر حالة...' : 'Status...'}</option>
+                  <option value="new">{isAr ? 'جديد' : 'New'}</option>
+                  <option value="contacted">{isAr ? 'تم التواصل' : 'Contacted'}</option>
+                  <option value="qualified">{isAr ? 'مؤهل' : 'Qualified'}</option>
+                  <option value="won">{isAr ? 'مكسوب' : 'Won'}</option>
+                  <option value="lost">{isAr ? 'مفقود' : 'Lost'}</option>
+                </select>
+              </>
+            }
+            onComplete={(res) => {
+              if (res.succeeded > 0) {
+                setSelectedIds([]);
+                onContactMerged?.();
+              }
+            }}
+          />
+        </div>
+
         {/* Table */}
         <div className="ar-surface rounded-xl overflow-hidden flex-1 flex flex-col min-h-[320px]">
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
               <thead>
                 <tr className="border-b text-[11px] font-medium" style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-text-muted)' }}>
-                  <th className="text-start px-5 py-3 font-medium">{isAr ? 'العميل' : 'Contact'}</th>
+                  <th className="w-10 px-4 py-3 text-start">
+                    <input
+                      type="checkbox"
+                      checked={allPageSelected}
+                      onChange={(e) =>
+                        setSelectedIds(e.target.checked ? filtered.map((c) => c.id) : [])
+                      }
+                      aria-label="Select all contacts"
+                    />
+                  </th>
+                  <th className="text-start px-3 py-3 font-medium">{isAr ? 'العميل' : 'Contact'}</th>
                   <th className="text-start px-4 py-3 font-medium">{isAr ? 'الهاتف / واتساب' : 'Phone / WhatsApp'}</th>
                   <th className="text-start px-4 py-3 font-medium">{isAr ? 'المدينة / الشركة' : 'Company / City'}</th>
                   <th className="text-start px-4 py-3 font-medium">{isAr ? 'التاجات' : 'Tags'}</th>
@@ -262,14 +472,57 @@ export function ContactsPage({
               <tbody className="divide-y" style={{ borderColor: 'var(--ar-border-subtle)' }}>
                 {filtered.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="px-5 py-12 text-center text-xs" style={{ color: 'var(--ar-text-muted)' }}>
-                      {isAr ? 'لا توجد جهات اتصال مطابقة.' : 'No contacts match your filter.'}
+                    <td colSpan={7} className="px-5 py-8">
+                      <SmartEmptyState
+                        compact
+                        icon={Users}
+                        title={
+                          contacts.length === 0
+                            ? isAr
+                              ? 'لا توجد جهات اتصال بعد'
+                              : 'No contacts yet'
+                            : isAr
+                              ? 'لا توجد نتائج مطابقة للفلاتر'
+                              : 'No contacts match your filters'
+                        }
+                        description={
+                          contacts.length === 0
+                            ? isAr
+                              ? 'ابدأ بإضافة أول عميل يدويًا أو استيراد قائمة Excel/CSV دفعة واحدة.'
+                              : 'Add your first contact manually or import an Excel/CSV list in seconds.'
+                            : isAr
+                              ? 'جرّب مسح البحث أو تغيير الفلاتر لعرض جميع جهات الاتصال.'
+                              : 'Try clearing your search or adjusting filters to see more contacts.'
+                        }
+                        primaryLabel={
+                          contacts.length === 0
+                            ? isAr
+                              ? 'إضافة جهة اتصال'
+                              : 'Add Contact'
+                            : isAr
+                              ? 'مسح الفلاتر'
+                              : 'Clear Filters'
+                        }
+                        onPrimary={() => {
+                          if (contacts.length === 0) {
+                            setShowCreate(true);
+                          } else {
+                            setQuery('');
+                            setTagFilter('all');
+                            setAssignedFilter('all');
+                            setStatusFilter('all');
+                          }
+                        }}
+                        secondaryLabel={isAr ? 'استيراد Excel / CSV' : 'Import Excel / CSV'}
+                        onSecondary={() => setShowImport(true)}
+                      />
                     </td>
                   </tr>
                 ) : (
                   filtered.map((contact) => {
                     const assigned = users.find((u) => u.id === contact.assignedUserId);
                     const isSelected = contact.id === selectedId;
+                    const isChecked = selectedIds.includes(contact.id);
                     return (
                       <tr
                         key={contact.id}
@@ -279,7 +532,21 @@ export function ContactsPage({
                           backgroundColor: isSelected ? 'var(--ar-primary-soft)' : undefined,
                         }}
                       >
-                        <td className="px-5 py-3">
+                        <td
+                          className="px-4 py-3"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleSelectOne(contact.id);
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => undefined}
+                            aria-label={`Select ${contact.name}`}
+                          />
+                        </td>
+                        <td className="px-3 py-3">
                           <div className="flex items-center gap-3 min-w-[180px]">
                             <Avatar name={contact.name} src={contact.avatarUrl} size="sm" />
                             <div className="min-w-0">
@@ -587,6 +854,15 @@ export function ContactsPage({
           </div>
         </div>
       )}
+      <ImportAssistantModal
+        open={showImport}
+        entity="contacts"
+        lang={lang}
+        onClose={() => setShowImport(false)}
+        onCompleted={() => {
+          onContactMerged?.();
+        }}
+      />
     </div>
   );
 }

@@ -9,8 +9,10 @@ import {
   Play,
   Plus,
   Redo2,
+  RotateCcw,
   Save,
   ShieldCheck,
+  Sparkles,
   Trash2,
   Undo2,
   Webhook,
@@ -42,6 +44,8 @@ import type {
 import { api } from '../lib/api.ts';
 import { formatRelativeTime } from '../lib/format.ts';
 import type { Lang } from '../lib/i18n.ts';
+import { productivityApi } from '../lib/productivityApi.ts';
+import { useAutosave } from '../hooks/useAutosave.ts';
 import { TriggerLibraryPanel } from '../components/TriggerLibraryPanel.tsx';
 import { WebhookTriggersPanel } from '../components/WebhookTriggersPanel.tsx';
 import { WorkflowCanvas } from '../components/workflows/WorkflowCanvas.tsx';
@@ -53,6 +57,13 @@ import {
   ValidationModal,
   VersionHistoryModal,
 } from '../components/workflows/WorkflowModals.tsx';
+import {
+  AutomationTemplatesPanel,
+  WorkflowExplainModal,
+} from '../components/productivity/AutomationEnhancements.tsx';
+import { AutosaveIndicator } from '../components/productivity/AutosaveIndicator.tsx';
+import { ContextualTipBanner } from '../components/productivity/ContextualHelp.tsx';
+import { SmartEmptyState } from '../components/productivity/SmartEmptyState.tsx';
 
 interface AutomationPageProps {
   tenantId: string;
@@ -68,6 +79,9 @@ interface AutomationPageProps {
   onDuplicateWorkflow: (id: string) => Promise<void>;
   onDeleteWorkflow: (id: string) => Promise<void>;
   onTestRunWorkflow: (id: string, payload?: Record<string, any>) => Promise<WorkflowExecution>;
+  onWorkflowInstalled?: (wf: Workflow) => void;
+  onExecutionRetried?: (exec: WorkflowExecution) => void;
+  onToast?: (msg: string, tone?: 'ok' | 'err') => void;
 }
 
 const EMPTY_GRAPH: WorkflowGraphDefinition = { nodes: [], edges: [], viewport: { x: 40, y: 20, zoom: 0.92 } };
@@ -82,10 +96,14 @@ export function AutomationPage({
   onCreateWorkflow,
   onDuplicateWorkflow,
   onDeleteWorkflow,
+  onWorkflowInstalled,
+  onToast,
 }: AutomationPageProps) {
   const isAr = lang === 'ar';
-  const [section, setSection] = useState<'builder' | 'executions' | 'triggers' | 'webhooks'>('builder');
+  const [section, setSection] = useState<'builder' | 'templates' | 'executions' | 'triggers' | 'webhooks'>('builder');
   const [selectedWorkflowId, setSelectedWorkflowId] = useState(workflows[0]?.id || '');
+  const [explainWorkflowId, setExplainWorkflowId] = useState<string | null>(null);
+  const [retryingExecId, setRetryingExecId] = useState<string | null>(null);
 
   // Registry & metadata
   const [actions, setActions] = useState<WorkflowActionDefinitionPublic[]>([]);
@@ -417,6 +435,41 @@ export function AutomationPage({
     }
   };
 
+  const autosave = useAutosave<WorkflowGraphDefinition>({
+    value: graph,
+    enabled: Boolean(activeWorkflow) && !loadingGraph && dirty,
+    draftKey: activeWorkflow ? `wf_draft_${tenantId}_${activeWorkflow.id}` : `wf_draft_${tenantId}_none`,
+    delayMs: 1600,
+    version: activeWorkflow?.version,
+    onSave: async (nextGraph) => {
+      if (!activeWorkflow) return;
+      const res = await api.saveWorkflowV2Graph(tenantId, activeWorkflow.id, { graph: nextGraph });
+      setVersions(res.versions || []);
+      setDirty(false);
+    },
+  });
+
+  const handleRetryExecution = async (execId: string) => {
+    setRetryingExecId(execId);
+    try {
+      const res = await productivityApi.retryExecution(execId);
+      const cls = res.classification;
+      const skippedCount = res.skippedCompletedNodes?.length || 0;
+      const msg = isAr
+        ? `تمت إعادة التشغيل (${cls.kind === 'temporary' ? 'خطأ مؤقت' : 'خطأ دائم'}). تم تخطي ${skippedCount} خطوة مكتملة.`
+        : `Retried (${cls.kind} error). Skipped ${skippedCount} completed node(s).`;
+      onToast?.(msg, 'ok');
+      toast(msg);
+      await loadRegistries();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : isAr ? 'فشلت إعادة المحاولة.' : 'Retry failed.';
+      onToast?.(msg, 'err');
+      toast(msg);
+    } finally {
+      setRetryingExecId(null);
+    }
+  };
+
   const handleValidate = async () => {
     if (!activeWorkflow) return;
     const res = await api.validateWorkflowV2(tenantId, activeWorkflow.id, graph);
@@ -470,6 +523,7 @@ export function AutomationPage({
             {(
               [
                 ['builder', isAr ? 'مصمم المخططات' : 'Visual Builder', WorkflowIcon],
+                ['templates', isAr ? 'القوالب والاقتراحات' : 'Templates & Ideas', Sparkles],
                 ['executions', isAr ? `السجلات (${durableExecutions.length})` : `Executions (${durableExecutions.length})`, Activity],
                 ['triggers', isAr ? 'مكتبة المشغلات' : 'Trigger Library', Zap],
                 ['webhooks', isAr ? 'ويب هوك' : 'Webhooks', Webhook],
@@ -530,6 +584,15 @@ export function AutomationPage({
                 {statusMsg}
               </span>
             )}
+            <AutosaveIndicator
+              status={autosave.status}
+              errorMessage={autosave.errorMessage}
+              onRetry={() => autosave.retryNow()}
+              lang={lang}
+            />
+            <button type="button" onClick={() => setExplainWorkflowId(activeWorkflow.id)} className="px-2.5 py-1.5 rounded border text-xs font-medium inline-flex items-center gap-1 cursor-pointer" style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-primary-ink)' }} title={isAr ? 'شرح سير العمل' : 'Explain Workflow'}>
+              <Sparkles className="w-3.5 h-3.5" /> {isAr ? 'شرح' : 'Explain'}
+            </button>
             <button type="button" onClick={handleUndo} disabled={undoStack.length === 0} className="p-1.5 rounded border cursor-pointer disabled:opacity-40" style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }} title="Undo">
               <Undo2 className="w-3.5 h-3.5" />
             </button>
@@ -575,8 +638,25 @@ export function AutomationPage({
             {activeTrace && <ExecutionTraceBanner execution={activeTrace} onClear={() => setActiveTrace(null)} />}
 
             {!activeWorkflow ? (
-              <div className="flex-1 flex items-center justify-center text-sm" style={{ color: 'var(--ar-text-muted)' }}>
-                Create a workflow to open the visual graph builder.
+              <div className="flex-1 flex items-center justify-center p-4">
+                <SmartEmptyState
+                  icon={WorkflowIcon}
+                  title={isAr ? 'لا توجد أتمتة محددة' : 'No workflow yet'}
+                  description={
+                    isAr
+                      ? 'ابدأ من قالب جاهز أو أنشئ سير عمل جديدًا لربط الرسائل والمبيعات والمهام تلقائيًا.'
+                      : 'Start from a ready-to-use template or create a blank workflow to automate follow-ups safely.'
+                  }
+                  primaryLabel={isAr ? 'استعراض القوالب' : 'Browse Templates'}
+                  onPrimary={() => setSection('templates')}
+                  secondaryLabel={isAr ? 'إنشاء سير عمل' : 'Create Workflow'}
+                  onSecondary={() =>
+                    void onCreateWorkflow({
+                      name: `Workflow ${workflows.length + 1}`,
+                      triggerType: 'message.incoming.received',
+                    })
+                  }
+                />
               </div>
             ) : loadingGraph ? (
               <div className="flex-1 flex items-center justify-center text-xs" style={{ color: 'var(--ar-text-muted)' }}>
@@ -624,12 +704,43 @@ export function AutomationPage({
           </>
         )}
 
+        {section === 'templates' && (
+          <div className="flex-1 overflow-y-auto p-1 space-y-4">
+            <ContextualTipBanner
+              tipId="automation_templates_tip"
+              titleEn="Safe installation"
+              titleAr="تثبيت آمن"
+              bodyEn="Templates always install in Paused status. Review, explain, and test-run them before activating."
+              bodyAr="تُثبّت القوالب دائمًا بحالة متوقفة مؤقتًا (Paused). راجعها واشرح خطواتها واختبرها قبل التفعيل."
+              lang={lang}
+            />
+            <AutomationTemplatesPanel
+              lang={lang}
+              onInstalled={(wf) => {
+                onWorkflowInstalled?.(wf);
+                setSelectedWorkflowId(wf.id);
+                setSection('builder');
+              }}
+              onToast={onToast}
+            />
+          </div>
+        )}
+
         {section === 'executions' && (
           <div className="flex-1 overflow-y-auto space-y-2">
             {durableExecutions.length === 0 ? (
-              <div className="rounded-xl border p-8 text-center text-xs" style={{ backgroundColor: 'var(--ar-surface)', borderColor: 'var(--ar-border)', color: 'var(--ar-text-muted)' }}>
-                No durable workflow executions yet. Run a Test Run from the Visual Builder to inspect traces.
-              </div>
+              <SmartEmptyState
+                compact
+                icon={Activity}
+                title={isAr ? 'لا توجد سجلات تنفيذ بعد' : 'No executions yet'}
+                description={
+                  isAr
+                    ? 'شغّل اختبارًا (Test Run) من مصمم المخططات لعرض تفاصيل التنفيذ وتتبع كل خطوة.'
+                    : 'Run a Test Run from the Visual Builder to inspect node-by-node execution traces.'
+                }
+                primaryLabel={isAr ? 'فتح مصمم المخططات' : 'Open Visual Builder'}
+                onPrimary={() => setSection('builder')}
+              />
             ) : (
               durableExecutions.map((ex) => (
                 <div
@@ -666,6 +777,22 @@ export function AutomationPage({
                     >
                       Inspect Trace
                     </button>
+                    {ex.status === 'failed' && (
+                      <button
+                        type="button"
+                        disabled={retryingExecId === ex.id}
+                        onClick={() => void handleRetryExecution(ex.id)}
+                        className="px-2.5 py-1 rounded border text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                        style={{ borderColor: 'var(--ar-primary)', color: 'var(--ar-primary-ink)', backgroundColor: 'var(--ar-primary-soft)' }}
+                      >
+                        {retryingExecId === ex.id ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <RotateCcw className="w-3 h-3" />
+                        )}
+                        {isAr ? 'إعادة المحاولة' : 'Retry'}
+                      </button>
+                    )}
                     {(ex.status === 'waiting' || ex.status === 'running') && (
                       <button
                         type="button"
@@ -788,6 +915,11 @@ export function AutomationPage({
           onClose={() => setShowVersionsModal(false)}
         />
       )}
+      <WorkflowExplainModal
+        workflowId={explainWorkflowId}
+        lang={lang}
+        onClose={() => setExplainWorkflowId(null)}
+      />
     </div>
   );
 }

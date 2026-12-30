@@ -19,7 +19,7 @@ import type {
   Tenant,
   WhatsAppSession,
 } from '../types.ts';
-import { PLAN_TIERS, getPlanActionLimit } from '../lib/aiCatalog.ts';
+import { getPlanActionLimit, getSubscriptionPlanSpec } from '../lib/aiCatalog.ts';
 import { canRemoveAccountAdmin, isValidLogoUrl } from '../lib/hierarchyCatalog.ts';
 import { formatBytesShort, isSupportedImageFile, optimizeImageFile } from '../lib/imageOptimizer.ts';
 import type { Lang } from '../lib/i18n.ts';
@@ -97,8 +97,8 @@ export function BusinessBuildPage({
     (a) => a.scopeType === 'business' && a.scopeId === tenant.id
   );
 
-  const selectedTier = PLAN_TIERS.find((p) => p.name === tenant.plan);
-  const effectiveLimit = selectedTier?.aiActionLimit || getPlanActionLimit(tenant.plan, tenant.aiActionLimit);
+  const selectedTier = getSubscriptionPlanSpec(tenant.plan, tenant.aiActionLimit);
+  const effectiveLimit = getPlanActionLimit(tenant.plan, tenant.aiActionLimit);
 
   async function handleLogoFile(file: File | undefined) {
     if (!isBusinessAdmin || !file) return;
@@ -416,7 +416,7 @@ export function BusinessBuildPage({
               </label>
               <input
                 disabled
-                value={`${tenant.plan} (${effectiveLimit} AI)`}
+                value={`${selectedTier.name} (${effectiveLimit} AI)`}
                 className="ar-input w-full rounded-lg px-3 py-2 text-xs tabular-nums opacity-60"
               />
             </div>

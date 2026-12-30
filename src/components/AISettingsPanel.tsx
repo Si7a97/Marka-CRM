@@ -20,7 +20,7 @@ import type {
   Tenant,
 } from '../types.ts';
 import { api } from '../lib/api.ts';
-import { getPlanActionLimit } from '../lib/aiCatalog.ts';
+import { getPlanActionLimit, getPlanPromptWordLimit, getSubscriptionPlanSpec } from '../lib/aiCatalog.ts';
 import { formatRelativeTime } from '../lib/format.ts';
 import type { Lang } from '../lib/i18n.ts';
 import { AIProvidersTab } from './ai/AIProvidersTab.tsx';
@@ -76,7 +76,9 @@ export function AISettingsPanel({
   const [docType, setDocType] = useState<KnowledgeDocument['sourceType']>('FAQ');
   const [docContent, setDocContent] = useState('');
 
+  const planSpec = getSubscriptionPlanSpec(tenant.plan, tenant.aiActionLimit);
   const maxActions = getPlanActionLimit(tenant.plan, tenant.aiActionLimit);
+  const maxPromptWords = getPlanPromptWordLimit(tenant.plan, tenant.aiActionLimit);
 
   const refreshAllV2 = useCallback(async () => {
     setLoadingV2(true);
@@ -184,8 +186,9 @@ export function AISettingsPanel({
       {subTab === 'agents' && (
         <AIAgentsTab
           tenantId={tenant.id}
-          planName={tenant.plan}
+          planName={planSpec.name}
           maxActions={maxActions}
+          maxPromptWords={maxPromptWords}
           agents={agents}
           providers={v2Providers}
           actions={v2Actions}

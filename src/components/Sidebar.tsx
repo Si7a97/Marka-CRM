@@ -8,6 +8,7 @@ import {
   CalendarDays,
   CheckSquare,
   ChevronDown,
+  CreditCard,
   FileText,
   Globe,
   HardDrive,
@@ -166,6 +167,7 @@ export function Sidebar({
       items: [
         { id: 'company', tab: 'company', label: isAr ? 'ملف البزنس' : 'Business Profile', icon: Building2, visible: isPlatformScope || isBusinessAdmin },
         { id: 'team', tab: 'team', label: isAr ? 'الفريق والصلاحيات' : 'Team & Roles', icon: Users, visible: canManageTeam },
+        { id: 'subscription', tab: 'subscription', label: isAr ? 'الاشتراك والاستخدام' : 'Subscription & Usage', icon: CreditCard, visible: true },
         { id: 'schema', tab: 'schema', label: isAr ? 'التاجات والبايب لاين' : 'Tags & Pipeline', icon: Tag, visible: isPlatformScope },
       ],
     },

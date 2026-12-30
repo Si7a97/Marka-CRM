@@ -3184,3 +3184,150 @@ export interface NotificationListResponse {
   unreadCount: number;
   counts: NotificationCounts;
 }
+
+// ==================== MANUAL SAAS SUBSCRIPTION PLANS & ENTITLEMENTS ====================
+
+export type SubscriptionPlanId = 'starter' | 'pro' | 'ultra';
+
+export type SubscriptionStatus = 'ACTIVE' | 'EXPIRED' | 'SUSPENDED';
+
+export type SubscriptionResourceKey =
+  | 'teamMembers'
+  | 'activeWorkflows'
+  | 'monthlyExecutions'
+  | 'connectedSocialAccounts'
+  | 'pipelines'
+  | 'bookingPages'
+  | 'aiSystemPromptWords'
+  | 'aiActions';
+
+export interface SubscriptionPlanLimits {
+  teamMembers: number;
+  activeWorkflows: number;
+  monthlyExecutions: number;
+  connectedSocialAccounts: number;
+  pipelines: number;
+  bookingPages: number;
+  aiSystemPromptWords: number;
+  aiActions: number;
+}
+
+export interface SubscriptionUnlimitedFeature {
+  key: string;
+  labelEn: string;
+  labelAr: string;
+}
+
+export interface SubscriptionPlanConfig {
+  id: SubscriptionPlanId;
+  name: string;
+  labelAr: string;
+  usdPriceMonthly: number;
+  egpPriceMonthly: number;
+  descriptionEn: string;
+  descriptionAr: string;
+  limits: SubscriptionPlanLimits;
+  unlimitedFeatures: SubscriptionUnlimitedFeature[];
+}
+
+export interface TenantSubscriptionRecord {
+  tenantId: string;
+  planId: SubscriptionPlanId;
+  status: SubscriptionStatus;
+  startDate: string;
+  expirationDate: string;
+  adminNotes?: string;
+  assignedByUserId?: string;
+  assignedByName?: string;
+  updatedAt: string;
+  createdAt: string;
+}
+
+export interface SubscriptionResourceMetric {
+  used: number;
+  limit: number;
+  remaining: number;
+  overLimit: boolean;
+  overBy: number;
+}
+
+export interface SubscriptionCycleInfo {
+  cycleKey: string;
+  cycleStart: string;
+  cycleEnd: string;
+  queuedAutomations: number;
+}
+
+export interface SubscriptionUsageSummary {
+  teamMembers: SubscriptionResourceMetric;
+  activeWorkflows: SubscriptionResourceMetric;
+  monthlyExecutions: SubscriptionResourceMetric;
+  connectedSocialAccounts: SubscriptionResourceMetric;
+  pipelines: SubscriptionResourceMetric;
+  bookingPages: SubscriptionResourceMetric;
+  aiSystemPromptWords: SubscriptionResourceMetric;
+  aiActions: SubscriptionResourceMetric;
+  cycle: SubscriptionCycleInfo;
+}
+
+export interface DowngradeCompatibilityItem {
+  resource: SubscriptionResourceKey;
+  labelEn: string;
+  labelAr: string;
+  currentUsed: number;
+  targetLimit: number;
+  overBy: number;
+}
+
+export interface DowngradeCompatibilityReport {
+  compatible: boolean;
+  targetPlanId: SubscriptionPlanId;
+  warnings: DowngradeCompatibilityItem[];
+}
+
+export interface SubscriptionEntitlementSnapshot {
+  tenantId: string;
+  workspaceName?: string;
+  plan: SubscriptionPlanConfig;
+  subscription: TenantSubscriptionRecord;
+  effectiveStatus: SubscriptionStatus;
+  isExpired: boolean;
+  isSuspended: boolean;
+  isActive: boolean;
+  daysRemaining: number;
+  usage: SubscriptionUsageSummary;
+  overLimitResources: SubscriptionResourceKey[];
+  hasOverLimit: boolean;
+  unlimitedFeatures: SubscriptionUnlimitedFeature[];
+}
+
+export type SubscriptionAuditOperationType =
+  | 'assign_plan'
+  | 'change_plan'
+  | 'update_dates'
+  | 'extend'
+  | 'suspend'
+  | 'reactivate'
+  | 'update_note'
+  | 'update_pricing'
+  | 'auto_expire'
+  | 'initial_setup';
+
+export interface SubscriptionAuditLogEntry {
+  id: string;
+  operationType: SubscriptionAuditOperationType;
+  tenantId: string;
+  workspaceName: string;
+  previousPlan?: SubscriptionPlanId;
+  newPlan?: SubscriptionPlanId;
+  previousStatus?: SubscriptionStatus;
+  newStatus?: SubscriptionStatus;
+  startDate?: string;
+  expirationDate?: string;
+  adminUserId: string;
+  adminName: string;
+  adminRole: string;
+  note?: string;
+  timestamp: string;
+}
+

@@ -13,6 +13,7 @@ import { createMediaStorage } from '../mediaStorage.ts';
 import { hasActiveRealtimeClient, publishRealtimeEvent } from '../realtime.ts';
 import { publishEvent } from '../eventRegistry.ts';
 import { notifyWaitingWorkflowsOfEvent } from '../workflows/graphEngine.ts';
+import { canConsumeResource } from '../subscriptions/entitlementService.ts';
 import type {
   AppStoreData,
   CommunicationPlatform,
@@ -714,6 +715,15 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
           profile.userId,
           'instagram_login'
         );
+        const alreadyActive = Boolean(existing && existing.status !== 'disconnected' && existing.enabled !== false);
+        if (!alreadyActive) {
+          const check = canConsumeResource(currentStore, tenantId, 'connectedSocialAccounts');
+          if (!check.allowed) {
+            return res.status(check.statusCode).type('html').send(
+              renderSocialOAuthCallbackHtml({ ok: false, platform: 'instagram', error: check.message || 'Social account limit reached.' })
+            );
+          }
+        }
         const id = existing
           ? existing.id
           : `soc_igl_${crypto.createHash('sha256').update(`${tenantId}:instagram_login:${profile.userId}`).digest('hex').slice(0, 12)}`;
@@ -910,9 +920,19 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         .filter(Boolean);
       const profile = await getTikTokUserInfo(tok.accessToken, fetchFn, grantedScopes);
       const existing = findSocialAccountByProvider('tiktok', profile.openId);
+      const sameTenantExisting = existing && existing.tenantId === tenantId ? existing : undefined;
+      const alreadyActive = Boolean(sameTenantExisting && sameTenantExisting.status !== 'disconnected' && sameTenantExisting.enabled !== false);
+      if (!alreadyActive) {
+        const check = canConsumeResource(currentStore, tenantId, 'connectedSocialAccounts');
+        if (!check.allowed) {
+          return res.status(check.statusCode).type('html').send(
+            renderSocialOAuthCallbackHtml({ ok: false, platform: 'tiktok', error: check.message || 'Social account limit reached.' })
+          );
+        }
+      }
       const id =
-        existing && existing.tenantId === tenantId
-          ? existing.id
+        sameTenantExisting
+          ? sameTenantExisting.id
           : `soc_tt_${crypto.createHash('sha256').update(`${tenantId}:${profile.openId}`).digest('hex').slice(0, 12)}`;
       const now = new Date().toISOString();
       saveSocialAccount({
@@ -1018,6 +1038,39 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     const chosen = selection.candidates.filter((c) => selectedSet.has(c.candidateId));
     if (chosen.length === 0) {
       return res.status(400).json({ error: 'Select at least one page or account to activate in MARKA CRM.' });
+    }
+
+    // Count net-new active social account slots required (reconnecting already-active accounts costs 0 new slots)
+    let netNewSlots = 0;
+    for (const cand of chosen) {
+      const existing =
+        cand.accountType === 'facebook_page'
+          ? findSocialAccountByProvider('facebook', cand.providerAccountId)
+          : findSocialAccountByProviderAndType(selection.tenantId, 'instagram', cand.providerAccountId, 'instagram_business');
+      const isAlreadyActiveForTenant = Boolean(
+        existing &&
+          existing.tenantId === selection.tenantId &&
+          existing.status !== 'disconnected' &&
+          existing.enabled !== false
+      );
+      if (!isAlreadyActiveForTenant) {
+        netNewSlots += 1;
+      }
+    }
+    if (netNewSlots > 0) {
+      const check = canConsumeResource(storeGetter(), selection.tenantId, 'connectedSocialAccounts', {
+        increment: netNewSlots,
+      });
+      if (!check.allowed) {
+        return res.status(check.statusCode).json({
+          error: check.message,
+          code: check.code,
+          resource: check.resource,
+          used: check.used,
+          limit: check.limit,
+          planId: check.planId,
+        });
+      }
     }
 
     const now = new Date().toISOString();
@@ -1642,6 +1695,19 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     const { enabled } = (req.body || {}) as { enabled?: unknown };
     if (typeof enabled !== 'boolean') {
       return res.status(400).json({ error: 'enabled must be a boolean.' });
+    }
+    if (enabled && (account.enabled === false || account.status === 'disconnected')) {
+      const check = canConsumeResource(storeGetter(), account.tenantId, 'connectedSocialAccounts');
+      if (!check.allowed) {
+        return res.status(check.statusCode).json({
+          error: check.message,
+          code: check.code,
+          resource: check.resource,
+          used: check.used,
+          limit: check.limit,
+          planId: check.planId,
+        });
+      }
     }
     const updated = setSocialAccountEnabled(account.id, enabled);
     if (!updated) return res.status(404).json({ error: 'Account not found.' });

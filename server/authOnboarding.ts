@@ -60,6 +60,7 @@ import type {
   UserInvitationRecord,
 } from '../src/types.ts';
 import { getPlanActionLimit } from '../src/lib/aiCatalog.ts';
+import { canConsumeResource } from './subscriptions/entitlementService.ts';
 
 export const STANDARD_SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 export const REMEMBER_ME_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
@@ -460,6 +461,17 @@ export function registerAuthOnboardingRoutes(app: Express, deps: AuthOnboardingD
     if (store.users.some((u) => u.tenantId === auth.tenantId && u.email.toLowerCase() === emailNorm)) {
       return res.status(409).json({ error: 'A user with this email already exists in this workspace.' });
     }
+    const seatCheck = canConsumeResource(store, auth.tenantId, 'teamMembers');
+    if (!seatCheck.allowed) {
+      return res.status(seatCheck.statusCode).json({
+        error: seatCheck.message,
+        code: seatCheck.code,
+        resource: seatCheck.resource,
+        used: seatCheck.used,
+        limit: seatCheck.limit,
+        planId: seatCheck.planId,
+      });
+    }
     if (existingAuth) {
       if (auth.platformScope !== 'platform') {
         return res.status(409).json({ error: 'An account with this email already exists.' });
@@ -833,6 +845,27 @@ export function registerAuthOnboardingRoutes(app: Express, deps: AuthOnboardingD
           error: 'This user account is already active. Use Reset Activation Invitation if re-onboarding is required.',
         });
       }
+      const cols = ensureOnboardingCollections(store);
+      const hasLivePendingInvite = cols.userInvitations.some(
+        (inv) =>
+          inv.userId === target.linkedAuth.id &&
+          inv.tenantId === auth.tenantId &&
+          inv.status === 'pending' &&
+          Date.parse(inv.expiresAt) > Date.now()
+      );
+      if (!hasLivePendingInvite) {
+        const seatCheck = canConsumeResource(store, auth.tenantId, 'teamMembers');
+        if (!seatCheck.allowed) {
+          return res.status(seatCheck.statusCode).json({
+            error: seatCheck.message,
+            code: seatCheck.code,
+            resource: seatCheck.resource,
+            used: seatCheck.used,
+            limit: seatCheck.limit,
+            planId: seatCheck.planId,
+          });
+        }
+      }
 
       try {
         const { invitation, activationUrl, delivery } = await issueInvitationForUser({
@@ -1019,6 +1052,19 @@ export function registerAuthOnboardingRoutes(app: Express, deps: AuthOnboardingD
         return res.status(409).json({
           error: 'Pending users must complete activation via their invitation link before becoming active.',
         });
+      }
+      if (status === 'active' && target.teamUser.status !== 'active') {
+        const seatCheck = canConsumeResource(storeGetter(), auth.tenantId, 'teamMembers');
+        if (!seatCheck.allowed) {
+          return res.status(seatCheck.statusCode).json({
+            error: seatCheck.message,
+            code: seatCheck.code,
+            resource: seatCheck.resource,
+            used: seatCheck.used,
+            limit: seatCheck.limit,
+            planId: seatCheck.planId,
+          });
+        }
       }
 
       const nowIso = new Date().toISOString();
