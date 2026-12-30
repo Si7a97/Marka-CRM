@@ -34,6 +34,7 @@ import { SocialMediaPage } from './pages/SocialMediaPage.tsx';
 import { CalendarPage } from './pages/CalendarPage.tsx';
 import { UXSettingsPage } from './pages/UXSettingsPage.tsx';
 import { StoragePage } from './pages/StoragePage.tsx';
+import { TeamPage } from './pages/TeamPage.tsx';
 
 const BUSINESS_USER_ALLOWED_PAGES: PageKey[] = [
   'dashboard',
@@ -42,6 +43,7 @@ const BUSINESS_USER_ALLOWED_PAGES: PageKey[] = [
   'private_inbox',
   'group_inbox',
   'calendar',
+  'team',
   'analytics',
   'storage',
   'settings',
@@ -57,6 +59,7 @@ const BUSINESS_ADMIN_ALLOWED_PAGES: PageKey[] = [
   'calendar',
   'social',
   'opportunities',
+  'team',
   'analytics',
   'storage',
   'business_build',
@@ -904,6 +907,7 @@ export default function App() {
 
           {effectivePage === 'opportunities' && !isRestrictedEditor && (
             <OpportunitiesPage
+              tenantId={tenantId}
               pipelines={workspace.pipelines}
               opportunities={workspace.opportunities}
               contacts={workspace.contacts}
@@ -943,6 +947,18 @@ export default function App() {
                 showToast('Opportunity removed.');
                 refreshDashboard();
               }}
+            />
+          )}
+
+          {effectivePage === 'team' && (
+            <TeamPage
+              tenantId={tenantId}
+              contacts={workspace.contacts}
+              opportunities={workspace.opportunities}
+              users={workspace.users}
+              currency={workspace.tenant.currency}
+              lang={lang}
+              onToast={showToast}
             />
           )}
 

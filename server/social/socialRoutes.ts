@@ -2855,6 +2855,27 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       item.updatedAt = new Date().toISOString();
       item.completedAt = new Date().toISOString();
       saveContentItem(item);
+      if (item.status === 'failed') {
+        try {
+          publishEvent(
+            storeGetter(),
+            {
+              eventName: 'social.post_failed',
+              tenantId: item.tenantId,
+              idempotencyKey: `social_failed:${item.id}:${item.completedAt}`,
+              source: 'crm',
+              origin: 'system',
+              payload: {
+                contentId: item.id,
+                error: item.targets.find((t) => t.error)?.error || 'Publishing failed.',
+              },
+            },
+            { saveStore: storeSaver }
+          );
+        } catch {
+          // non-fatal
+        }
+      }
       return item;
     } finally {
       runningContentIds.delete(itemId);
@@ -2971,12 +2992,61 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       updatedAt: now,
     };
     saveContentItem(item);
+    if (item.status === 'scheduled' && item.scheduledFor) {
+      try {
+        publishEvent(
+          storeGetter(),
+          {
+            eventName: 'social.post_scheduled',
+            tenantId: item.tenantId,
+            idempotencyKey: `social_sched:${item.id}:${item.scheduledFor}`,
+            source: 'crm',
+            origin: 'employee',
+            payload: { contentId: item.id, scheduledFor: item.scheduledFor },
+          },
+          { saveStore: storeSaver }
+        );
+      } catch {
+        // non-fatal
+      }
+    }
 
     if (action === 'publish_now') {
       const completed = await executeContentItem(item.id, 'initial');
       return res.status(completed?.status === 'failed' ? 400 : 201).json({ item: completed || item });
     }
     return res.status(201).json({ item });
+  });
+
+  app.post('/api/v1/social/content/:id/duplicate', requireAuth, requireSocialOperations, (req, res) => {
+    const orig = findContentItemById(String(req.params.id || ''));
+    if (!orig || orig.tenantId !== req.auth!.tenantId) {
+      return res.status(404).json({ error: 'Content item not found.' });
+    }
+    const now = new Date().toISOString();
+    const copy: SocialContentItemRecord = {
+      ...structuredClone(orig),
+      id: `scnt_${crypto.randomBytes(6).toString('hex')}`,
+      status: 'draft',
+      scheduledFor: undefined,
+      completedAt: undefined,
+      targets: orig.targets.map((t) => ({
+        ...t,
+        status: 'pending',
+        externalPostId: undefined,
+        permalink: undefined,
+        publishedAt: undefined,
+        lastAttemptAt: undefined,
+        error: undefined,
+        attempts: 0,
+      })),
+      createdBy: req.auth!.name,
+      createdAt: now,
+      updatedAt: now,
+    };
+    saveContentItem(copy);
+    publishRealtimeEvent({ tenantId: copy.tenantId, type: 'resync', payload: { resource: 'social' } });
+    return res.status(201).json({ item: copy });
   });
 
   app.patch('/api/v1/social/content/:id', requireAuth, requireSocialOperations, (req, res) => {
@@ -3051,6 +3121,24 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     }
     item.updatedAt = new Date().toISOString();
     saveContentItem(item);
+    if (item.status === 'scheduled' && item.scheduledFor) {
+      try {
+        publishEvent(
+          storeGetter(),
+          {
+            eventName: 'social.post_scheduled',
+            tenantId: item.tenantId,
+            idempotencyKey: `social_sched:${item.id}:${item.scheduledFor}`,
+            source: 'crm',
+            origin: 'employee',
+            payload: { contentId: item.id, scheduledFor: item.scheduledFor },
+          },
+          { saveStore: storeSaver }
+        );
+      } catch {
+        // non-fatal
+      }
+    }
     return res.json({ item });
   });
 

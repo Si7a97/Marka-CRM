@@ -21,6 +21,7 @@ import type {
 } from '../types.ts';
 import { PLAN_TIERS, getPlanActionLimit } from '../lib/aiCatalog.ts';
 import { canRemoveAccountAdmin, isValidLogoUrl } from '../lib/hierarchyCatalog.ts';
+import { formatBytesShort, isSupportedImageFile, optimizeImageFile } from '../lib/imageOptimizer.ts';
 import type { Lang } from '../lib/i18n.ts';
 import { MarkaLogo } from '../components/MarkaLogo.tsx';
 
@@ -101,27 +102,42 @@ export function BusinessBuildPage({
 
   async function handleLogoFile(file: File | undefined) {
     if (!isBusinessAdmin || !file) return;
-    if (!/^image\/(png|jpeg|jpg|webp|gif)$/i.test(file.type)) {
+    if (!isSupportedImageFile(file)) {
       onToast(
         isAr
-          ? 'صيغة الصورة غير مدعومة. اختر PNG أو JPG أو WebP.'
-          : 'Unsupported image format. Choose PNG, JPG, or WebP.',
+          ? 'صيغة الصورة غير مدعومة. اختر أي ملف صورة.'
+          : 'Unsupported file type. Choose an image file.',
         'err'
       );
       return;
     }
-    if (file.size > 1_500_000) {
+    try {
+      const optimized = await optimizeImageFile(file, {
+        mode: 'logo',
+        maxWidth: 800,
+        maxHeight: 400,
+        targetMaxBytes: 420 * 1024,
+        initialQuality: 0.9,
+      });
+      setLogoUrl(optimized.dataUrl);
       onToast(
-        isAr ? 'حجم اللوجو يجب أن يكون أقل من 1.5 ميجا.' : 'Logo file must be under 1.5 MB.',
+        isAr
+          ? `تم تحسين اللوجو (${formatBytesShort(optimized.originalBytes)} ← ${formatBytesShort(optimized.optimizedBytes)})`
+          : `Logo optimized (${formatBytesShort(optimized.originalBytes)} → ${formatBytesShort(optimized.optimizedBytes)})`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      onToast(
+        msg === 'HEIC_UNSUPPORTED'
+          ? isAr
+            ? 'المتصفح لا يدعم صور HEIC مباشرةً. حوّلها إلى JPG أو PNG.'
+            : 'This browser cannot decode HEIC images directly. Convert to JPG or PNG.'
+          : isAr
+            ? 'تعذّر تحسين صورة اللوجو. جرّب صورة أخرى.'
+            : 'Could not optimize logo image. Try another photo.',
         'err'
       );
-      return;
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') setLogoUrl(reader.result);
-    };
-    reader.readAsDataURL(file);
   }
 
   return (
@@ -274,9 +290,13 @@ export function BusinessBuildPage({
               <input
                 type="file"
                 disabled={!isBusinessAdmin}
-                accept="image/png,image/jpeg,image/webp,image/gif"
+                accept="image/*,.heic,.heif,.avif,.webp,.jfif,.bmp,.svg,.tif,.tiff"
                 className="hidden"
-                onChange={(e) => handleLogoFile(e.target.files?.[0])}
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  e.currentTarget.value = '';
+                  void handleLogoFile(f);
+                }}
               />
             </label>
           </div>

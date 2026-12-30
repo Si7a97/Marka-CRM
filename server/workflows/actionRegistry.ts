@@ -25,6 +25,7 @@ import {
   listWorkflowConnectedAccounts,
 } from './omnichannelActions.ts';
 import { buildCalendarWorkflowActions } from './calendarActions.ts';
+import { buildBusinessWorkflowActions } from './businessActions.ts';
 
 export { enrichWorkflowActionsForTenant, listWorkflowConnectedAccounts };
 
@@ -1786,6 +1787,9 @@ for (const omniAction of buildOmnichannelWorkflowActions()) {
 }
 for (const calAction of buildCalendarWorkflowActions()) {
   registerWorkflowAction(calAction);
+}
+for (const bizAction of buildBusinessWorkflowActions()) {
+  registerWorkflowAction(bizAction);
 }
 
 // Per-tenant/per-platform sliding-window rate limiter (prevents accidental API floods)

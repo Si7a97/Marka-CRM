@@ -24,6 +24,12 @@ import { api } from '../lib/api.ts';
 import { formatGoogleAuthError, signInWithGoogleIdentity } from '../lib/firebase.ts';
 import type { Lang } from '../lib/i18n.ts';
 import { Avatar } from './Avatar.tsx';
+import {
+  formatBytesShort,
+  isSupportedImageFile,
+  optimizeImageFile,
+  type OptimizedImageResult,
+} from '../lib/imageOptimizer.ts';
 
 interface MyProfileSettingsPanelProps {
   currentUser: AuthenticatedContext | null;
@@ -49,8 +55,7 @@ const HIERARCHY_ROLE_META: Record<HierarchyRole, { en: string; ar: string; bg: s
   editor: { en: 'Editor', ar: 'محرر', bg: 'rgba(118, 114, 138, 0.14)', text: '#4B4A60', border: 'rgba(118, 114, 138, 0.32)' },
 };
 
-const MAX_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MB
-const ALLOWED_MIME_TYPES = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
+const MAX_RAW_PICK_BYTES = 100 * 1024 * 1024; // 100 MB (auto-optimized down to <350 KB before upload)
 
 export function MyProfileSettingsPanel({
   currentUser,
@@ -70,6 +75,8 @@ export function MyProfileSettingsPanel({
 
   // Avatar State
   const [avatarPreview, setAvatarPreview] = useState<string | null>(null);
+  const [avatarStats, setAvatarStats] = useState<OptimizedImageResult | null>(null);
+  const [isOptimizingAvatar, setIsOptimizingAvatar] = useState(false);
   const [isUploadingAvatar, setIsUploadingAvatar] = useState(false);
   const [isRemovingAvatar, setIsRemovingAvatar] = useState(false);
   const [avatarError, setAvatarError] = useState<string | null>(null);
@@ -193,47 +200,67 @@ export function MyProfileSettingsPanel({
     }
   }
 
-  // Handle avatar file selection
-  function handleAvatarFileChange(e: ChangeEvent<HTMLInputElement>) {
+  // Handle avatar file selection — accepts any dimension/size and optimizes automatically
+  async function handleAvatarFileChange(e: ChangeEvent<HTMLInputElement>) {
     setAvatarError(null);
     const file = e.target.files?.[0];
+    if (fileInputRef.current) fileInputRef.current.value = '';
     if (!file) return;
 
-    if (!ALLOWED_MIME_TYPES.includes(file.type.toLowerCase())) {
+    if (!isSupportedImageFile(file)) {
       setAvatarError(
         isAr
-          ? 'نوع الملف غير مدعوم. يرجى اختيار صورة بصيغة JPG أو PNG أو WebP.'
-          : 'Unsupported file type. Please choose a JPG, PNG, or WebP image.'
+          ? 'الملف المختار ليس صورة مدعومة. يرجى اختيار أي ملف صورة (JPG / PNG / WebP / GIF / BMP / AVIF / SVG).'
+          : 'The selected file is not a supported image. Please pick any image file (JPG, PNG, WebP, GIF, BMP, AVIF, or SVG).'
       );
-      if (fileInputRef.current) fileInputRef.current.value = '';
       return;
     }
 
-    if (file.size > MAX_IMAGE_BYTES) {
+    if (file.size > MAX_RAW_PICK_BYTES) {
       setAvatarError(
         isAr
-          ? 'حجم الصورة يتجاوز الحد الأقصى المسموح به (5 ميجابايت).'
-          : 'Image file size exceeds the 5 MB maximum limit.'
+          ? 'حجم الملف كبير جداً (أكثر من 100 ميجابايت).'
+          : 'Image file is too large (over 100 MB).'
       );
-      if (fileInputRef.current) fileInputRef.current.value = '';
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = (loadEvt) => {
-      const dataUrl = loadEvt.target?.result;
-      if (typeof dataUrl === 'string') {
-        setAvatarPreview(dataUrl);
+    setIsOptimizingAvatar(true);
+    try {
+      const optimized = await optimizeImageFile(file, {
+        mode: 'avatar',
+        maxWidth: 512,
+        maxHeight: 512,
+        targetMaxBytes: 350 * 1024,
+        initialQuality: 0.88,
+      });
+      setAvatarPreview(optimized.dataUrl);
+      setAvatarStats(optimized);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'HEIC_UNSUPPORTED') {
+        setAvatarError(
+          isAr
+            ? 'المتصفح الحالي لا يدعم فك ضغط صور HEIC مباشرةً. يرجى تحويلها إلى JPG/PNG أو اختيارها من متصفح Safari.'
+            : 'This browser cannot decode HEIC images directly. Please convert it to JPG/PNG or upload from Safari.'
+        );
+      } else {
+        setAvatarError(
+          isAr
+            ? 'تعذّر تحسين الصورة المختارة. جرّب صورة أخرى أو صيغة JPG/PNG.'
+            : 'Could not optimize the selected image. Please try another photo or JPG/PNG format.'
+        );
       }
-    };
-    reader.onerror = () => {
-      setAvatarError(isAr ? 'فشل قراءة ملف الصورة.' : 'Failed to read image file.');
-    };
-    reader.readAsDataURL(file);
+      setAvatarPreview(null);
+      setAvatarStats(null);
+    } finally {
+      setIsOptimizingAvatar(false);
+    }
   }
 
   function handleCancelAvatarPreview() {
     setAvatarPreview(null);
+    setAvatarStats(null);
     setAvatarError(null);
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
@@ -248,6 +275,7 @@ export function MyProfileSettingsPanel({
       const res = await api.uploadMyAvatar(avatarPreview);
       onUserUpdated?.({ avatarUrl: res.avatarUrl });
       setAvatarPreview(null);
+      setAvatarStats(null);
       if (fileInputRef.current) {
         fileInputRef.current.value = '';
       }
@@ -508,15 +536,23 @@ export function MyProfileSettingsPanel({
                   {currentUser?.name}
                 </p>
                 <p className="text-[11px] mt-0.5" style={{ color: 'var(--ar-text-muted)' }}>
-                  {isAr ? 'PNG أو JPG أو WebP (بحد أقصى 5 ميجابايت)' : 'PNG, JPG, or WebP (max 5 MB)'}
+                  {isAr
+                    ? 'أي مقاس أو حجم — يتم التحسين والقص التلقائي قبل الرفع'
+                    : 'Any size or resolution — auto-cropped & optimized automatically'}
                 </p>
+                {avatarStats && (
+                  <p className="text-[11px] mt-1 font-mono" style={{ color: 'var(--ar-success, #059669)' }}>
+                    {formatBytesShort(avatarStats.originalBytes)} ({avatarStats.originalWidth}×{avatarStats.originalHeight}) →{' '}
+                    {formatBytesShort(avatarStats.optimizedBytes)} ({avatarStats.width}×{avatarStats.height})
+                  </p>
+                )}
               </div>
 
               {/* Hidden File Input */}
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="image/png,image/jpeg,image/jpg,image/webp"
+                accept="image/*,.heic,.heif,.avif,.webp,.jfif,.bmp,.svg,.tif,.tiff"
                 className="hidden"
                 onChange={handleAvatarFileChange}
               />
@@ -557,18 +593,22 @@ export function MyProfileSettingsPanel({
                   <button
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
-                    disabled={isUploadingAvatar || isRemovingAvatar}
+                    disabled={isOptimizingAvatar || isUploadingAvatar || isRemovingAvatar}
                     className="ar-btn-primary flex-1 flex items-center justify-center gap-1.5 py-2 px-3 rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-50"
                   >
-                    <Upload className="w-3.5 h-3.5" />
+                    {isOptimizingAvatar ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
                     <span>
-                      {currentUser?.avatarUrl
+                      {isOptimizingAvatar
                         ? isAr
-                          ? 'تغيير الصورة'
-                          : 'Change Photo'
-                        : isAr
-                          ? 'رفع صورة'
-                          : 'Upload Photo'}
+                          ? 'جاري التحسين...'
+                          : 'Optimizing...'
+                        : currentUser?.avatarUrl
+                          ? isAr
+                            ? 'تغيير الصورة'
+                            : 'Change Photo'
+                          : isAr
+                            ? 'رفع صورة'
+                            : 'Upload Photo'}
                     </span>
                   </button>
 

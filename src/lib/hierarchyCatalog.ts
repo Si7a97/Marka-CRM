@@ -13,7 +13,7 @@ export function isValidLogoUrl(url?: string): boolean {
   const trimmed = url.trim();
   if (!trimmed) return true;
   if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i.test(trimmed)) {
-    return trimmed.length <= 2_500_000;
+    return trimmed.length <= 4_000_000;
   }
   try {
     const parsed = new URL(trimmed);

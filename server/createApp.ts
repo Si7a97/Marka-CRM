@@ -102,6 +102,10 @@ import {
   hydrateStructuredKBStore,
 } from './ai/structuredKnowledgeStore.ts';
 import { registerKnowledgeRoutes } from './ai/kbRoutes.ts';
+import { flushSalesStore, hydrateSalesStore } from './sales/salesStore.ts';
+import { registerSalesRoutes, runOverdueInvoiceSweep } from './sales/salesRoutes.ts';
+import { flushTeamStore, hydrateTeamStore } from './team/teamStore.ts';
+import { registerTeamRoutes, runOverdueTaskSweep } from './team/teamRoutes.ts';
 import {
   buildFrameAncestorsCsp,
   clearSessionCookie as clearSessionCookieHeader,
@@ -353,6 +357,10 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
   flushStorageStore: () => Promise<void>;
   hydrateStructuredKBStore: () => Promise<void>;
   flushStructuredKBStore: () => Promise<void>;
+  hydrateSalesStore: () => Promise<void>;
+  flushSalesStore: () => Promise<void>;
+  hydrateTeamStore: () => Promise<void>;
+  flushTeamStore: () => Promise<void>;
   stopBackgroundWorkers: () => void;
 } {
   const storeGetter = deps.getStore || getStore;
@@ -554,12 +562,12 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     ) {
       return next();
     }
-    // Social Media webhooks (Meta X-Hub-Signature-256, TikTok-Signature) verify signatures over raw bytes.
-    if (req.path.startsWith('/api/v1/webhooks/social/')) {
+    // Social Media & Payment webhooks verify HMAC signatures over raw request bytes.
+    if (req.path.startsWith('/api/v1/webhooks/social/') || req.path.startsWith('/api/v1/webhooks/payments/')) {
       return next();
     }
     // Social Media upload endpoint mounts its own higher-limit JSON parser (for base64 videos up to 25MB).
-    if (req.path === '/api/v1/social/media/upload') {
+    if (req.path === '/api/v1/social/media/upload' || req.path === '/api/v1/users/me/avatar') {
       return next();
     }
     return express.json({ limit: '10mb' })(req, res, next);
@@ -809,11 +817,28 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     // Durable Google Drive background synchronization worker
     const driveWorker = startStorageDriveSyncWorker({ isStoreReady });
 
+    // Background overdue invoice & task sweep (every 10 minutes)
+    const overdueSweepTimer = setInterval(() => {
+      if (!isStoreReady()) return;
+      try {
+        runOverdueInvoiceSweep({ storeGetter, storeSaver });
+      } catch {
+        // non-fatal
+      }
+      try {
+        runOverdueTaskSweep({ storeGetter, storeSaver });
+      } catch {
+        // non-fatal
+      }
+    }, 10 * 60_000);
+    if (typeof overdueSweepTimer.unref === 'function') overdueSweepTimer.unref();
+
     stopBackgroundWorkers = () => {
       clearInterval(reminderPollTimer);
       clearInterval(wfPollTimer);
       clearInterval(aiQueuePollTimer);
       clearInterval(glrPollTimer);
+      clearInterval(overdueSweepTimer);
       calendarWorker.stop();
       driveWorker.stop();
     };
@@ -871,6 +896,22 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
 
   // Advanced AI Knowledge Base (PDF/DOCX/TXT/CSV/XLSX ingestion, structured catalogs & retrieval test)
   registerKnowledgeRoutes(app, {
+    authService,
+    storeGetter,
+    storeSaver,
+    auditLogger,
+  });
+
+  // Sales & Revenue Engine (Catalog, Quotes, Invoices, Verified Payments & Revenue Dashboard)
+  registerSalesRoutes(app, {
+    authService,
+    storeGetter,
+    storeSaver,
+    auditLogger,
+  });
+
+  // Team Operating System (Tasks, Internal Notes/@mentions, Notifications, Activity & Performance)
+  registerTeamRoutes(app, {
     authService,
     storeGetter,
     storeSaver,
@@ -970,9 +1011,9 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     }).catch(() => undefined);
   });
 
-  const MAX_AVATAR_BYTES = 5 * 1024 * 1024; // 5 MB
+  const MAX_AVATAR_BYTES = 12 * 1024 * 1024; // 12 MB backend safety limit (client optimizer outputs ~50-350 KB)
 
-  function detectImageFormat(buf: Buffer): 'png' | 'jpeg' | 'webp' | null {
+  function detectImageFormat(buf: Buffer): 'png' | 'jpeg' | 'webp' | 'gif' | null {
     if (buf.length < 12) return null;
     if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
       return 'png';
@@ -985,6 +1026,12 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50
     ) {
       return 'webp';
+    }
+    if (
+      buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38 &&
+      (buf[4] === 0x37 || buf[4] === 0x39) && buf[5] === 0x61
+    ) {
+      return 'gif';
     }
     return null;
   }
@@ -3282,7 +3329,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
 
   app.get('/api/v1/avatars/:filename', async (req, res) => {
     const { filename } = req.params;
-    if (!filename || !/^[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp)$/i.test(filename)) {
+    if (!filename || !/^[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp|gif)$/i.test(filename)) {
       return res.status(400).json({ error: 'Invalid avatar filename.' });
     }
 
@@ -3292,7 +3339,8 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     }
 
     const ext = path.extname(filename).toLowerCase();
-    const mimeType = ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
+    const mimeType =
+      ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : ext === '.gif' ? 'image/gif' : 'image/jpeg';
 
     if (fs.existsSync(safePath)) {
       res.setHeader('Content-Type', mimeType);
@@ -3395,7 +3443,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     });
   });
 
-  app.post('/api/v1/users/me/avatar', requireAuth, async (req, res) => {
+  app.post('/api/v1/users/me/avatar', express.json({ limit: '20mb' }), requireAuth, async (req, res) => {
     const auth = req.auth!;
     const store = storeGetter();
     const user = (store.authUsers || []).find((u) => u.id === auth.id);
@@ -3427,16 +3475,23 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     }
 
     if (buf.length > MAX_AVATAR_BYTES) {
-      return res.status(400).json({ error: 'Image file size exceeds the 5 MB limit.' });
+      return res.status(400).json({ error: 'Image file size exceeds the 12 MB safety limit.' });
     }
 
     const format = detectImageFormat(buf);
     if (!format) {
-      return res.status(400).json({ error: 'Unsupported image format. Allowed formats: PNG, JPEG, WebP.' });
+      return res.status(400).json({ error: 'Unsupported image format. Allowed formats: PNG, JPEG, WebP, GIF.' });
     }
 
-    const ext = format === 'png' ? 'png' : format === 'webp' ? 'webp' : 'jpg';
-    const mimeType = format === 'png' ? 'image/png' : format === 'webp' ? 'image/webp' : 'image/jpeg';
+    const ext = format === 'png' ? 'png' : format === 'webp' ? 'webp' : format === 'gif' ? 'gif' : 'jpg';
+    const mimeType =
+      format === 'png'
+        ? 'image/png'
+        : format === 'webp'
+          ? 'image/webp'
+          : format === 'gif'
+            ? 'image/gif'
+            : 'image/jpeg';
     const randomSuffix = crypto.randomBytes(8).toString('hex');
     const safeUserId = auth.id.replace(/[^a-zA-Z0-9_-]/g, '_');
     const filename = `avatar_${safeUserId}_${Date.now()}_${randomSuffix}.${ext}`;
@@ -3463,7 +3518,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     // Safely remove prior avatar file & Postgres blob if one existed
     if (user.avatarUrl && user.avatarUrl.startsWith('/api/v1/avatars/')) {
       const oldFilename = path.basename(user.avatarUrl);
-      if (/^[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp)$/i.test(oldFilename)) {
+      if (/^[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp|gif)$/i.test(oldFilename)) {
         const oldPath = path.resolve(AVATARS_DIR, oldFilename);
         if (oldPath.startsWith(AVATARS_DIR + path.sep) && fs.existsSync(oldPath)) {
           try {
@@ -3518,7 +3573,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
 
     if (user.avatarUrl && user.avatarUrl.startsWith('/api/v1/avatars/')) {
       const oldFilename = path.basename(user.avatarUrl);
-      if (/^[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp)$/i.test(oldFilename)) {
+      if (/^[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp|gif)$/i.test(oldFilename)) {
         const oldPath = path.resolve(AVATARS_DIR, oldFilename);
         if (oldPath.startsWith(AVATARS_DIR + path.sep) && fs.existsSync(oldPath)) {
           try {
@@ -8839,5 +8894,5 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     }
   });
 
-  return { app, authService, outgoingDispatcher, hydrateAIWorkers, flushAIWorkers, hydrateSocialStore, flushSocialStore, hydrateCalendarStore, flushCalendarStore, hydrateStorageStore, flushStorageStore, hydrateStructuredKBStore, flushStructuredKBStore, stopBackgroundWorkers };
+  return { app, authService, outgoingDispatcher, hydrateAIWorkers, flushAIWorkers, hydrateSocialStore, flushSocialStore, hydrateCalendarStore, flushCalendarStore, hydrateStorageStore, flushStorageStore, hydrateStructuredKBStore, flushStructuredKBStore, hydrateSalesStore, flushSalesStore, hydrateTeamStore, flushTeamStore, stopBackgroundWorkers };
 }

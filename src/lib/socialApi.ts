@@ -320,6 +320,11 @@ export const socialApi = {
       method: 'DELETE',
     }),
 
+  duplicateContent: (id: string) =>
+    socialRequest<{ item: SocialContentItemRecord }>(`/social/content/${encodeURIComponent(id)}/duplicate`, {
+      method: 'POST',
+    }),
+
   publishContentNow: (id: string) =>
     socialRequest<{ item: SocialContentItemRecord }>(`/social/content/${encodeURIComponent(id)}/publish-now`, {
       method: 'POST',

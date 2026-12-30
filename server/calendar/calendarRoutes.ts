@@ -1337,7 +1337,23 @@ export function registerCalendarRoutes(app: Express, deps: CalendarRouteDeps): v
       if (typeof b.attendeeEmail === 'string') apt.attendeeEmail = b.attendeeEmail.trim().toLowerCase();
       if (typeof b.attendeePhone === 'string') apt.attendeePhone = b.attendeePhone.trim();
       if (typeof b.assignedUserId === 'string') apt.assignedUserId = b.assignedUserId || undefined;
-      if (typeof b.status === 'string') apt.status = b.status as Appointment['status'];
+      if (typeof b.status === 'string' && b.status !== apt.status) {
+        const nextStatus = b.status as Appointment['status'];
+        const allowedTransitions: Record<string, string[]> = {
+          pending: ['confirmed', 'rescheduled', 'cancelled', 'no_show'],
+          confirmed: ['rescheduled', 'cancelled', 'completed', 'no_show'],
+          rescheduled: ['confirmed', 'rescheduled', 'cancelled', 'completed', 'no_show'],
+          cancelled: ['rescheduled', 'pending', 'confirmed'],
+          completed: ['completed'],
+          no_show: ['rescheduled', 'confirmed', 'completed', 'cancelled'],
+        };
+        const allowedNext = allowedTransitions[apt.status] || [];
+        const canOverride = Boolean(b.overrideStatus && hasPermission(req.auth, 'settings:manage'));
+        if (!allowedNext.includes(nextStatus) && !canOverride) {
+          return { invalid: `Invalid status transition from "${apt.status}" to "${nextStatus}".` };
+        }
+        apt.status = nextStatus;
+      }
       if (typeof b.cancelReason === 'string') apt.cancelReason = b.cancelReason.trim();
 
       const forceOverride = Boolean(b.ignoreConflict && hasPermission(req.auth, 'settings:manage'));

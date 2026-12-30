@@ -4,8 +4,10 @@ import {
   AlertTriangle,
   BarChart3,
   CalendarClock,
+  CalendarDays,
   CheckCircle2,
   Clock,
+  Copy,
   ExternalLink,
   FileEdit,
   History,
@@ -38,6 +40,7 @@ import {
 } from '../lib/socialApi.ts';
 import { PlatformIcon } from '../components/PlatformBadge.tsx';
 import { SocialPostComposer } from '../components/SocialPostComposer.tsx';
+import { SocialContentCalendar } from '../components/social/SocialContentCalendar.tsx';
 
 interface SocialMediaPageProps {
   tenantId: string;
@@ -46,7 +49,7 @@ interface SocialMediaPageProps {
   onToast: (msg: string, tone?: 'ok' | 'err') => void;
 }
 
-type WorkspaceTab = 'overview' | 'posts' | 'drafts' | 'scheduled' | 'history' | 'compose';
+type WorkspaceTab = 'overview' | 'posts' | 'calendar' | 'drafts' | 'scheduled' | 'history' | 'compose';
 type PlatformFilter = 'all' | SocialPlatform;
 
 const PLATFORM_ACCENT: Record<SocialPlatform, string> = {
@@ -384,6 +387,7 @@ export function SocialMediaPage({ tenantId, lang, onNavigate, onToast }: SocialM
   const navTabs: Array<{ key: WorkspaceTab; label: string; icon: typeof LayoutDashboard; count?: number }> = [
     { key: 'overview', label: isAr ? 'نظرة عامة' : 'Overview', icon: LayoutDashboard },
     { key: 'posts', label: isAr ? 'منشوراتي' : 'My Posts', icon: ImageIcon },
+    { key: 'calendar', label: isAr ? 'التقويم' : 'Calendar', icon: CalendarDays },
     { key: 'drafts', label: isAr ? 'المسودات' : 'Drafts', icon: FileEdit, count: drafts.length },
     { key: 'scheduled', label: isAr ? 'المجدولة' : 'Scheduled', icon: CalendarClock, count: scheduled.length },
     { key: 'history', label: isAr ? 'سجل النشر' : 'History', icon: History, count: historyItems.length },
@@ -937,6 +941,41 @@ export function SocialMediaPage({ tenantId, lang, onNavigate, onToast }: SocialM
         </div>
       )}
 
+      {/* CONTENT CALENDAR */}
+      {tab === 'calendar' && (
+        <SocialContentCalendar
+          items={contentItems}
+          accounts={enabledConnectedAccounts}
+          lang={lang}
+          onReschedule={async (item, nextIso) => {
+            try {
+              await socialApi.updateContent(item.id, { scheduledFor: nextIso, status: 'scheduled' });
+              onToast(isAr ? 'تم إعادة جدولة المنشور.' : 'Post rescheduled.', 'ok');
+              await loadWorkspace(true);
+            } catch (err) {
+              onToast(err instanceof Error ? err.message : 'Failed to reschedule post.', 'err');
+            }
+          }}
+          onDuplicate={async (item) => {
+            try {
+              await socialApi.duplicateContent(item.id);
+              onToast(isAr ? 'تم نسخ المنشور كمسودة.' : 'Post duplicated as draft.', 'ok');
+              await loadWorkspace(true);
+            } catch (err) {
+              onToast(err instanceof Error ? err.message : 'Failed to duplicate post.', 'err');
+            }
+          }}
+          onEditItem={(item) => {
+            setEditingContentItem(item);
+            setTab('compose');
+          }}
+          onCreatePost={() => {
+            setEditingContentItem(null);
+            setTab('compose');
+          }}
+        />
+      )}
+
       {/* DRAFTS & SCHEDULED */}
       {(tab === 'drafts' || tab === 'scheduled') && (
         <div className="space-y-3">
@@ -1050,6 +1089,23 @@ export function SocialMediaPage({ tenantId, lang, onNavigate, onToast }: SocialM
                         >
                           <Pencil className="w-3 h-3" />
                           <span>{isAr ? 'تعديل' : 'Edit'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={async () => {
+                            try {
+                              await socialApi.duplicateContent(item.id);
+                              onToast(isAr ? 'تم نسخ المنشور كمسودة.' : 'Duplicated as draft.', 'ok');
+                              await loadWorkspace(true);
+                            } catch (err) {
+                              onToast(err instanceof Error ? err.message : 'Failed to duplicate.', 'err');
+                            }
+                          }}
+                          className="ar-btn-secondary px-2.5 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1 cursor-pointer"
+                          title={isAr ? 'نسخ كمسودة' : 'Duplicate as draft'}
+                        >
+                          <Copy className="w-3 h-3" />
                         </button>
                         {item.status === 'scheduled' && (
                           <button

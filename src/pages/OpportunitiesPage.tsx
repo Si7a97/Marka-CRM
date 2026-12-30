@@ -1,10 +1,16 @@
 import { useEffect, useState } from 'react';
-import { Calendar, Plus, Trash2, X } from 'lucide-react';
+import { BarChart3, Calendar, FileText, Kanban, Package, Plus, Receipt, Trash2, X } from 'lucide-react';
 import type { Contact, Opportunity, Pipeline, TeamUser } from '../types.ts';
 import { formatCurrency } from '../lib/format.ts';
 import { t, type Lang } from '../lib/i18n.ts';
+import { SalesCatalogTab } from '../components/sales/SalesCatalogTab.tsx';
+import { SalesQuotesInvoicesTab } from '../components/sales/SalesQuotesInvoicesTab.tsx';
+import { SalesRevenueTab } from '../components/sales/SalesRevenueTab.tsx';
+
+type SalesTab = 'pipelines' | 'catalog' | 'quotes' | 'invoices' | 'revenue';
 
 interface OpportunitiesPageProps {
+  tenantId?: string;
   pipelines: Pipeline[];
   opportunities: Opportunity[];
   contacts: Contact[];
@@ -18,6 +24,7 @@ interface OpportunitiesPageProps {
 }
 
 export function OpportunitiesPage({
+  tenantId = '',
   pipelines,
   opportunities,
   contacts,
@@ -29,6 +36,8 @@ export function OpportunitiesPage({
   onDeleteOpportunity,
   onToast,
 }: OpportunitiesPageProps) {
+  const isAr = lang === 'ar';
+  const [salesTab, setSalesTab] = useState<SalesTab>('pipelines');
   const [activePipelineId, setActivePipelineId] = useState(pipelines[0]?.id || '');
   const [showCreate, setShowCreate] = useState(false);
   const [draggedId, setDraggedId] = useState<string | null>(null);
@@ -105,8 +114,59 @@ export function OpportunitiesPage({
 
   const totalPipelineValue = scopedOpps.reduce((sum, o) => sum + o.value, 0);
 
+  const salesTabs: Array<{ key: SalesTab; labelEn: string; labelAr: string; icon: typeof Kanban }> = [
+    { key: 'pipelines', labelEn: 'Pipelines', labelAr: 'مسارات المبيعات', icon: Kanban },
+    { key: 'catalog', labelEn: 'Catalog', labelAr: 'الكتالوج', icon: Package },
+    { key: 'quotes', labelEn: 'Quotes', labelAr: 'عروض الأسعار', icon: FileText },
+    { key: 'invoices', labelEn: 'Invoices', labelAr: 'الفواتير', icon: Receipt },
+    { key: 'revenue', labelEn: 'Revenue', labelAr: 'الإيرادات', icon: BarChart3 },
+  ];
+
   return (
     <div className="h-full flex flex-col p-4 sm:p-6 overflow-hidden">
+      {/* Unified Sales & Revenue Sub-Navigation */}
+      <div className="flex items-center gap-1 p-1 rounded-xl mb-4 shrink-0 overflow-x-auto" style={{ backgroundColor: 'var(--ar-surface-muted)' }}>
+        {salesTabs.map((item) => {
+          const Icon = item.icon;
+          const active = salesTab === item.key;
+          return (
+            <button
+              key={item.key}
+              type="button"
+              onClick={() => setSalesTab(item.key)}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap cursor-pointer"
+              style={
+                active
+                  ? { backgroundColor: 'var(--ar-surface)', color: 'var(--ar-text)' }
+                  : { color: 'var(--ar-text-muted)' }
+              }
+            >
+              <Icon className="w-3.5 h-3.5" />
+              <span>{isAr ? item.labelAr : item.labelEn}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      {salesTab !== 'pipelines' && (
+        <div className="flex-1 overflow-y-auto pb-4">
+          {salesTab === 'catalog' && (
+            <SalesCatalogTab tenantId={tenantId} currency={currency} lang={lang} onToast={onToast} />
+          )}
+          {salesTab === 'quotes' && (
+            <SalesQuotesInvoicesTab mode="quotes" contacts={contacts} opportunities={opportunities} currency={currency} lang={lang} onToast={onToast} />
+          )}
+          {salesTab === 'invoices' && (
+            <SalesQuotesInvoicesTab mode="invoices" contacts={contacts} opportunities={opportunities} currency={currency} lang={lang} onToast={onToast} />
+          )}
+          {salesTab === 'revenue' && (
+            <SalesRevenueTab currency={currency} lang={lang} onToast={onToast} />
+          )}
+        </div>
+      )}
+
+      {salesTab === 'pipelines' && (
+      <>
       {/* Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-3 mb-5 shrink-0">
         <div className="flex flex-wrap items-center gap-3">
@@ -356,6 +416,8 @@ export function OpportunitiesPage({
             </div>
           </form>
         </div>
+      )}
+      </>
       )}
     </div>
   );

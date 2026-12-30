@@ -733,15 +733,29 @@ export interface Opportunity {
   updatedAt: string;
 }
 
+export type TaskPriority = 'low' | 'medium' | 'high' | 'urgent';
+export type TaskStatus = 'open' | 'in_progress' | 'waiting' | 'done' | 'cancelled';
+
 export interface Task {
   id: string;
   tenantId: string;
   contactId?: string;
   opportunityId?: string;
+  conversationId?: string;
+  appointmentId?: string;
   assignedUserId?: string;
+  createdByUserId?: string;
   title: string;
+  description?: string;
+  priority?: TaskPriority;
+  category?: string;
+  attachmentFileIds?: string[];
   dueAt: string;
-  status: 'open' | 'done';
+  reminderAt?: string;
+  completedAt?: string;
+  createdAt?: string;
+  updatedAt?: string;
+  status: TaskStatus;
 }
 
 export type WorkflowNodeKind =
@@ -2817,6 +2831,221 @@ export interface StructuredKnowledgeRecord {
   attributes: Record<string, string>;
   rawFields: Record<string, string>;
   updatedAt: string;
+}
+
+// =============================================================================
+// SALES & REVENUE ENGINE TYPES
+// =============================================================================
+
+export type SalesProductKind = 'product' | 'service';
+
+export interface SalesProduct {
+  id: string;
+  tenantId: string;
+  name: string;
+  sku?: string;
+  kind: SalesProductKind;
+  description?: string;
+  price: number;
+  currency: string;
+  taxRate?: number;
+  category?: string;
+  imageUrl?: string;
+  storageFileId?: string;
+  active: boolean;
+  linkedKnowledgeDocId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SalesLineItem {
+  id: string;
+  productId?: string;
+  name: string;
+  description?: string;
+  quantity: number;
+  unitPrice: number;
+  taxRate?: number;
+  total: number;
+}
+
+export type SalesQuoteStatus = 'draft' | 'sent' | 'accepted' | 'rejected' | 'expired' | 'converted';
+
+export interface SalesQuote {
+  id: string;
+  tenantId: string;
+  quoteNumber: string;
+  contactId?: string;
+  contactName: string;
+  contactEmail?: string;
+  contactPhone?: string;
+  opportunityId?: string;
+  assignedUserId?: string;
+  title: string;
+  currency: string;
+  items: SalesLineItem[];
+  subtotal: number;
+  discountAmount: number;
+  taxAmount: number;
+  total: number;
+  notes?: string;
+  validUntil?: string;
+  status: SalesQuoteStatus;
+  convertedInvoiceId?: string;
+  sentAt?: string;
+  acceptedAt?: string;
+  createdByUserId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type SalesInvoiceStatus = 'draft' | 'sent' | 'partially_paid' | 'paid' | 'overdue' | 'void';
+
+export interface SalesInvoice {
+  id: string;
+  tenantId: string;
+  invoiceNumber: string;
+  quoteId?: string;
+  contactId?: string;
+  contactName: string;
+  contactEmail?: string;
+  contactPhone?: string;
+  opportunityId?: string;
+  assignedUserId?: string;
+  title: string;
+  currency: string;
+  items: SalesLineItem[];
+  subtotal: number;
+  discountAmount: number;
+  taxAmount: number;
+  total: number;
+  amountPaid: number;
+  amountDue: number;
+  notes?: string;
+  dueDate?: string;
+  status: SalesInvoiceStatus;
+  paymentLinkUrl?: string;
+  paymentProvider?: 'stripe' | 'manual';
+  paymentSessionId?: string;
+  sentAt?: string;
+  paidAt?: string;
+  createdByUserId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type SalesPaymentMethod = 'manual_cash' | 'manual_bank' | 'manual_card' | 'stripe' | 'other';
+export type SalesPaymentStatus = 'pending' | 'succeeded' | 'failed' | 'refunded';
+
+export interface SalesPaymentRecord {
+  id: string;
+  tenantId: string;
+  invoiceId: string;
+  amount: number;
+  currency: string;
+  method: SalesPaymentMethod;
+  provider: 'manual' | 'stripe';
+  status: SalesPaymentStatus;
+  externalPaymentId?: string;
+  reference?: string;
+  notes?: string;
+  verifiedByWebhook: boolean;
+  recordedByUserId?: string;
+  paidAt: string;
+  createdAt: string;
+}
+
+export interface SalesRevenueSeriesPoint {
+  date: string;
+  collected: number;
+  invoiced: number;
+  wonDeals: number;
+}
+
+export interface SalesRevenueOverview {
+  currency: string;
+  totalSales: number;
+  collectedRevenue: number;
+  expectedRevenue: number;
+  outstandingInvoicesAmount: number;
+  outstandingInvoicesCount: number;
+  overdueInvoicesCount: number;
+  openPipelineValue: number;
+  wonOpportunitiesCount: number;
+  lostOpportunitiesCount: number;
+  conversionRate: number;
+  averageDealValue: number;
+  revenueOverTime: SalesRevenueSeriesPoint[];
+  revenueBySource: Array<{ source: string; revenue: number; count: number }>;
+  revenueByMember: Array<{ userId: string; name: string; wonRevenue: number; wonCount: number; collected: number }>;
+  stripeConfigured: boolean;
+}
+
+// =============================================================================
+// TEAM OPERATING SYSTEM TYPES
+// =============================================================================
+
+export interface TeamTaskNote {
+  id: string;
+  tenantId: string;
+  taskId: string;
+  authorUserId: string;
+  authorName: string;
+  body: string;
+  mentionedUserIds: string[];
+  internalOnly: true;
+  createdAt: string;
+}
+
+export interface TeamActivityLogEntry {
+  id: string;
+  tenantId: string;
+  entityType: 'task' | 'opportunity' | 'quote' | 'invoice' | 'appointment';
+  entityId: string;
+  actorUserId?: string;
+  actorName: string;
+  action: string;
+  summary: string;
+  createdAt: string;
+}
+
+export type TeamNotificationType =
+  | 'task_assigned'
+  | 'task_overdue'
+  | 'task_completed'
+  | 'mention'
+  | 'booking_assigned'
+  | 'opportunity_won'
+  | 'invoice_overdue'
+  | 'payment_received';
+
+export interface TeamNotification {
+  id: string;
+  tenantId: string;
+  userId: string;
+  type: TeamNotificationType;
+  title: string;
+  message: string;
+  entityType?: string;
+  entityId?: string;
+  readAt?: string;
+  createdAt: string;
+}
+
+export interface TeamMemberPerformance {
+  userId: string;
+  name: string;
+  email: string;
+  role: string;
+  active: boolean;
+  assignedTasksCount: number;
+  completedTasksCount: number;
+  overdueTasksCount: number;
+  opportunitiesCount: number;
+  wonOpportunitiesCount: number;
+  wonRevenue: number;
+  appointmentsCount: number;
+  averageResponseMinutes: number | null;
 }
 
 

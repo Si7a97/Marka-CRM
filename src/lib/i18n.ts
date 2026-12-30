@@ -8,6 +8,7 @@ export type PageKey =
   | 'private_inbox'
   | 'calendar'
   | 'opportunities'
+  | 'team'
   | 'automation'
   | 'ai_agents'
   | 'analytics'
@@ -26,6 +27,7 @@ export const navLabels: Record<PageKey, { en: string; ar: string }> = {
   private_inbox: { en: 'Private Inbox', ar: 'الصندوق الخاص' },
   calendar: { en: 'Calendar', ar: 'التقويم' },
   opportunities: { en: 'Opportunities', ar: 'الفرص البيعية' },
+  team: { en: 'Team & Tasks', ar: 'الفريق والمهام' },
   automation: { en: 'Automation', ar: 'الأتمتة' },
   ai_agents: { en: 'AI Agents', ar: 'وكلاء الذكاء' },
   analytics: { en: 'Analytics', ar: 'التحليلات' },
