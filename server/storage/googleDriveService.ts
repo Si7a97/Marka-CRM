@@ -215,6 +215,22 @@ export async function getDriveFileMetadata(params: {
   return mapDriveItem((await res.json()) as Record<string, unknown>);
 }
 
+const EXPORTABLE_GOOGLE_APPS_MIMES = new Set([
+  'application/vnd.google-apps.document',
+  'application/vnd.google-apps.spreadsheet',
+  'application/vnd.google-apps.presentation',
+]);
+
+/**
+ * Returns false for Google Workspace virtual items (Forms, Shortcuts, Maps, Sites, etc.)
+ * that cannot be downloaded with alt=media or exported via Drive v3 export.
+ */
+export function isSupportedDriveDownloadMime(mimeType?: string): boolean {
+  const mt = (mimeType || '').toLowerCase();
+  if (!mt.startsWith('application/vnd.google-apps.')) return true;
+  return EXPORTABLE_GOOGLE_APPS_MIMES.has(mt);
+}
+
 /**
  * Downloads a Google Drive file. Google Docs/Sheets/Slides are exported automatically
  * into standard Office/PDF formats so they can be stored and indexed safely.
@@ -227,6 +243,10 @@ export async function downloadDriveFile(params: {
 }): Promise<{ buffer: Buffer; mimeType: string; extension?: string }> {
   const fetchImpl = params.fetchImpl ?? fetch;
   const mt = (params.mimeType || '').toLowerCase();
+
+  if (mt.startsWith('application/vnd.google-apps.') && !EXPORTABLE_GOOGLE_APPS_MIMES.has(mt)) {
+    throw new DriveApiError(`Unsupported Google Workspace item type: ${mt}`, 400);
+  }
 
   let exportMime = '';
   let ext = '';
@@ -267,7 +287,11 @@ export async function getDriveStartPageToken(params: {
   });
   if (!res.ok) await throwDriveError(res, 'Failed to obtain Drive start page token.');
   const data = (await res.json()) as { startPageToken?: string };
-  return String(data.startPageToken || '');
+  const token = String(data.startPageToken || '').trim();
+  if (!token) {
+    throw new DriveApiError('Google Drive returned an empty startPageToken.', 502);
+  }
+  return token;
 }
 
 export async function listDriveChanges(params: {

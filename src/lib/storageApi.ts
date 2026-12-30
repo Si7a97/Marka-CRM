@@ -234,6 +234,8 @@ export const storageApi = {
       jobs: StorageDriveSyncJob[];
       googleConnected: boolean;
       googleEmail?: string;
+      googleAuthMode?: 'offline_oauth' | 'browser_session' | 'none';
+      backgroundSyncReady?: boolean;
     }>('/storage/drive/config'),
 
   updateDriveConfig: (patch: {
@@ -260,10 +262,20 @@ export const storageApi = {
   },
 
   syncDriveNow: () =>
-    storageRequest<{ ok: boolean; imported: number; updated: number; conflicts: number; trashed: number; error?: string }>(
-      '/storage/drive/sync',
-      { method: 'POST' }
-    ),
+    storageRequest<{
+      ok: boolean;
+      imported: number;
+      updated: number;
+      conflicts: number;
+      trashed: number;
+      error?: string;
+      isAuth?: boolean;
+    }>('/storage/drive/sync', { method: 'POST' }),
+
+  clearFailedDriveJobs: () =>
+    storageRequest<{ ok: boolean; cleared: number }>('/storage/drive/jobs/failed', {
+      method: 'DELETE',
+    }),
 
   importFromDrive: (body: { driveFileId: string; name: string; mimeType: string; folderId?: string | null }) =>
     storageRequest<{ file: StorageFileRecord; deduplicated?: boolean }>('/storage/drive/import', {

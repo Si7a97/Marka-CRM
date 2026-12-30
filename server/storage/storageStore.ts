@@ -108,17 +108,18 @@ export function isStorageStoreHydrated(): boolean {
 async function persistNow(): Promise<void> {
   try {
     const snapshot = structuredClone(state);
-    // Keep job log bounded
-    if (snapshot.syncJobs.length > 500) {
-      snapshot.syncJobs = snapshot.syncJobs
-        .filter((j) => j.status === 'pending' || j.status === 'processing' || j.status === 'failed')
-        .concat(
-          snapshot.syncJobs
-            .filter((j) => j.status === 'done')
-            .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-            .slice(0, 100)
-        )
-        .slice(0, 500);
+    // Keep job log bounded across both completed and failed entries
+    if (snapshot.syncJobs.length > 300) {
+      const active = snapshot.syncJobs.filter((j) => j.status === 'pending' || j.status === 'processing');
+      const failed = snapshot.syncJobs
+        .filter((j) => j.status === 'failed')
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+        .slice(0, 60);
+      const done = snapshot.syncJobs
+        .filter((j) => j.status === 'done')
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+        .slice(0, 100);
+      snapshot.syncJobs = [...active, ...failed, ...done].slice(0, 300);
     }
     if (isPostgresConfigured()) {
       await saveAppMeta(META_STORAGE_KEY, snapshot);
@@ -604,6 +605,33 @@ export function listDriveSyncJobs(tenantId: string, limit = 50): StorageDriveSyn
     .filter((j) => j.tenantId === tenantId)
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
     .slice(0, limit);
+}
+
+export function getLatestDriveSyncJob(
+  tenantId: string,
+  type: StorageDriveSyncJob['type']
+): StorageDriveSyncJob | undefined {
+  return state.syncJobs
+    .filter((j) => j.tenantId === tenantId && j.type === type)
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+}
+
+export function clearFailedDriveSyncJobs(
+  tenantId: string,
+  type?: StorageDriveSyncJob['type']
+): number {
+  const before = state.syncJobs.length;
+  state.syncJobs = state.syncJobs.filter(
+    (j) =>
+      !(
+        j.tenantId === tenantId &&
+        j.status === 'failed' &&
+        (!type || j.type === type)
+      )
+  );
+  const cleared = before - state.syncJobs.length;
+  if (cleared > 0) schedulePersist();
+  return cleared;
 }
 
 export function recordDriveConflict(

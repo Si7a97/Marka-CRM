@@ -47,7 +47,7 @@ try {
   process.exit(1);
 }
 
-const { app, outgoingDispatcher, hydrateAIWorkers, flushAIWorkers, hydrateSocialStore, flushSocialStore, hydrateCalendarStore, flushCalendarStore, hydrateStorageStore, flushStorageStore, hydrateStructuredKBStore, flushStructuredKBStore, hydrateSalesStore, flushSalesStore, hydrateTeamStore, flushTeamStore, stopBackgroundWorkers } = createCrmApp();
+const { app, outgoingDispatcher, hydrateAIWorkers, flushAIWorkers, hydrateSocialStore, flushSocialStore, hydrateCalendarStore, flushCalendarStore, hydrateStorageStore, flushStorageStore, hydrateStructuredKBStore, flushStructuredKBStore, hydrateSalesStore, flushSalesStore, hydrateTeamStore, flushTeamStore, hydrateNotificationStore, flushNotificationStore, stopBackgroundWorkers } = createCrmApp();
 
 function logGhlStartupConfig(): void {
   const anyGhlEnv = Object.entries(process.env).some(
@@ -103,7 +103,7 @@ async function startServer() {
 
         // Hydrate AI workers and Social Media app_meta integration state BEFORE accepting WA socket traffic
         try {
-          await Promise.all([hydrateAIWorkers(), hydrateSocialStore(), hydrateCalendarStore(), hydrateStorageStore(), hydrateStructuredKBStore(), hydrateSalesStore(), hydrateTeamStore()]);
+          await Promise.all([hydrateAIWorkers(), hydrateSocialStore(), hydrateCalendarStore(), hydrateStorageStore(), hydrateStructuredKBStore(), hydrateSalesStore(), hydrateTeamStore(), hydrateNotificationStore()]);
         } catch (aiErr) {
           console.error('[Worker Hydration Error]', aiErr);
         }
@@ -143,6 +143,7 @@ async function startServer() {
       await flushStructuredKBStore();
       await flushSalesStore();
       await flushTeamStore();
+      await flushNotificationStore();
       await flushStore();
       await closePool();
     } catch (err) {

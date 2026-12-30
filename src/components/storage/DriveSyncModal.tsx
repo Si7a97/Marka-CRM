@@ -16,6 +16,8 @@ import type {
   StorageDriveSyncJob,
 } from '../../types.ts';
 import type { Lang } from '../../lib/i18n.ts';
+import { calendarApi } from '../../lib/calendarApi.ts';
+import { connectGoogleWorkspace } from '../../lib/firebase.ts';
 import { storageApi, type DriveBrowseItem } from '../../lib/storageApi.ts';
 
 interface DriveSyncModalProps {
@@ -35,6 +37,10 @@ export const DriveSyncModal: React.FC<DriveSyncModalProps> = ({ open, onClose, l
 
   const [googleConnected, setGoogleConnected] = useState(false);
   const [googleEmail, setGoogleEmail] = useState<string | undefined>();
+  const [backgroundSyncReady, setBackgroundSyncReady] = useState(true);
+  const [needsReauth, setNeedsReauth] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
+  const [clearingJobs, setClearingJobs] = useState(false);
   const [config, setConfig] = useState<StorageDriveSyncConfig | null>(null);
   const [conflicts, setConflicts] = useState<StorageDriveConflictRecord[]>([]);
   const [jobs, setJobs] = useState<StorageDriveSyncJob[]>([]);
@@ -56,6 +62,7 @@ export const DriveSyncModal: React.FC<DriveSyncModalProps> = ({ open, onClose, l
       const res = await storageApi.getDriveConfig();
       setGoogleConnected(res.googleConnected);
       setGoogleEmail(res.googleEmail);
+      setBackgroundSyncReady(Boolean(res.backgroundSyncReady));
       setConfig(res.config);
       setConflicts(res.conflicts || []);
       setJobs(res.jobs || []);
@@ -100,12 +107,53 @@ export const DriveSyncModal: React.FC<DriveSyncModalProps> = ({ open, onClose, l
     }
   };
 
+  const handleReconnectGoogle = async () => {
+    setReconnecting(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await connectGoogleWorkspace();
+      await calendarApi.syncGoogleSession({
+        email: res.user.email || undefined,
+        displayName: res.user.displayName || undefined,
+        photoUrl: res.user.photoURL || undefined,
+      });
+      setNeedsReauth(false);
+      setGoogleConnected(true);
+      setGoogleEmail(res.user.email || undefined);
+      setNotice(
+        isAr
+          ? 'تم إعادة ربط حساب Google Workspace بنجاح. يمكنك الآن الضغط على "مزامنة الآن".'
+          : 'Google Workspace reconnected. You can now click "Sync Now".'
+      );
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to reconnect Google Workspace.');
+    } finally {
+      setReconnecting(false);
+    }
+  };
+
+  const handleClearFailedJobs = async () => {
+    setClearingJobs(true);
+    setError(null);
+    try {
+      await storageApi.clearFailedDriveJobs();
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to clear failed jobs.');
+    } finally {
+      setClearingJobs(false);
+    }
+  };
+
   const handleSyncNow = async () => {
     setSyncing(true);
     setError(null);
     setNotice(null);
     try {
       const res = await storageApi.syncDriveNow();
+      setNeedsReauth(false);
       setNotice(
         isAr
           ? `اكتملت المزامنة: مستورد ${res.imported}، محدّث ${res.updated}، تعارضات ${res.conflicts}، محذوف ${res.trashed}.`
@@ -114,7 +162,13 @@ export const DriveSyncModal: React.FC<DriveSyncModalProps> = ({ open, onClose, l
       await load();
       onSynced?.();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Manual sync failed. Ensure Google Drive is authorized.');
+      const status = (err as { status?: number } | null)?.status;
+      const msg = err instanceof Error ? err.message : 'Manual sync failed. Ensure Google Drive is authorized.';
+      if (status === 401 || /authorized|authorization|expired/i.test(msg)) {
+        setNeedsReauth(true);
+      }
+      setError(msg);
+      await load();
     } finally {
       setSyncing(false);
     }
@@ -125,9 +179,15 @@ export const DriveSyncModal: React.FC<DriveSyncModalProps> = ({ open, onClose, l
     setError(null);
     try {
       const res = await storageApi.browseDrive({ foldersOnly: true });
+      setNeedsReauth(false);
       setDriveFolders(res.items || []);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not browse Google Drive folders.');
+      const status = (err as { status?: number } | null)?.status;
+      const msg = err instanceof Error ? err.message : 'Could not browse Google Drive folders.';
+      if (status === 401 || /authorized|authorization|expired/i.test(msg)) {
+        setNeedsReauth(true);
+      }
+      setError(msg);
     } finally {
       setBrowsing(false);
     }
@@ -187,8 +247,39 @@ export const DriveSyncModal: React.FC<DriveSyncModalProps> = ({ open, onClose, l
           ) : (
             <>
               {error && (
-                <div className="p-3 rounded-xl border border-red-500/30 bg-red-500/10 text-xs text-red-600 dark:text-red-400">
-                  {error}
+                <div className="p-3 rounded-xl border border-red-500/30 bg-red-500/10 text-xs text-red-600 dark:text-red-400 flex flex-wrap items-center justify-between gap-2">
+                  <span>{error}</span>
+                  {(needsReauth || !googleConnected) && (
+                    <button
+                      type="button"
+                      disabled={reconnecting}
+                      onClick={() => void handleReconnectGoogle()}
+                      className="px-2.5 py-1 rounded-lg bg-[var(--ar-primary)] text-white text-[11px] font-medium hover:opacity-90 disabled:opacity-50"
+                    >
+                      {reconnecting
+                        ? isAr ? 'جارٍ الربط...' : 'Connecting...'
+                        : isAr ? 'إعادة ربط Google' : 'Reconnect Google'}
+                    </button>
+                  )}
+                </div>
+              )}
+              {!error && enabled && !backgroundSyncReady && (
+                <div className="p-3 rounded-xl border border-amber-500/30 bg-amber-500/10 text-xs text-amber-800 dark:text-amber-300 flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    {isAr
+                      ? 'الاتصال الحالي يعتمد على جلسة المتصفح — المزامنة اليدوية عبر "مزامنة الآن" تعمل مباشرة، بينما المزامنة التلقائية في الخلفية تتطلب اتصال Google دائم (Offline OAuth). تم إيقاف محاولات السحب الفاشلة التلقائية.'
+                      : 'Connected via browser session — click "Sync Now" to pull updates with your active session. Automatic background polling requires persistent offline Google authorization, so repeated background pull failures have been paused.'}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={reconnecting}
+                    onClick={() => void handleReconnectGoogle()}
+                    className="px-2.5 py-1 rounded-lg border border-amber-500/40 bg-[var(--ar-surface)] text-[var(--ar-text)] text-[11px] font-medium hover:bg-[var(--ar-surface-muted)] disabled:opacity-50 shrink-0"
+                  >
+                    {reconnecting
+                      ? isAr ? 'جارٍ الربط...' : 'Connecting...'
+                      : isAr ? 'تحديث جلسة Google' : 'Refresh Google Session'}
+                  </button>
                 </div>
               )}
               {notice && (
@@ -351,30 +442,58 @@ export const DriveSyncModal: React.FC<DriveSyncModalProps> = ({ open, onClose, l
 
               {/* Sync Job Log */}
               {config && (
-                <div className="text-[11px] text-[var(--ar-text-muted)] space-y-1 pt-2 border-t border-[var(--ar-border)]">
-                  <div>
-                    {isAr ? 'آخر مزامنة:' : 'Last sync:'}{' '}
-                    <span className="text-[var(--ar-text)]">
-                      {config.lastSyncAt ? new Date(config.lastSyncAt).toLocaleString() : isAr ? 'لم تتم بعد' : 'Never'}
-                    </span>
-                    {config.lastError ? ` · ${config.lastError}` : ''}
+                <div className="text-[11px] text-[var(--ar-text-muted)] space-y-2 pt-2 border-t border-[var(--ar-border)]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      {isAr ? 'آخر مزامنة:' : 'Last sync:'}{' '}
+                      <span className="text-[var(--ar-text)]">
+                        {config.lastSyncAt ? new Date(config.lastSyncAt).toLocaleString() : isAr ? 'لم تتم بعد' : 'Never'}
+                      </span>
+                      {config.lastError ? (
+                        <span className="text-red-500 dark:text-red-400"> · {config.lastError}</span>
+                      ) : null}
+                    </div>
+                    {jobs.some((j) => j.status === 'failed') && (
+                      <button
+                        type="button"
+                        disabled={clearingJobs}
+                        onClick={() => void handleClearFailedJobs()}
+                        className="text-[10px] text-[var(--ar-primary)] hover:underline disabled:opacity-50"
+                      >
+                        {clearingJobs
+                          ? isAr ? 'جارٍ المسح...' : 'Clearing...'
+                          : isAr ? 'مسح السجلات الفاشلة' : 'Clear failed'}
+                      </button>
+                    )}
                   </div>
                   {jobs.length > 0 && (
-                    <div className="max-h-24 overflow-y-auto space-y-1 pt-1">
-                      {jobs.slice(0, 6).map((j) => (
-                        <div key={j.id} className="flex items-center justify-between gap-2 text-[10px]">
-                          <span className="truncate">{j.type.replace(/_/g, ' ')}</span>
-                          <span
-                            className={
-                              j.status === 'failed'
-                                ? 'text-red-500'
-                                : j.status === 'done'
-                                  ? 'text-emerald-600 dark:text-emerald-400'
-                                  : 'text-amber-500'
-                            }
-                          >
-                            {j.status}
-                          </span>
+                    <div className="max-h-36 overflow-y-auto space-y-1.5 pt-1">
+                      {jobs.slice(0, 8).map((j) => (
+                        <div
+                          key={j.id}
+                          className="rounded-lg border border-[var(--ar-border)] bg-[var(--ar-surface-muted)]/35 px-2.5 py-1.5 text-[10px] space-y-0.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-medium text-[var(--ar-text)] truncate">
+                              {j.type.replace(/_/g, ' ')}
+                            </span>
+                            <span
+                              className={
+                                j.status === 'failed'
+                                  ? 'text-red-500 dark:text-red-400 font-medium'
+                                  : j.status === 'done'
+                                    ? 'text-emerald-600 dark:text-emerald-400 font-medium'
+                                    : 'text-amber-500 font-medium'
+                              }
+                            >
+                              {j.status}
+                            </span>
+                          </div>
+                          {j.lastError && (
+                            <div className="text-[10px] text-red-500/90 dark:text-red-400/90 leading-snug">
+                              {j.lastError}
+                            </div>
+                          )}
                         </div>
                       ))}
                     </div>

@@ -13,6 +13,7 @@ export type PageKey =
   | 'ai_agents'
   | 'analytics'
   | 'storage'
+  | 'notifications'
   | 'business_build'
   | 'hierarchy'
   | 'social'
@@ -32,6 +33,7 @@ export const navLabels: Record<PageKey, { en: string; ar: string }> = {
   ai_agents: { en: 'AI Agents', ar: 'وكلاء الذكاء' },
   analytics: { en: 'Analytics', ar: 'التحليلات' },
   storage: { en: 'Storage', ar: 'مساحة التخزين' },
+  notifications: { en: 'Notifications', ar: 'الإشعارات' },
   business_build: { en: 'Business Build', ar: 'بناء الشركة' },
   hierarchy: { en: 'Accounts & Roles', ar: 'الحسابات والصلاحيات' },
   social: { en: 'Social Media', ar: 'السوشيال ميديا' },

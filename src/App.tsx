@@ -12,6 +12,7 @@ import type {
   Contact,
   Conversation,
   DashboardSummary,
+  UnifiedNotification,
   UserUXPreferences,
 } from './types.ts';
 import { navLabels, type Lang, type PageKey } from './lib/i18n.ts';
@@ -19,6 +20,7 @@ import { connectRealtime, disconnectRealtime, subscribeRealtimeEvents } from './
 import { socialApi } from './lib/socialApi.ts';
 import { Sidebar } from './components/Sidebar.tsx';
 import { TopBar } from './components/TopBar.tsx';
+import { NotificationBell } from './components/NotificationBell.tsx';
 import { MarkaLogo } from './components/MarkaLogo.tsx';
 import { AuthPortal } from './components/AuthPortal.tsx';
 import { DashboardPage } from './pages/DashboardPage.tsx';
@@ -35,6 +37,7 @@ import { CalendarPage } from './pages/CalendarPage.tsx';
 import { UXSettingsPage } from './pages/UXSettingsPage.tsx';
 import { StoragePage } from './pages/StoragePage.tsx';
 import { TeamPage } from './pages/TeamPage.tsx';
+import { NotificationsPage } from './pages/NotificationsPage.tsx';
 
 const BUSINESS_USER_ALLOWED_PAGES: PageKey[] = [
   'dashboard',
@@ -46,6 +49,7 @@ const BUSINESS_USER_ALLOWED_PAGES: PageKey[] = [
   'team',
   'analytics',
   'storage',
+  'notifications',
   'settings',
   'ux_settings',
 ];
@@ -62,6 +66,7 @@ const BUSINESS_ADMIN_ALLOWED_PAGES: PageKey[] = [
   'team',
   'analytics',
   'storage',
+  'notifications',
   'business_build',
   'settings',
   'ux_settings',
@@ -107,6 +112,7 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [jumpConversationId, setJumpConversationId] = useState<string | null>(null);
   const [jumpContactId, setJumpContactId] = useState<string | null>(null);
+  const [notificationUnread, setNotificationUnread] = useState<number>(0);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('company');
   const [settingsIntegrationsSubTab, setSettingsIntegrationsSubTab] = useState<'ghl' | 'social' | 'google'>('ghl');
   const [settingsGhlLocationId, setSettingsGhlLocationId] = useState<string | undefined>(undefined);
@@ -509,6 +515,35 @@ export default function App() {
     [activePage, clampSettingsTabForRole, isPageAllowedForRole, settingsInitialTab]
   );
 
+  const handleNavigateFromNotification = useCallback(
+    (n: UnifiedNotification) => {
+      if (n.actionUrl && /^https?:\/\//i.test(n.actionUrl)) {
+        window.open(n.actionUrl, '_blank', 'noopener,noreferrer');
+        return;
+      }
+      if (n.entityType === 'conversation' && n.entityId) {
+        setJumpConversationId(n.entityId);
+        handleSafeNavigate('inbox');
+        return;
+      }
+      if (n.entityType === 'contact' && n.entityId) {
+        setJumpContactId(n.entityId);
+        handleSafeNavigate('contacts');
+        return;
+      }
+      const rawPage = (n.actionPage || '').trim() as PageKey;
+      if (rawPage && rawPage in navLabels) {
+        if (rawPage === 'settings' && n.entityType === 'subscription') {
+          setSettingsInitialTab(clampSettingsTabForRole('platform'));
+        }
+        handleSafeNavigate(rawPage);
+        return;
+      }
+      handleSafeNavigate('notifications');
+    },
+    [clampSettingsTabForRole, handleSafeNavigate]
+  );
+
   if (authChecking) {
     return (
       <div className="h-full flex flex-col gap-3 items-center justify-center" style={{ backgroundColor: 'var(--ar-bg)', color: 'var(--ar-text-muted)' }}>
@@ -565,6 +600,7 @@ export default function App() {
         session={workspace.session}
         privateUnread={privateUnread}
         groupUnread={groupUnread}
+        notificationUnread={notificationUnread}
         activeActor={activeActor}
         onSignOut={handleSignOut}
         theme={theme}
@@ -605,6 +641,17 @@ export default function App() {
           activePage={effectivePage}
           lang={lang}
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
+          notificationBell={
+            <NotificationBell
+              tenantId={tenantId}
+              userId={authUser.id}
+              lang={lang}
+              unreadCount={notificationUnread}
+              onUnreadCountChange={setNotificationUnread}
+              onOpenNotificationsPage={() => handleSafeNavigate('notifications')}
+              onNavigateFromNotification={handleNavigateFromNotification}
+            />
+          }
         />
 
         <main className="flex-1 min-h-0 overflow-y-auto">
@@ -1040,6 +1087,17 @@ export default function App() {
             <StoragePage
               language={lang}
               currentUserId={authUser?.id}
+            />
+          )}
+
+          {effectivePage === 'notifications' && (
+            <NotificationsPage
+              tenantId={tenantId}
+              currentUser={authUser}
+              lang={lang}
+              onUnreadCountChange={setNotificationUnread}
+              onNavigateFromNotification={handleNavigateFromNotification}
+              onToast={showToast}
             />
           )}
 

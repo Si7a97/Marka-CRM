@@ -106,6 +106,9 @@ import { flushSalesStore, hydrateSalesStore } from './sales/salesStore.ts';
 import { registerSalesRoutes, runOverdueInvoiceSweep } from './sales/salesRoutes.ts';
 import { flushTeamStore, hydrateTeamStore } from './team/teamStore.ts';
 import { registerTeamRoutes, runOverdueTaskSweep } from './team/teamRoutes.ts';
+import { flushNotificationStore, hydrateNotificationStore } from './notifications/notificationStore.ts';
+import { initNotificationRouter, runNotificationSweeps } from './notifications/notificationRouter.ts';
+import { registerNotificationRoutes } from './notifications/notificationRoutes.ts';
 import {
   buildFrameAncestorsCsp,
   clearSessionCookie as clearSessionCookieHeader,
@@ -361,6 +364,8 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
   flushSalesStore: () => Promise<void>;
   hydrateTeamStore: () => Promise<void>;
   flushTeamStore: () => Promise<void>;
+  hydrateNotificationStore: () => Promise<void>;
+  flushNotificationStore: () => Promise<void>;
   stopBackgroundWorkers: () => void;
 } {
   const storeGetter = deps.getStore || getStore;
@@ -666,7 +671,9 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       void hydrateCalendarStore();
       void hydrateStorageStore();
       void hydrateStructuredKBStore();
+      void hydrateNotificationStore();
     }
+    initNotificationRouter();
     void hydrateAIWorkers();
     // Durable appointment reminder sweep loop (runs every 60s outside test mode)
     const reminderPollTimer = setInterval(() => {
@@ -833,12 +840,24 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     }, 10 * 60_000);
     if (typeof overdueSweepTimer.unref === 'function') overdueSweepTimer.unref();
 
+    // Periodic notification center sweep (scheduled announcements, upcoming meetings, due-soon tasks, real billing renewals)
+    const notificationSweepTimer = setInterval(() => {
+      if (!isStoreReady()) return;
+      try {
+        runNotificationSweeps(storeGetter());
+      } catch {
+        // non-fatal
+      }
+    }, 60_000);
+    if (typeof notificationSweepTimer.unref === 'function') notificationSweepTimer.unref();
+
     stopBackgroundWorkers = () => {
       clearInterval(reminderPollTimer);
       clearInterval(wfPollTimer);
       clearInterval(aiQueuePollTimer);
       clearInterval(glrPollTimer);
       clearInterval(overdueSweepTimer);
+      clearInterval(notificationSweepTimer);
       calendarWorker.stop();
       driveWorker.stop();
     };
@@ -915,6 +934,14 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     authService,
     storeGetter,
     storeSaver,
+    auditLogger,
+  });
+
+  // Unified Notification Center (Inbox, Preferences, Owner & Platform Super-Admin Broadcasts)
+  initNotificationRouter();
+  registerNotificationRoutes(app, {
+    authService,
+    storeGetter,
     auditLogger,
   });
 
@@ -4507,6 +4534,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     const tenant = store.tenants.find((t) => t.id === req.params.id);
     if (!tenant) return res.status(404).json({ error: 'Tenant not found.' });
     const { plan, aiActionLimit } = req.body as { plan?: string; aiActionLimit?: 5 | 10 | 20 };
+    const previousPlan = tenant.plan;
     if (plan?.trim()) tenant.plan = plan.trim();
     tenant.aiActionLimit = getPlanActionLimit(tenant.plan, aiActionLimit);
     auditLogger(
@@ -4517,6 +4545,30 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       tenant.id
     );
     storeSaver();
+    if (previousPlan !== tenant.plan) {
+      try {
+        publishEvent(
+          store,
+          {
+            eventName: 'subscription.plan_changed',
+            tenantId: tenant.id,
+            idempotencyKey: `plan_change:${tenant.id}:${tenant.plan}:${Date.now()}`,
+            source: 'system',
+            origin: 'employee',
+            actor: { id: auth.id, name: auth.name, type: 'employee' },
+            payload: {
+              title: `Plan Changed: ${tenant.plan}`,
+              message: `Subscription plan updated from "${previousPlan}" to "${tenant.plan}" (${tenant.aiActionLimit} AI actions).`,
+              previousPlan,
+              newPlan: tenant.plan,
+            },
+          },
+          { saveStore: storeSaver }
+        );
+      } catch {
+        // non-fatal
+      }
+    }
     res.json({ tenant: serializeTenantForStore(store, tenant, auth) });
   });
 
@@ -8894,5 +8946,5 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     }
   });
 
-  return { app, authService, outgoingDispatcher, hydrateAIWorkers, flushAIWorkers, hydrateSocialStore, flushSocialStore, hydrateCalendarStore, flushCalendarStore, hydrateStorageStore, flushStorageStore, hydrateStructuredKBStore, flushStructuredKBStore, hydrateSalesStore, flushSalesStore, hydrateTeamStore, flushTeamStore, stopBackgroundWorkers };
+  return { app, authService, outgoingDispatcher, hydrateAIWorkers, flushAIWorkers, hydrateSocialStore, flushSocialStore, hydrateCalendarStore, flushCalendarStore, hydrateStorageStore, flushStorageStore, hydrateStructuredKBStore, flushStructuredKBStore, hydrateSalesStore, flushSalesStore, hydrateTeamStore, flushTeamStore, hydrateNotificationStore, flushNotificationStore, stopBackgroundWorkers };
 }

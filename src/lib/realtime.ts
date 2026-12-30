@@ -13,7 +13,14 @@ import { getAuthToken } from './api.ts';
 
 export interface RealtimeEnvelope {
   seq: number;
-  type: 'message.created' | 'message.status' | 'conversation.updated' | 'resync';
+  type:
+    | 'message.created'
+    | 'message.status'
+    | 'conversation.updated'
+    | 'notification.handover'
+    | 'notification.created'
+    | 'notification.updated'
+    | 'resync';
   tenantId: string;
   at: string;
   payload: Record<string, unknown>;
@@ -22,7 +29,16 @@ export interface RealtimeEnvelope {
 type RealtimeHandler = (event: RealtimeEnvelope) => void;
 
 const handlers = new Set<RealtimeHandler>();
-const NAMED_EVENTS = ['message.created', 'message.status', 'conversation.updated', 'resync', 'ready'] as const;
+const NAMED_EVENTS = [
+  'message.created',
+  'message.status',
+  'conversation.updated',
+  'notification.handover',
+  'notification.created',
+  'notification.updated',
+  'resync',
+  'ready',
+] as const;
 
 let source: EventSource | null = null;
 let pollTimer: ReturnType<typeof setInterval> | null = null;

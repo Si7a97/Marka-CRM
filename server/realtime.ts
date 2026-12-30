@@ -15,6 +15,8 @@ export type RealtimeEventType =
   | 'message.status'
   | 'conversation.updated'
   | 'notification.handover'
+  | 'notification.created'
+  | 'notification.updated'
   | 'resync';
 
 export interface RealtimeEvent {

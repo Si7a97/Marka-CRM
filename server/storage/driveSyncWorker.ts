@@ -12,12 +12,14 @@ import { publishRealtimeEvent } from '../realtime.ts';
 import {
   classifyFileCategory,
   claimDueDriveSyncJobs,
+  clearFailedDriveSyncJobs,
   enqueueDriveSyncJob,
   getDriveSyncConfig,
   getFile,
   getFileByDriveId,
   getFolder,
   getFolderByDriveId,
+  getLatestDriveSyncJob,
   listDriveEnabledTenants,
   recordDriveConflict,
   saveDriveSyncConfig,
@@ -30,6 +32,7 @@ import {
   downloadDriveFile,
   DriveApiError,
   getDriveStartPageToken,
+  isSupportedDriveDownloadMime,
   listDriveChanges,
   listDriveItems,
   updateDriveFileMetadata,
@@ -132,15 +135,28 @@ export function enqueuePullDriveChanges(tenantId: string): StorageDriveSyncJob {
  * Runs an incremental Google Drive -> MARKA sync pass using the Drive Changes API.
  * Prevents duplicates by `driveFileId` and avoids echoes by comparing `driveModifiedTime`.
  */
+export interface DriveSyncResult {
+  ok: boolean;
+  imported: number;
+  updated: number;
+  conflicts: number;
+  trashed: number;
+  error?: string;
+  status?: number;
+  isAuth?: boolean;
+  isQuota?: boolean;
+  retryable?: boolean;
+}
+
 export async function syncDriveChangesForTenant(params: {
   tenantId: string;
   headerGoogleToken?: string;
   fetchImpl?: typeof fetch;
-}): Promise<{ ok: boolean; imported: number; updated: number; conflicts: number; trashed: number; error?: string }> {
+}): Promise<DriveSyncResult> {
   const { tenantId, fetchImpl = fetch } = params;
   const cfg = getDriveSyncConfig(tenantId);
   if (!cfg.enabled) {
-    return { ok: false, imported: 0, updated: 0, conflicts: 0, trashed: 0, error: 'Google Drive sync is disabled.' };
+    return { ok: false, imported: 0, updated: 0, conflicts: 0, trashed: 0, error: 'Google Drive sync is disabled.', status: 400 };
   }
   if (cfg.direction === 'marka_to_drive') {
     return { ok: true, imported: 0, updated: 0, conflicts: 0, trashed: 0 };
@@ -153,7 +169,9 @@ export async function syncDriveChangesForTenant(params: {
       updated: 0,
       conflicts: 0,
       trashed: 0,
-      error: tok.error || 'Google Drive authorization required.',
+      error: tok.error || 'Google Drive authorization required. Please reconnect Google Workspace.',
+      status: 401,
+      isAuth: true,
     };
   }
 
@@ -193,6 +211,9 @@ export async function syncDriveChangesForTenant(params: {
                 updatedAt: item.modifiedTime || new Date().toISOString(),
               });
             }
+            continue;
+          }
+          if (!isSupportedDriveDownloadMime(item.mimeType)) {
             continue;
           }
           const existing = getFileByDriveId(tenantId, item.id);
@@ -253,6 +274,7 @@ export async function syncDriveChangesForTenant(params: {
         lastSyncStatus: 'ok',
         lastError: undefined,
       });
+      clearFailedDriveSyncJobs(tenantId, 'pull_changes');
       if (imported > 0) {
         publishRealtimeEvent({ tenantId, type: 'resync', payload: { resource: 'storage' } });
       }
@@ -262,7 +284,13 @@ export async function syncDriveChangesForTenant(params: {
     const delta = await listDriveChanges({ accessToken: tok.token, pageToken, fetchImpl });
     if (delta.resetRequired) {
       const freshToken = await getDriveStartPageToken({ accessToken: tok.token, fetchImpl });
-      saveDriveSyncConfig(tenantId, { changePageToken: freshToken, lastSyncAt: new Date().toISOString() });
+      saveDriveSyncConfig(tenantId, {
+        changePageToken: freshToken,
+        lastSyncAt: new Date().toISOString(),
+        lastSyncStatus: 'ok',
+        lastError: undefined,
+      });
+      clearFailedDriveSyncJobs(tenantId, 'pull_changes');
       return { ok: true, imported: 0, updated: 0, conflicts: 0, trashed: 0 };
     }
 
@@ -295,7 +323,6 @@ export async function syncDriveChangesForTenant(params: {
       // Only pull files matching our root folder or already linked in MARKA
       const inRoot = cfg.rootDriveFolderId ? (item.parents || []).includes(cfg.rootDriveFolderId) : false;
       const mappedParent = item.parents?.map((p) => getFolderByDriveId(tenantId, p)).find(Boolean);
-      if (!existing && !inRoot && !mappedParent && item.appProperties?.markaFileId) continue;
       if (!existing && !inRoot && !mappedParent) continue;
 
       if (existing) {
@@ -340,6 +367,10 @@ export async function syncDriveChangesForTenant(params: {
         saveFile(existing);
         updated += 1;
       } else {
+        // Skip non-exportable Google Workspace items (Forms, Shortcuts, Maps, Sites, etc.)
+        if (!isSupportedDriveDownloadMime(item.mimeType)) {
+          continue;
+        }
         // Import new Drive file into MARKA
         const dl = await downloadDriveFile({
           accessToken: tok.token,
@@ -396,14 +427,23 @@ export async function syncDriveChangesForTenant(params: {
       lastSyncStatus: conflicts > 0 ? 'conflict' : 'ok',
       lastError: undefined,
     });
+    clearFailedDriveSyncJobs(tenantId, 'pull_changes');
     if (imported > 0 || updated > 0 || conflicts > 0 || trashed > 0) {
       publishRealtimeEvent({ tenantId, type: 'resync', payload: { resource: 'storage' } });
     }
     return { ok: true, imported, updated, conflicts, trashed };
   } catch (err) {
-    const msg = err instanceof Error ? err.message : 'Google Drive sync failed.';
+    const isDriveErr = err instanceof DriveApiError;
+    const status = isDriveErr ? err.status : undefined;
+    const isAuth = isDriveErr ? err.isAuth : false;
+    const isQuota = isDriveErr ? err.isQuota : false;
+    const retryable = isDriveErr ? err.retryable : false;
+    const rawMsg = err instanceof Error ? err.message : 'Google Drive sync failed.';
+    const msg = isAuth
+      ? 'Google Drive session expired. Please reconnect Google Workspace.'
+      : rawMsg;
     saveDriveSyncConfig(tenantId, { lastSyncStatus: 'error', lastError: msg });
-    return { ok: false, imported, updated, conflicts, trashed, error: msg };
+    return { ok: false, imported, updated, conflicts, trashed, error: msg, status, isAuth, isQuota, retryable };
   }
 }
 
@@ -463,13 +503,21 @@ export async function processDueDriveSyncJobs(opts: { fetchImpl?: typeof fetch; 
 async function executeDriveJob(job: StorageDriveSyncJob, fetchImpl: typeof fetch): Promise<void> {
   if (job.type === 'pull_changes') {
     const res = await syncDriveChangesForTenant({ tenantId: job.tenantId, fetchImpl });
-    if (!res.ok) throw new Error(res.error || 'Drive pull failed.');
+    if (!res.ok) {
+      throw new DriveApiError(
+        res.error || 'Drive pull failed.',
+        res.status ?? (res.isAuth ? 401 : res.isQuota ? 429 : 500)
+      );
+    }
     return;
   }
 
   const tok = await resolveTenantGoogleAccessToken(job.tenantId, undefined, fetchImpl);
   if (!tok.token) {
-    throw new Error(tok.error || 'Offline Google authorization required for background Drive sync.');
+    throw new DriveApiError(
+      tok.error || 'Offline Google authorization required for background Drive sync.',
+      401
+    );
   }
 
   if (job.type === 'push_folder') {
@@ -582,6 +630,39 @@ async function executeDriveJob(job: StorageDriveSyncJob, fetchImpl: typeof fetch
 
 let activeDriveWorkerStop: (() => void) | null = null;
 
+let inFlightPullSweep = false;
+
+export async function sweepBackgroundDrivePulls(fetchImpl: typeof fetch = fetch): Promise<number> {
+  if (inFlightPullSweep) return 0;
+  inFlightPullSweep = true;
+  let enqueued = 0;
+  try {
+    const now = Date.now();
+    for (const cfg of listDriveEnabledTenants()) {
+      if (cfg.direction === 'marka_to_drive') continue;
+      const lastMs = cfg.lastSyncAt ? Date.parse(cfg.lastSyncAt) : 0;
+      if (now - lastMs < 10 * 60_000) continue;
+
+      // Skip queueing doomed background pull jobs when no valid offline/active background token exists.
+      const tok = await resolveTenantGoogleAccessToken(cfg.tenantId, undefined, fetchImpl);
+      if (!tok.token) continue;
+
+      // Avoid piling up repeated failed pull_changes jobs inside a 30-minute cooldown.
+      const latest = getLatestDriveSyncJob(cfg.tenantId, 'pull_changes');
+      if (latest) {
+        if (latest.status === 'pending' || latest.status === 'processing') continue;
+        if (latest.status === 'failed' && now - Date.parse(latest.updatedAt) < 30 * 60_000) continue;
+      }
+
+      enqueuePullDriveChanges(cfg.tenantId);
+      enqueued += 1;
+    }
+    return enqueued;
+  } finally {
+    inFlightPullSweep = false;
+  }
+}
+
 export function startStorageDriveSyncWorker(deps: {
   isStoreReady: () => boolean;
   fetchFn?: typeof fetch;
@@ -598,14 +679,9 @@ export function startStorageDriveSyncWorker(deps: {
 
   const pullTimer = setInterval(() => {
     if (!deps.isStoreReady()) return;
-    const now = Date.now();
-    for (const cfg of listDriveEnabledTenants()) {
-      if (cfg.direction === 'marka_to_drive') continue;
-      const lastMs = cfg.lastSyncAt ? Date.parse(cfg.lastSyncAt) : 0;
-      if (now - lastMs >= 10 * 60_000) {
-        enqueuePullDriveChanges(cfg.tenantId);
-      }
-    }
+    void sweepBackgroundDrivePulls(deps.fetchFn ?? fetch).catch((err) => {
+      console.warn('[DriveSyncWorker] Pull sweep warning:', err instanceof Error ? err.message : err);
+    });
   }, 5 * 60_000);
   if (typeof pullTimer.unref === 'function') pullTimer.unref();
 

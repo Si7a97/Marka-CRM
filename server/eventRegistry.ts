@@ -2629,6 +2629,27 @@ export function publishEvent(
     }
   }
 
+  // Notify registered internal observers (e.g., Unified Notification Router)
+  // without creating a duplicate event system.
+  for (const observer of Array.from(eventObservers)) {
+    try {
+      observer({
+        store,
+        tenantId: input.tenantId,
+        eventName: input.eventName,
+        canonicalEventId,
+        occurredAt,
+        payload,
+        origin: input.origin,
+        source: input.source,
+        actor: input.actor,
+        executedWorkflows,
+      });
+    } catch (err) {
+      console.error('[EventRegistry] observer error:', err);
+    }
+  }
+
   return {
     eventId,
     resolvedEventName: canonicalEventId,
@@ -2641,6 +2662,30 @@ export function publishEvent(
   };
 }
 
+export interface PublishedEventObservation {
+  store: AppStoreData;
+  tenantId: string;
+  eventName: string;
+  canonicalEventId: string;
+  occurredAt: string;
+  payload: Record<string, unknown>;
+  origin?: PublishedEventInput['origin'];
+  source?: PublishedEventInput['source'];
+  actor?: PublishedEventInput['actor'];
+  executedWorkflows: EventDispatchResult['executedWorkflows'];
+}
+
+export type EventObserver = (obs: PublishedEventObservation) => void;
+
+const eventObservers = new Set<EventObserver>();
+
+export function registerEventObserver(observer: EventObserver): () => void {
+  eventObservers.add(observer);
+  return () => {
+    eventObservers.delete(observer);
+  };
+}
+
 /**
  * Helper for tests to clear transient idempotency/cooldown buckets without touching DB or built-in registry.
  */
@@ -2649,3 +2694,4 @@ export function resetEventRuntimeGuards(): void {
   workflowLastRunByContact.clear();
   workflowRateBuckets.clear();
 }
+

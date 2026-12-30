@@ -2,6 +2,7 @@ import {
   ArrowLeft,
   ArrowRight,
   BarChart3,
+  Bell,
   Bot,
   Building2,
   CalendarDays,
@@ -45,6 +46,7 @@ interface SidebarProps {
   session: WhatsAppSession | null;
   privateUnread: number;
   groupUnread: number;
+  notificationUnread?: number;
   activeActor: ActiveActor;
   onSwitchToOwner?: () => void;
   onSignOut?: () => void;
@@ -72,6 +74,7 @@ const OWNER_NAV_ITEMS: Array<{ key: PageKey; icon: typeof LayoutDashboard }> = [
   { key: 'automation', icon: Workflow },
   { key: 'analytics', icon: BarChart3 },
   { key: 'storage', icon: HardDrive },
+  { key: 'notifications', icon: Bell },
   { key: 'business_build', icon: Building2 },
   { key: 'hierarchy', icon: Shield },
   { key: 'settings', icon: Settings },
@@ -87,6 +90,7 @@ const BUSINESS_ADMIN_NAV_ITEMS: Array<{ key: PageKey; icon: typeof LayoutDashboa
   { key: 'team', icon: CheckSquare },
   { key: 'analytics', icon: BarChart3 },
   { key: 'storage', icon: HardDrive },
+  { key: 'notifications', icon: Bell },
   { key: 'business_build', icon: Building2 },
   { key: 'settings', icon: Settings },
   { key: 'ux_settings', icon: SlidersHorizontal },
@@ -101,6 +105,7 @@ const BUSINESS_USER_NAV_ITEMS: Array<{ key: PageKey; icon: typeof LayoutDashboar
   { key: 'team', icon: CheckSquare },
   { key: 'analytics', icon: BarChart3 },
   { key: 'storage', icon: HardDrive },
+  { key: 'notifications', icon: Bell },
   { key: 'settings', icon: Settings },
   { key: 'ux_settings', icon: SlidersHorizontal },
 ];
@@ -115,6 +120,7 @@ export function Sidebar({
   session,
   privateUnread,
   groupUnread,
+  notificationUnread = 0,
   activeActor,
   onSignOut,
   theme,
@@ -381,7 +387,12 @@ export function Sidebar({
               activePage === key ||
               (key === 'inbox' && (activePage === 'private_inbox' || activePage === 'group_inbox')) ||
               (key === 'settings' && activePage === 'ai_agents');
-            const unread = key === 'inbox' ? privateUnread + groupUnread : 0;
+            const unread =
+              key === 'inbox'
+                ? privateUnread + groupUnread
+                : key === 'notifications'
+                  ? notificationUnread
+                  : 0;
             return (
               <button
                 key={key}

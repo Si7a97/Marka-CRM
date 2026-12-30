@@ -7,6 +7,7 @@ import type {
 } from '../../src/types.ts';
 import { getAppMeta, isPostgresConfigured, saveAppMeta } from '../postgresStore.ts';
 import { resolvePersistencePaths } from '../persistence.ts';
+import { bridgeLegacyTeamNotification } from '../notifications/notificationStore.ts';
 
 const META_TEAM_KEY = 'marka_team_v1';
 
@@ -143,6 +144,11 @@ export function listNotificationsForUser(tenantId: string, userId: string): Team
 export function addTeamNotification(notification: TeamNotification): TeamNotification {
   state.notifications.push(notification);
   schedulePersist();
+  try {
+    bridgeLegacyTeamNotification(notification);
+  } catch {
+    // non-fatal bridge
+  }
   return notification;
 }
 

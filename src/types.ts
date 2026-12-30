@@ -3048,4 +3048,139 @@ export interface TeamMemberPerformance {
   averageResponseMinutes: number | null;
 }
 
+// ==================== UNIFIED NOTIFICATION CENTER ====================
 
+export type NotificationCategory = 'business' | 'team' | 'system' | 'billing' | 'updates';
+
+export type NotificationFilterKey =
+  | 'all'
+  | 'unread'
+  | 'read'
+  | 'important'
+  | NotificationCategory;
+
+export type NotificationPriority = 'low' | 'normal' | 'high' | 'urgent';
+
+export type NotificationSourceModule =
+  | 'conversations'
+  | 'contacts'
+  | 'sales'
+  | 'calendar'
+  | 'team'
+  | 'social'
+  | 'automation'
+  | 'billing'
+  | 'owner'
+  | 'platform'
+  | 'system';
+
+export type NotificationEntityType =
+  | 'conversation'
+  | 'contact'
+  | 'opportunity'
+  | 'quote'
+  | 'invoice'
+  | 'payment'
+  | 'appointment'
+  | 'task'
+  | 'social_post'
+  | 'social_account'
+  | 'workflow'
+  | 'subscription'
+  | 'announcement'
+  | 'settings';
+
+export interface UnifiedNotification {
+  id: string;
+  tenantId: string;
+  userId: string;
+  eventType: string;
+  sourceModule: NotificationSourceModule;
+  category: NotificationCategory;
+  priority: NotificationPriority;
+  important: boolean;
+  title: string;
+  message: string;
+  entityType?: NotificationEntityType;
+  entityId?: string;
+  actionPage?: string;
+  actionUrl?: string;
+  actorName?: string;
+  dedupeKey?: string;
+  isAnnouncement?: boolean;
+  announcementId?: string;
+  announcementScope?: 'tenant' | 'platform';
+  createdAt: string;
+  readAt?: string;
+  dismissedAt?: string;
+}
+
+export interface NotificationCategoryPrefs {
+  inApp: boolean;
+  email: boolean;
+}
+
+export type NotificationMutePreset = '1h' | '8h' | '20h' | 'indefinite' | 'off';
+
+export interface NotificationPreferences {
+  tenantId: string;
+  userId: string;
+  inAppEnabled: boolean;
+  emailEnabled: boolean;
+  soundEnabled: boolean;
+  quietHoursEnabled: boolean;
+  quietHoursStart: string; // HH:mm
+  quietHoursEnd: string;   // HH:mm
+  /** ISO UTC timestamp until temporary mute expires. Null/undefined when no timed mute is active. */
+  mutedUntil?: string | null;
+  /** True when user muted notifications until manually re-enabled. */
+  muteIndefinite?: boolean;
+  categories: Record<NotificationCategory, NotificationCategoryPrefs>;
+  updatedAt: string;
+}
+
+export type OwnerAnnouncementTargetType = 'user' | 'users' | 'team' | 'role' | 'all_users';
+export type PlatformAnnouncementTargetType = 'all_tenants' | 'tenants' | 'users' | 'plans';
+
+export interface NotificationAnnouncement {
+  id: string;
+  scope: 'tenant' | 'platform';
+  tenantId?: string;
+  title: string;
+  message: string;
+  category: NotificationCategory;
+  priority: NotificationPriority;
+  targetType: OwnerAnnouncementTargetType | PlatformAnnouncementTargetType;
+  targetIds: string[];
+  actionPage?: string;
+  actionUrl?: string;
+  createdByUserId: string;
+  createdByName: string;
+  scheduledFor?: string;
+  status: 'scheduled' | 'sent' | 'cancelled';
+  recipientCount: number;
+  createdAt: string;
+  sentAt?: string;
+}
+
+export interface NotificationCounts {
+  all: number;
+  unread: number;
+  read: number;
+  important: number;
+  business: number;
+  team: number;
+  system: number;
+  billing: number;
+  updates: number;
+}
+
+export interface NotificationListResponse {
+  items: UnifiedNotification[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  unreadCount: number;
+  counts: NotificationCounts;
+}

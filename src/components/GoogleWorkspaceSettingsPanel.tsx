@@ -6,8 +6,10 @@ import {
   CalendarDays,
   CheckCircle2,
   ExternalLink,
+  FileSpreadsheet,
   FolderOpen,
   HardDrive,
+  ListTodo,
   Loader2,
   LogOut,
   Mail,
@@ -18,8 +20,14 @@ import {
   Upload,
   UserPlus,
   Users,
+  Video,
   X,
 } from 'lucide-react';
+import {
+  GoogleMeetWorkspaceTab,
+  GoogleSheetsWorkspaceTab,
+  GoogleTasksWorkspaceTab,
+} from './GoogleWorkspaceExtraTabs.tsx';
 import { api } from '../lib/api.ts';
 import { calendarApi, type GoogleStatusPayload } from '../lib/calendarApi.ts';
 import type { Lang } from '../lib/i18n.ts';
@@ -38,7 +46,7 @@ interface GoogleWorkspaceSettingsPanelProps {
   onContactsImported?: () => Promise<void>;
 }
 
-type WorkspaceTab = 'contacts' | 'gmail' | 'drive';
+type WorkspaceTab = 'contacts' | 'gmail' | 'drive' | 'sheets' | 'tasks' | 'meet';
 
 interface GooglePerson {
   resourceName: string;
@@ -248,7 +256,7 @@ export function GoogleWorkspaceSettingsPanel({
             })
           );
           setMessages(details);
-        } else {
+        } else if (tab === 'drive') {
           const qParts = ['trashed = false'];
           if (searchText.trim()) {
             const safeTerm = searchText.trim().replace(/'/g, "\\'");
@@ -661,7 +669,10 @@ export function GoogleWorkspaceSettingsPanel({
             {([
               { id: 'contacts', label: isAr ? 'جهات الاتصال' : 'Contacts', icon: Users },
               { id: 'gmail', label: 'Gmail', icon: Mail },
-              { id: 'drive', label: 'Google Drive', icon: HardDrive },
+              { id: 'drive', label: 'Drive', icon: HardDrive },
+              { id: 'sheets', label: 'Sheets', icon: FileSpreadsheet },
+              { id: 'tasks', label: 'Tasks', icon: ListTodo },
+              { id: 'meet', label: 'Meet', icon: Video },
             ] as const).map((t) => {
               const Icon = t.icon;
               const active = activeTab === t.id;
@@ -753,7 +764,37 @@ export function GoogleWorkspaceSettingsPanel({
           </div>
         )}
 
-        {loading ? (
+        {activeTab === 'sheets' ? (
+          <GoogleSheetsWorkspaceTab
+            lang={lang}
+            searchQuery={query}
+            fetchWithToken={fetchWithWorkspaceToken}
+            onToast={onToast}
+            onRequestConfirm={setConfirmDialog}
+            setBusyAction={setBusyAction}
+            closeConfirm={() => setConfirmDialog(null)}
+          />
+        ) : activeTab === 'tasks' ? (
+          <GoogleTasksWorkspaceTab
+            lang={lang}
+            searchQuery={query}
+            fetchWithToken={fetchWithWorkspaceToken}
+            onToast={onToast}
+            onRequestConfirm={setConfirmDialog}
+            setBusyAction={setBusyAction}
+            closeConfirm={() => setConfirmDialog(null)}
+          />
+        ) : activeTab === 'meet' ? (
+          <GoogleMeetWorkspaceTab
+            lang={lang}
+            searchQuery={query}
+            fetchWithToken={fetchWithWorkspaceToken}
+            onToast={onToast}
+            onRequestConfirm={setConfirmDialog}
+            setBusyAction={setBusyAction}
+            closeConfirm={() => setConfirmDialog(null)}
+          />
+        ) : loading ? (
           <div className="space-y-2 py-2">
             {[1, 2, 3, 4].map((i) => (
               <div

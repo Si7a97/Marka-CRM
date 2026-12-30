@@ -13,12 +13,16 @@ import type {
 } from '../../src/types.ts';
 import { hasPermission, type AuthService } from '../auth.ts';
 import { getGoogleConnection } from '../calendar/calendarStore.ts';
-import { resolveTenantGoogleAccessToken } from '../calendar/googleWorkspaceService.ts';
+import {
+  isOfflineGoogleOAuthConfigured,
+  resolveTenantGoogleAccessToken,
+} from '../calendar/googleWorkspaceService.ts';
 import { createMediaStorage, sanitizeOriginalFileName } from '../mediaStorage.ts';
 import { deleteMediaBlobFromPostgres, isPostgresConfigured } from '../postgresStore.ts';
 import { publishRealtimeEvent } from '../realtime.ts';
 import {
   classifyFileCategory,
+  clearFailedDriveSyncJobs,
   collectFileUsageReferences,
   deleteFolderRecord,
   filterFilesBySection,
@@ -747,13 +751,23 @@ export function registerStorageRoutes(app: Express, deps: StorageRouteDeps): voi
   app.get('/api/v1/storage/drive/config', requireAuth, requirePerm('settings:view'), (req: Request, res: Response) => {
     const tenantId = req.auth!.tenantId;
     const gConn = getGoogleConnection(tenantId);
+    const backgroundSyncReady = Boolean(
+      gConn?.status === 'connected' && gConn.refreshTokenEnc && isOfflineGoogleOAuthConfigured()
+    );
     res.json({
       config: getDriveSyncConfig(tenantId),
       conflicts: listDriveConflicts(tenantId, false),
       jobs: listDriveSyncJobs(tenantId, 25),
       googleConnected: Boolean(gConn?.status === 'connected'),
       googleEmail: gConn?.email,
+      googleAuthMode: gConn?.authMode || 'none',
+      backgroundSyncReady,
     });
+  });
+
+  app.delete('/api/v1/storage/drive/jobs/failed', requireAuth, requirePerm('settings:manage'), (req: Request, res: Response) => {
+    const cleared = clearFailedDriveSyncJobs(req.auth!.tenantId);
+    res.json({ ok: true, cleared });
   });
 
   app.put('/api/v1/storage/drive/config', requireAuth, requirePerm('settings:manage'), (req: Request, res: Response) => {
@@ -808,7 +822,15 @@ export function registerStorageRoutes(app: Express, deps: StorageRouteDeps): voi
       fetchImpl: fetchFn,
     });
     if (!result.ok) {
-      return res.status(result.error?.includes('authorization') ? 401 : 400).json(result);
+      const errText = (result.error || '').toLowerCase();
+      const status = result.isAuth || result.status === 401 || /authorized|authorization|expired/.test(errText)
+        ? 401
+        : result.isQuota || result.status === 429
+          ? 429
+          : result.status && result.status >= 500
+            ? 502
+            : 400;
+      return res.status(status).json(result);
     }
     res.json(result);
   });
