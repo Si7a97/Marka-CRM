@@ -2521,12 +2521,14 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       const type: 'image' | 'video' = obj.type === 'video' ? 'video' : 'image';
       const url = String(obj.url || '').trim();
       if (!url) continue;
-      const isInternalUpload = url.startsWith('/api/v1/social/media/');
+      const isStorageUrl = url.startsWith('/api/v1/storage/signed/');
+      const isInternalUpload = url.startsWith('/api/v1/social/media/') || isStorageUrl;
       if (!isInternalUpload && !isValidPublicHttpsUrl(url)) {
         return { ok: false, error: `Invalid media URL: ${url.slice(0, 80)}. Use an uploaded file or public HTTP/HTTPS URL.` };
       }
       const previewUrl =
-        typeof obj.previewUrl === 'string' && obj.previewUrl.startsWith('/api/v1/social/media/')
+        typeof obj.previewUrl === 'string' &&
+        (obj.previewUrl.startsWith('/api/v1/social/media/') || obj.previewUrl.startsWith('/api/v1/storage/signed/'))
           ? obj.previewUrl
           : isInternalUpload
             ? url
@@ -2537,10 +2539,11 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         url,
         ...(previewUrl ? { previewUrl } : {}),
         ...(typeof obj.storageKey === 'string' ? { storageKey: obj.storageKey } : {}),
+        ...(typeof obj.storageFileId === 'string' && obj.storageFileId.trim() ? { storageFileId: obj.storageFileId.trim() } : {}),
         ...(typeof obj.mimeType === 'string' ? { mimeType: obj.mimeType } : {}),
         ...(typeof obj.fileName === 'string' ? { fileName: obj.fileName.slice(0, 140) } : {}),
         ...(typeof obj.sizeBytes === 'number' && Number.isFinite(obj.sizeBytes) ? { sizeBytes: obj.sizeBytes } : {}),
-        source: obj.source === 'upload' || isInternalUpload ? 'upload' : 'url',
+        source: obj.source === 'storage' || isStorageUrl ? 'storage' : obj.source === 'upload' || isInternalUpload ? 'upload' : 'url',
       });
     }
     return { ok: true, media: cleaned };
@@ -4605,7 +4608,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       const accounts = listSocialAccounts(tenantId);
 
       for (const ident of identities) {
-        if (ident.platform === 'whatsapp') continue;
+        if (ident.platform === 'whatsapp' || ident.platform === 'email') continue;
         if (ident.platform === 'tiktok') {
           channels.push({
             platform: 'tiktok',

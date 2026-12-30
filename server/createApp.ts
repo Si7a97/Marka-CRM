@@ -89,6 +89,19 @@ import { registerGhlRoutes } from './ghl/ghlRoutes.ts';
 import { emitGhlGroupEvent } from './ghl/ghlWorkflows.ts';
 import { flushSocialStore, hydrateSocialStore } from './social/socialStore.ts';
 import { registerSocialRoutes } from './social/socialRoutes.ts';
+import { flushCalendarStore, hydrateCalendarStore } from './calendar/calendarStore.ts';
+import { registerCalendarRoutes } from './calendar/calendarRoutes.ts';
+import { processDueReminders } from './calendar/calendarReminderEngine.ts';
+import { startCalendarSyncWorker } from './calendar/calendarSyncWorker.ts';
+import { flushStorageStore, hydrateStorageStore } from './storage/storageStore.ts';
+import { registerStorageRoutes } from './storage/storageRoutes.ts';
+import { startStorageDriveSyncWorker } from './storage/driveSyncWorker.ts';
+import {
+  deleteStructuredDataset,
+  flushStructuredKBStore,
+  hydrateStructuredKBStore,
+} from './ai/structuredKnowledgeStore.ts';
+import { registerKnowledgeRoutes } from './ai/kbRoutes.ts';
 import {
   buildFrameAncestorsCsp,
   clearSessionCookie as clearSessionCookieHeader,
@@ -334,6 +347,13 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
   flushAIWorkers: () => Promise<void>;
   hydrateSocialStore: () => Promise<void>;
   flushSocialStore: () => Promise<void>;
+  hydrateCalendarStore: () => Promise<void>;
+  flushCalendarStore: () => Promise<void>;
+  hydrateStorageStore: () => Promise<void>;
+  flushStorageStore: () => Promise<void>;
+  hydrateStructuredKBStore: () => Promise<void>;
+  flushStructuredKBStore: () => Promise<void>;
+  stopBackgroundWorkers: () => void;
 } {
   const storeGetter = deps.getStore || getStore;
   const storeSaver = deps.saveStore || saveStore;
@@ -627,6 +647,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
 
   // Non-blocking hydration of persisted custom event schemas, webhook triggers, and AI v2 store
   // (server.ts also explicitly awaits hydrateAIWorkers() before WhatsApp boot recovery starts!)
+  let stopBackgroundWorkers = () => {};
   if (!deps.getStore) {
     void hydrateCustomEventSchemas();
     void hydrateWebhookTriggers();
@@ -634,8 +655,39 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     void hydrateGhlStore();
     if (!isPostgresConfigured()) {
       void hydrateSocialStore();
+      void hydrateCalendarStore();
+      void hydrateStorageStore();
+      void hydrateStructuredKBStore();
     }
     void hydrateAIWorkers();
+    // Durable appointment reminder sweep loop (runs every 60s outside test mode)
+    const reminderPollTimer = setInterval(() => {
+      if (!isStoreReady()) return;
+      void processDueReminders({
+        storeGetter,
+        onReminderDueEvent: (tid, payload) => {
+          try {
+            publishEvent(
+              storeGetter(),
+              {
+                eventName: 'appointment.reminder_due',
+                tenantId: tid,
+                idempotencyKey: `rem_due:${String(payload.reminderId || Date.now())}`,
+                source: 'calendar',
+                origin: 'system',
+                payload,
+              },
+              { saveStore: storeSaver }
+            );
+          } catch {
+            // ignore workflow dispatch errors inside sweep
+          }
+        },
+      }).catch((err) => {
+        console.warn('[CalendarReminder] Sweep warning:', err instanceof Error ? err.message : err);
+      });
+    }, 60_000);
+    if (typeof reminderPollTimer.unref === 'function') reminderPollTimer.unref();
     // Safe durable wait resumption loop (runs every 30s in production, recovers waits across Cloud Run restarts)
     const wfPollTimer = setInterval(() => {
       if (!isStoreReady()) return;
@@ -727,6 +779,44 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       });
     }, 2_000);
     if (typeof glrPollTimer.unref === 'function') glrPollTimer.unref();
+
+    // Durable Google Calendar / Contacts / Gmail background synchronization worker
+    const calendarWorker = startCalendarSyncWorker({
+      isStoreReady,
+      webhookBaseUrl: () =>
+        (process.env.PUBLIC_APP_URL || process.env.APP_URL || '').trim().replace(/\/+$/, ''),
+      onEvent: (tid, eventName, payload, idempotencyKey) => {
+        try {
+          publishEvent(
+            storeGetter(),
+            {
+              eventName,
+              tenantId: tid,
+              idempotencyKey:
+                idempotencyKey || `${eventName}:${String(payload.appointmentId || payload.externalEventId || Date.now())}`,
+              source: 'calendar',
+              origin: 'external',
+              payload,
+            },
+            { saveStore: storeSaver }
+          );
+        } catch {
+          // ignore workflow dispatch errors inside background sync worker
+        }
+      },
+    });
+
+    // Durable Google Drive background synchronization worker
+    const driveWorker = startStorageDriveSyncWorker({ isStoreReady });
+
+    stopBackgroundWorkers = () => {
+      clearInterval(reminderPollTimer);
+      clearInterval(wfPollTimer);
+      clearInterval(aiQueuePollTimer);
+      clearInterval(glrPollTimer);
+      calendarWorker.stop();
+      driveWorker.stop();
+    };
   }
 
   // Gate API requests (except /api/v1/health) while Cloud SQL PostgreSQL hydrates on boot.
@@ -759,6 +849,32 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     auditLogger,
     outgoingDispatcher,
     setSessionCookie: (req, res, token) => setSessionCookie(req, res, token),
+  });
+
+  // Native MARKA Calendar, Booking Pages, Bidirectional Google Calendar Sync, Gmail Inbox & Google Contacts Sync
+  registerCalendarRoutes(app, {
+    authService,
+    storeGetter,
+    storeSaver,
+    auditLogger,
+    sessionSecret: deps.sessionSecret,
+  });
+
+  // Centralized MARKA Storage, Media Library & Bidirectional Google Drive Sync
+  registerStorageRoutes(app, {
+    authService,
+    storeGetter,
+    storeSaver,
+    auditLogger,
+    sessionSecret: deps.sessionSecret,
+  });
+
+  // Advanced AI Knowledge Base (PDF/DOCX/TXT/CSV/XLSX ingestion, structured catalogs & retrieval test)
+  registerKnowledgeRoutes(app, {
+    authService,
+    storeGetter,
+    storeSaver,
+    auditLogger,
   });
 
   // Social Media integration (Facebook Pages, Instagram Professional, TikTok Login Kit v2,
@@ -2500,10 +2616,11 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
   app.post('/api/v1/snippets', requireAuth, requirePermission('snippets:manage'), (req, res) => {
     const auth = req.auth!;
     const store = storeGetter();
-    const { title, content, category } = (req.body || {}) as {
+    const { title, content, category, attachmentFileIds } = (req.body || {}) as {
       title?: string;
       content?: string;
       category?: string;
+      attachmentFileIds?: string[];
     };
     if (!title?.trim() || !content?.trim()) {
       return res.status(400).json({ error: 'Snippet title and content are required.' });
@@ -2516,12 +2633,16 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     }
     if (!Array.isArray(store.snippets)) store.snippets = [];
     const now = new Date().toISOString();
+    const cleanFileIds = Array.isArray(attachmentFileIds)
+      ? Array.from(new Set(attachmentFileIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0))).slice(0, 10)
+      : undefined;
     const snippet: Snippet = {
       id: `snp_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
       tenantId: auth.tenantId,
       title: title.trim(),
       content: content.trim(),
       category: category?.trim().slice(0, 40) || undefined,
+      ...(cleanFileIds && cleanFileIds.length > 0 ? { attachmentFileIds: cleanFileIds } : {}),
       createdByUserId: auth.id,
       createdByName: auth.name,
       createdAt: now,
@@ -2540,10 +2661,11 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     if (!snippet) {
       return res.status(404).json({ error: 'Snippet not found.' });
     }
-    const { title, content, category } = (req.body || {}) as {
+    const { title, content, category, attachmentFileIds } = (req.body || {}) as {
       title?: string;
       content?: string;
       category?: string;
+      attachmentFileIds?: string[];
     };
     if (title !== undefined) {
       if (!title.trim() || title.trim().length > 80) {
@@ -2559,6 +2681,12 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     }
     if (category !== undefined) {
       snippet.category = category.trim().slice(0, 40) || undefined;
+    }
+    if (attachmentFileIds !== undefined) {
+      const clean = Array.isArray(attachmentFileIds)
+        ? Array.from(new Set(attachmentFileIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0))).slice(0, 10)
+        : [];
+      snippet.attachmentFileIds = clean.length > 0 ? clean : undefined;
     }
     snippet.updatedAt = new Date().toISOString();
     auditLogger(auth.tenantId, auth.name, `Updated snippet "${snippet.title}"`, 'snippet', snippet.id);
@@ -8036,7 +8164,10 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     const store = storeGetter();
     const idx = store.knowledgeDocs.findIndex((d) => d.id === req.params.id && d.tenantId === tenantId);
     if (idx === -1) return res.status(404).json({ error: 'Knowledge document not found.' });
-    store.knowledgeDocs.splice(idx, 1);
+    const [removed] = store.knowledgeDocs.splice(idx, 1);
+    if (removed?.structuredDatasetId) {
+      deleteStructuredDataset(tenantId, removed.structuredDatasetId);
+    }
     storeSaver();
     res.json({ deleted: true });
   });
@@ -8708,5 +8839,5 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     }
   });
 
-  return { app, authService, outgoingDispatcher, hydrateAIWorkers, flushAIWorkers, hydrateSocialStore, flushSocialStore };
+  return { app, authService, outgoingDispatcher, hydrateAIWorkers, flushAIWorkers, hydrateSocialStore, flushSocialStore, hydrateCalendarStore, flushCalendarStore, hydrateStorageStore, flushStorageStore, hydrateStructuredKBStore, flushStructuredKBStore, stopBackgroundWorkers };
 }

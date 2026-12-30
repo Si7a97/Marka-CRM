@@ -6,10 +6,12 @@ export type PageKey =
   | 'inbox'
   | 'group_inbox'
   | 'private_inbox'
+  | 'calendar'
   | 'opportunities'
   | 'automation'
   | 'ai_agents'
   | 'analytics'
+  | 'storage'
   | 'business_build'
   | 'hierarchy'
   | 'social'
@@ -22,10 +24,12 @@ export const navLabels: Record<PageKey, { en: string; ar: string }> = {
   inbox: { en: 'Conversations', ar: 'المحادثات' },
   group_inbox: { en: 'Group Inbox', ar: 'صندوق المجموعات' },
   private_inbox: { en: 'Private Inbox', ar: 'الصندوق الخاص' },
+  calendar: { en: 'Calendar', ar: 'التقويم' },
   opportunities: { en: 'Opportunities', ar: 'الفرص البيعية' },
   automation: { en: 'Automation', ar: 'الأتمتة' },
   ai_agents: { en: 'AI Agents', ar: 'وكلاء الذكاء' },
   analytics: { en: 'Analytics', ar: 'التحليلات' },
+  storage: { en: 'Storage', ar: 'مساحة التخزين' },
   business_build: { en: 'Business Build', ar: 'بناء الشركة' },
   hierarchy: { en: 'Accounts & Roles', ar: 'الحسابات والصلاحيات' },
   social: { en: 'Social Media', ar: 'السوشيال ميديا' },

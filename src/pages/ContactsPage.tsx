@@ -1,10 +1,12 @@
-import { useMemo, useState } from 'react';
-import { Download, Plus, Search, Trash2, X } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { Download, Plus, RefreshCw, Search, Trash2, UploadCloud, X } from 'lucide-react';
 import type { Contact, CustomField, Opportunity, Pipeline, Tag, TeamUser } from '../types.ts';
+import { calendarApi } from '../lib/calendarApi.ts';
 import { formatRelativeTime } from '../lib/format.ts';
 import { t, type Lang } from '../lib/i18n.ts';
 import { Avatar } from '../components/Avatar.tsx';
 import { ContactSidePanel } from '../components/ContactSidePanel.tsx';
+import { GoogleContactsModal } from '../components/GoogleContactsModal.tsx';
 
 interface ContactsPageProps {
   contacts: Contact[];
@@ -26,6 +28,8 @@ interface ContactsPageProps {
   onDeleteOpportunity: (id: string) => Promise<void>;
   onOpenChatForContact: (contactId: string) => void;
   onContactMerged?: () => void;
+  initialSelectedContactId?: string | null;
+  onClearInitialContact?: () => void;
   onToast: (msg: string, tone?: 'ok' | 'err') => void;
 }
 
@@ -49,6 +53,8 @@ export function ContactsPage({
   onDeleteOpportunity,
   onOpenChatForContact,
   onContactMerged,
+  initialSelectedContactId,
+  onClearInitialContact,
   onToast,
 }: ContactsPageProps) {
   const isAr = lang === 'ar';
@@ -56,6 +62,16 @@ export function ContactsPage({
   const [tagFilter, setTagFilter] = useState('all');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [showCreate, setShowCreate] = useState(false);
+  const [showGoogleModal, setShowGoogleModal] = useState(false);
+  const [confirmPushContact, setConfirmPushContact] = useState<Contact | null>(null);
+  const [pushingGoogle, setPushingGoogle] = useState(false);
+
+  useEffect(() => {
+    if (initialSelectedContactId) {
+      setSelectedId(initialSelectedContactId);
+      onClearInitialContact?.();
+    }
+  }, [initialSelectedContactId, onClearInitialContact]);
 
   const [formName, setFormName] = useState('');
   const [formWaName, setFormWaName] = useState('');
@@ -205,6 +221,14 @@ export function ContactsPage({
 
           <div className="flex items-center gap-2 shrink-0">
             <button
+              type="button"
+              onClick={() => setShowGoogleModal(true)}
+              className="ar-btn-secondary flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium whitespace-nowrap cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>{isAr ? 'جهات اتصال Google' : 'Google Contacts'}</span>
+            </button>
+            <button
               onClick={handleExportCsv}
               className="ar-btn-secondary flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium whitespace-nowrap cursor-pointer"
             >
@@ -343,12 +367,21 @@ export function ContactsPage({
             </div>
           </div>
 
-          <div className="px-4 py-2.5 border-b shrink-0" style={{ borderColor: 'var(--ar-border-subtle)' }}>
+          <div className="px-4 py-2.5 border-b shrink-0 flex gap-2" style={{ borderColor: 'var(--ar-border-subtle)' }}>
             <button
               onClick={() => onOpenChatForContact(selected.id)}
-              className="ar-btn-primary w-full py-2 px-3 rounded-lg text-xs font-medium cursor-pointer"
+              className="ar-btn-primary flex-1 py-2 px-3 rounded-lg text-xs font-medium cursor-pointer"
             >
               {isAr ? 'فتح محادثة واتساب' : 'Open WhatsApp Chat'}
+            </button>
+            <button
+              type="button"
+              disabled={pushingGoogle}
+              onClick={() => setConfirmPushContact(selected)}
+              title={isAr ? 'مزامنة مع Google Contacts' : 'Push to Google Contacts'}
+              className="ar-btn-secondary py-2 px-2.5 rounded-lg text-xs font-medium inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+            >
+              <UploadCloud className="w-3.5 h-3.5" />
             </button>
           </div>
 
@@ -464,6 +497,94 @@ export function ContactsPage({
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {showGoogleModal && (
+        <GoogleContactsModal
+          lang={lang}
+          onClose={() => setShowGoogleModal(false)}
+          onImported={async () => {
+            if (onContactMerged) onContactMerged();
+          }}
+          onToast={onToast}
+        />
+      )}
+
+      {confirmPushContact && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4">
+          <div className="ar-surface rounded-xl w-full max-w-md p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="font-display font-semibold text-base" style={{ color: 'var(--ar-text)' }}>
+                {isAr ? 'تأكيد المزامنة مع Google Contacts' : 'Push to Google Contacts'}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setConfirmPushContact(null)}
+                className="p-1 cursor-pointer"
+                style={{ color: 'var(--ar-text-muted)' }}
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs leading-relaxed" style={{ color: 'var(--ar-text-secondary)' }}>
+              {isAr
+                ? 'سيتم إرسال بيانات جهة الاتصال التالية أو تحديثها في حساب Google Contacts المتصل:'
+                : 'This will create or update the following contact in your connected Google Contacts account:'}
+            </p>
+            <div
+              className="rounded-lg border p-3 text-xs space-y-1"
+              style={{ borderColor: 'var(--ar-border)', backgroundColor: 'var(--ar-surface-alt)' }}
+            >
+              <div className="font-semibold" style={{ color: 'var(--ar-text)' }}>
+                {confirmPushContact.name}
+              </div>
+              {confirmPushContact.email && (
+                <div style={{ color: 'var(--ar-text-secondary)' }} dir="ltr">
+                  {confirmPushContact.email}
+                </div>
+              )}
+              {confirmPushContact.phone && (
+                <div style={{ color: 'var(--ar-text-secondary)' }} dir="ltr">
+                  {confirmPushContact.phone}
+                </div>
+              )}
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmPushContact(null)}
+                disabled={pushingGoogle}
+                className="ar-btn-secondary px-4 py-2 rounded-lg text-xs font-medium cursor-pointer"
+              >
+                {t('cancel', lang)}
+              </button>
+              <button
+                type="button"
+                disabled={pushingGoogle}
+                onClick={async () => {
+                  const target = confirmPushContact;
+                  setPushingGoogle(true);
+                  try {
+                    await calendarApi.pushContactToGoogle(target.id);
+                    onToast(
+                      isAr ? 'تمت مزامنة جهة الاتصال مع Google.' : 'Contact pushed to Google Contacts.',
+                      'ok'
+                    );
+                    setConfirmPushContact(null);
+                  } catch (err) {
+                    onToast(err instanceof Error ? err.message : 'Could not push to Google.', 'err');
+                  } finally {
+                    setPushingGoogle(false);
+                  }
+                }}
+                className="ar-btn-primary px-4 py-2 rounded-lg text-xs font-medium cursor-pointer disabled:opacity-50 inline-flex items-center gap-1.5"
+              >
+                <UploadCloud className="w-3.5 h-3.5" />
+                <span>{pushingGoogle ? (isAr ? 'جارٍ الإرسال...' : 'Pushing...') : isAr ? 'تأكيد الإرسال' : 'Confirm Push'}</span>
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

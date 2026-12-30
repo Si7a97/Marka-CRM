@@ -2,26 +2,34 @@ import { useCallback, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
 import { GhlGroupInboxPage } from './pages/GhlGroupInboxPage.tsx';
+import { PublicBookingPage } from './pages/public/PublicBookingPage.tsx';
 import { PublicSiteApp } from './pages/public/PublicSiteApp.tsx';
-import { isGhlEmbedPath, resolvePublicRoute } from './pages/public/publicRoutes.ts';
+import {
+  isGhlEmbedPath,
+  parseBookingRoute,
+  resolvePublicRoute,
+  type BookingRouteMatch,
+} from './pages/public/publicRoutes.ts';
 import './index.css';
 
-type RootSurface = 'ghl' | 'public' | 'app';
+type RootSurface = 'ghl' | 'booking' | 'public' | 'app';
 
-function getSurface(pathname: string, search: string): RootSurface {
-  if (isGhlEmbedPath(pathname)) return 'ghl';
-  if (resolvePublicRoute(pathname, search) !== null) return 'public';
-  return 'app';
+function getSurface(pathname: string, search: string): { surface: RootSurface; booking?: BookingRouteMatch } {
+  if (isGhlEmbedPath(pathname)) return { surface: 'ghl' };
+  const booking = parseBookingRoute(pathname);
+  if (booking) return { surface: 'booking', booking };
+  if (resolvePublicRoute(pathname, search) !== null) return { surface: 'public' };
+  return { surface: 'app' };
 }
 
 function RootRouter() {
-  const [surface, setSurface] = useState<RootSurface>(() =>
+  const [routeState, setRouteState] = useState(() =>
     getSurface(window.location.pathname, window.location.search)
   );
 
   useEffect(() => {
     function handlePopState() {
-      setSurface(getSurface(window.location.pathname, window.location.search));
+      setRouteState(getSurface(window.location.pathname, window.location.search));
     }
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
@@ -32,14 +40,17 @@ function RootRouter() {
     if (currentFull !== targetPath) {
       window.history.pushState({}, '', targetPath);
     }
-    setSurface('app');
+    setRouteState({ surface: 'app' });
     window.scrollTo({ top: 0, behavior: 'auto' });
   }, []);
 
-  if (surface === 'ghl') {
+  if (routeState.surface === 'ghl') {
     return <GhlGroupInboxPage />;
   }
-  if (surface === 'public') {
+  if (routeState.surface === 'booking' && routeState.booking) {
+    return <PublicBookingPage route={routeState.booking} />;
+  }
+  if (routeState.surface === 'public') {
     return <PublicSiteApp onEnterApp={handleEnterApp} />;
   }
   return <App />;

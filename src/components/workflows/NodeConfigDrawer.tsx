@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   Copy,
   FlaskConical,
+  HardDrive,
   Loader2,
   Plus,
   Trash2,
@@ -17,6 +18,7 @@ import type {
   EventFieldSchema,
   Pipeline,
   RegisteredEventDefinition,
+  StorageFileRecord,
   Tag,
   TeamUser,
   TriggerConditionGroup,
@@ -28,6 +30,7 @@ import type {
   WorkflowVariableField,
 } from '../../types.ts';
 import { ConditionGroupBuilder, createEmptyConditionGroup } from '../ConditionGroupBuilder.tsx';
+import { MarkaFilePickerModal } from '../storage/MarkaFilePickerModal.tsx';
 
 interface NodeConfigDrawerProps {
   node: WorkflowNode;
@@ -68,6 +71,7 @@ export function NodeConfigDrawer({
   onClose,
 }: NodeConfigDrawerProps) {
   const [varPickerFieldKey, setVarPickerFieldKey] = useState<string | null>(null);
+  const [storagePickerFieldKey, setStoragePickerFieldKey] = useState<string | null>(null);
   const [testingAction, setTestingAction] = useState(false);
   const [actionTestResult, setActionTestResult] = useState<{
     ok: boolean;
@@ -187,17 +191,31 @@ export function NodeConfigDrawer({
           <label className="text-[11px] font-medium" style={{ color: 'var(--ar-text-secondary)' }}>
             {field.label} {field.required ? '*' : ''}
           </label>
-          {field.supportsVariables && (
-            <button
-              type="button"
-              onClick={() => setVarPickerFieldKey(varPickerFieldKey === field.key ? null : field.key)}
-              className="text-[10px] font-mono inline-flex items-center gap-1 px-1.5 py-0.5 rounded border cursor-pointer"
-              style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-primary-ink)' }}
-            >
-              <Braces className="w-2.5 h-2.5" />
-              Vars
-            </button>
-          )}
+          <div className="flex items-center gap-1">
+            {(field.type === 'url' || /media|file|attachment|image|video|document/i.test(field.key)) && (
+              <button
+                type="button"
+                onClick={() => setStoragePickerFieldKey(field.key)}
+                className="text-[10px] inline-flex items-center gap-1 px-1.5 py-0.5 rounded border cursor-pointer"
+                style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-primary-ink)' }}
+                title="Pick from MARKA Storage"
+              >
+                <HardDrive className="w-2.5 h-2.5" />
+                Storage
+              </button>
+            )}
+            {field.supportsVariables && (
+              <button
+                type="button"
+                onClick={() => setVarPickerFieldKey(varPickerFieldKey === field.key ? null : field.key)}
+                className="text-[10px] font-mono inline-flex items-center gap-1 px-1.5 py-0.5 rounded border cursor-pointer"
+                style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-primary-ink)' }}
+              >
+                <Braces className="w-2.5 h-2.5" />
+                Vars
+              </button>
+            )}
+          </div>
         </div>
 
         {field.type === 'boolean' ? (
@@ -743,6 +761,23 @@ export function NodeConfigDrawer({
           </div>
         )}
       </div>
+
+      <MarkaFilePickerModal
+        open={Boolean(storagePickerFieldKey)}
+        onClose={() => setStoragePickerFieldKey(null)}
+        title="Select Workflow File from MARKA Storage"
+        onSelect={(picked: StorageFileRecord[]) => {
+          const f = picked[0];
+          if (!f || !storagePickerFieldKey) return;
+          const url = f.previewUrl
+            ? f.previewUrl.startsWith('http')
+              ? f.previewUrl
+              : `${window.location.origin}${f.previewUrl}`
+            : f.id;
+          setActionParam(storagePickerFieldKey, url);
+          setStoragePickerFieldKey(null);
+        }}
+      />
     </div>
   );
 }

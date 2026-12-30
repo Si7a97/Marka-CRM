@@ -47,7 +47,7 @@ try {
   process.exit(1);
 }
 
-const { app, outgoingDispatcher, hydrateAIWorkers, flushAIWorkers, hydrateSocialStore, flushSocialStore } = createCrmApp();
+const { app, outgoingDispatcher, hydrateAIWorkers, flushAIWorkers, hydrateSocialStore, flushSocialStore, hydrateCalendarStore, flushCalendarStore, hydrateStorageStore, flushStorageStore, hydrateStructuredKBStore, flushStructuredKBStore, stopBackgroundWorkers } = createCrmApp();
 
 function logGhlStartupConfig(): void {
   const anyGhlEnv = Object.entries(process.env).some(
@@ -103,7 +103,7 @@ async function startServer() {
 
         // Hydrate AI workers and Social Media app_meta integration state BEFORE accepting WA socket traffic
         try {
-          await Promise.all([hydrateAIWorkers(), hydrateSocialStore()]);
+          await Promise.all([hydrateAIWorkers(), hydrateSocialStore(), hydrateCalendarStore(), hydrateStorageStore(), hydrateStructuredKBStore()]);
         } catch (aiErr) {
           console.error('[Worker Hydration Error]', aiErr);
         }
@@ -133,10 +133,14 @@ async function startServer() {
     console.info(`[Server] Received ${signal}. Closing WhatsApp sockets safely and flushing database writes...`);
     server.close();
     try {
+      stopBackgroundWorkers();
       disposeAllWhatsAppSockets();
       outgoingDispatcher.dispose();
       await flushAIWorkers();
       await flushSocialStore();
+      await flushCalendarStore();
+      await flushStorageStore();
+      await flushStructuredKBStore();
       await flushStore();
       await closePool();
     } catch (err) {

@@ -1,9 +1,10 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Loader2, MessageSquareQuote, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
-import type { Snippet } from '../types.ts';
+import { HardDrive, Loader2, MessageSquareQuote, Paperclip, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
+import type { Snippet, StorageFileRecord } from '../types.ts';
 import { api } from '../lib/api.ts';
 import { formatRelativeTime, isArabicText } from '../lib/format.ts';
 import type { Lang } from '../lib/i18n.ts';
+import { MarkaFilePickerModal } from './storage/MarkaFilePickerModal.tsx';
 
 interface SnippetsSettingsPanelProps {
   tenantId: string;
@@ -22,6 +23,8 @@ export function SnippetsSettingsPanel({ tenantId, lang, canManage, onToast }: Sn
   const [title, setTitle] = useState('');
   const [category, setCategory] = useState('');
   const [content, setContent] = useState('');
+  const [attachmentFileIds, setAttachmentFileIds] = useState<string[]>([]);
+  const [storagePickerOpen, setStoragePickerOpen] = useState(false);
   const [saving, setSaving] = useState(false);
 
   async function loadSnippets() {
@@ -46,6 +49,7 @@ export function SnippetsSettingsPanel({ tenantId, lang, canManage, onToast }: Sn
     setTitle('');
     setCategory('');
     setContent('');
+    setAttachmentFileIds([]);
     setShowForm(true);
   }
 
@@ -54,6 +58,7 @@ export function SnippetsSettingsPanel({ tenantId, lang, canManage, onToast }: Sn
     setTitle(s.title);
     setCategory(s.category || '');
     setContent(s.content);
+    setAttachmentFileIds(s.attachmentFileIds || []);
     setShowForm(true);
   }
 
@@ -67,6 +72,7 @@ export function SnippetsSettingsPanel({ tenantId, lang, canManage, onToast }: Sn
           title: title.trim(),
           category: category.trim() || undefined,
           content: content.trim(),
+          attachmentFileIds,
         });
         setSnippets((prev) => prev.map((s) => (s.id === res.snippet.id ? res.snippet : s)));
         onToast(isAr ? 'تم تحديث القالب السريع.' : 'Snippet updated.');
@@ -75,6 +81,7 @@ export function SnippetsSettingsPanel({ tenantId, lang, canManage, onToast }: Sn
           title: title.trim(),
           category: category.trim() || undefined,
           content: content.trim(),
+          attachmentFileIds: attachmentFileIds.length ? attachmentFileIds : undefined,
         });
         setSnippets((prev) => [res.snippet, ...prev]);
         onToast(isAr ? 'تم إضافة القالب السريع.' : 'Snippet created.');
@@ -208,14 +215,39 @@ export function SnippetsSettingsPanel({ tenantId, lang, canManage, onToast }: Sn
               className="ar-input w-full rounded-lg px-3 py-2 text-xs resize-none"
             />
           </div>
-          <div className="flex justify-end gap-2">
-            <button type="button" onClick={() => setShowForm(false)} className="ar-btn-secondary px-3 py-1.5 rounded-lg text-xs cursor-pointer">
-              {isAr ? 'إلغاء' : 'Cancel'}
-            </button>
-            <button type="submit" disabled={saving} className="ar-btn-primary px-3.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer flex items-center gap-1.5">
-              {saving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-              <span>{editing ? (isAr ? 'حفظ التعديلات' : 'Save Changes') : isAr ? 'إضافة القالب' : 'Add Snippet'}</span>
-            </button>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setStoragePickerOpen(true)}
+                className="ar-btn-secondary px-3 py-1.5 rounded-lg text-xs inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <HardDrive className="w-3.5 h-3.5" />
+                <span>{isAr ? 'إرفاق من التخزين' : 'Attach from Storage'}</span>
+              </button>
+              {attachmentFileIds.length > 0 && (
+                <span className="inline-flex items-center gap-1 text-[11px]" style={{ color: 'var(--ar-text-muted)' }}>
+                  <Paperclip className="w-3 h-3" />
+                  {attachmentFileIds.length} {isAr ? 'ملف مرفق' : 'file(s) linked'}
+                  <button
+                    type="button"
+                    onClick={() => setAttachmentFileIds([])}
+                    className="ms-1 underline cursor-pointer"
+                  >
+                    {isAr ? 'مسح' : 'Clear'}
+                  </button>
+                </span>
+              )}
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" onClick={() => setShowForm(false)} className="ar-btn-secondary px-3 py-1.5 rounded-lg text-xs cursor-pointer">
+                {isAr ? 'إلغاء' : 'Cancel'}
+              </button>
+              <button type="submit" disabled={saving} className="ar-btn-primary px-3.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer flex items-center gap-1.5">
+                {saving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>{editing ? (isAr ? 'حفظ التعديلات' : 'Save Changes') : isAr ? 'إضافة القالب' : 'Add Snippet'}</span>
+              </button>
+            </div>
           </div>
         </form>
       )}
@@ -278,10 +310,28 @@ export function SnippetsSettingsPanel({ tenantId, lang, canManage, onToast }: Sn
               >
                 {s.content}
               </p>
+              {s.attachmentFileIds && s.attachmentFileIds.length > 0 && (
+                <div className="inline-flex items-center gap-1 text-[10px]" style={{ color: 'var(--ar-text-muted)' }}>
+                  <Paperclip className="w-3 h-3" />
+                  <span>{s.attachmentFileIds.length} {isAr ? 'ملف من التخزين' : 'Storage attachment(s)'}</span>
+                </div>
+              )}
             </div>
           ))}
         </div>
       )}
+
+      <MarkaFilePickerModal
+        open={storagePickerOpen}
+        onClose={() => setStoragePickerOpen(false)}
+        multiple
+        maxSelect={10}
+        language={lang}
+        title={isAr ? 'ربط ملفات بالقالب السريع' : 'Attach Storage Files to Snippet'}
+        onSelect={(picked: StorageFileRecord[]) => {
+          setAttachmentFileIds((prev) => Array.from(new Set([...prev, ...picked.map((f) => f.id)])).slice(0, 10));
+        }}
+      />
     </div>
   );
 }

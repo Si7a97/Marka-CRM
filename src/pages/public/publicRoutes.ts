@@ -6,7 +6,30 @@ const CRM_QUERY_PARAMS = [
   'ghlStatus',
   'ghlCompany',
   'ghlLocation',
+  'googleStatus',
+  'googleError',
 ];
+
+export type BookingRouteMatch =
+  | { kind: 'page'; tenantSlug: string; pageSlug: string }
+  | { kind: 'manage'; token: string };
+
+export function parseBookingRoute(pathname: string): BookingRouteMatch | null {
+  const normalized = pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
+  const manageMatch = /^\/book\/manage\/([^/]+)$/.exec(normalized);
+  if (manageMatch) {
+    return { kind: 'manage', token: decodeURIComponent(manageMatch[1]) };
+  }
+  const pageMatch = /^\/book\/([^/]+)\/([^/]+)$/.exec(normalized);
+  if (pageMatch && pageMatch[1] !== 'manage') {
+    return {
+      kind: 'page',
+      tenantSlug: decodeURIComponent(pageMatch[1]),
+      pageSlug: decodeURIComponent(pageMatch[2]),
+    };
+  }
+  return null;
+}
 
 export function isGhlEmbedPath(pathname: string): boolean {
   return pathname === '/ghl' || pathname.startsWith('/ghl/');

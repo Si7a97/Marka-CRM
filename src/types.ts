@@ -582,7 +582,7 @@ export interface MessageMedia {
 export interface MediaAssetRecord {
   id: string;
   tenantId: string;
-  kind: 'message_media' | 'contact_avatar' | 'user_avatar';
+  kind: 'message_media' | 'contact_avatar' | 'user_avatar' | 'storage_file';
   storageKey: string;
   mimeType: string;
   fileName: string;
@@ -600,6 +600,7 @@ export interface Snippet {
   title: string;
   content: string;
   category?: string;
+  attachmentFileIds?: string[];
   createdByUserId: string;
   createdByName: string;
   createdAt: string;
@@ -1126,11 +1127,19 @@ export interface KnowledgeDocument {
   id: string;
   tenantId: string;
   name: string;
-  sourceType: 'FAQ' | 'Manual Text' | 'PDF' | 'DOCX' | 'URL';
+  sourceType: 'FAQ' | 'Manual Text' | 'PDF' | 'DOCX' | 'URL' | 'XLSX' | 'XLS' | 'CSV' | 'TXT';
   content: string;
   chunksCount: number;
-  processingStatus: 'indexed' | 'processing';
+  processingStatus: 'indexed' | 'processing' | 'error';
   updatedAt: string;
+  storageFileId?: string;
+  fileName?: string;
+  active?: boolean;
+  version?: number;
+  recordsCount?: number;
+  structuredDatasetId?: string;
+  authorizedAgentIds?: string[];
+  lastError?: string;
 }
 
 export interface AuditLog {
@@ -1314,6 +1323,7 @@ export type SupportedChannel =
   | 'facebook_messenger'
   | 'instagram'
   | 'crm'
+  | 'email'
   | 'google'
   | 'ghl'
   | 'meta'
@@ -1489,7 +1499,7 @@ export interface EventDispatchResult {
 
 export type SocialPlatform = 'facebook' | 'instagram' | 'tiktok';
 
-export type CommunicationPlatform = 'whatsapp' | SocialPlatform;
+export type CommunicationPlatform = 'whatsapp' | SocialPlatform | 'email';
 
 export type SocialAccountStatus = 'connected' | 'needs_reauth' | 'disconnected' | 'error';
 
@@ -1654,10 +1664,11 @@ export interface SocialMediaAttachment {
   /** Optional relative preview path for authenticated browser preview of uploaded assets. */
   previewUrl?: string;
   storageKey?: string;
+  storageFileId?: string;
   mimeType?: string;
   fileName?: string;
   sizeBytes?: number;
-  source: 'upload' | 'url';
+  source: 'upload' | 'url' | 'storage';
 }
 
 export type SocialContentStatus =
@@ -2113,3 +2124,699 @@ export interface AIHealthResponse {
   lastError?: string;
   agents: AIAgentHealthEntry[];
 }
+
+// ==================== GOOGLE WORKSPACE, CALENDAR & APPOINTMENT BOOKING ECOSYSTEM ====================
+
+export type GoogleSyncDirection = 'none' | 'read_only' | 'write_only' | 'bidirectional';
+
+export type AppointmentStatus =
+  | 'pending'
+  | 'confirmed'
+  | 'rescheduled'
+  | 'cancelled'
+  | 'completed'
+  | 'no_show';
+
+export type AppointmentSource = 'internal' | 'public_booking' | 'google_sync' | 'workflow';
+
+export type AppointmentSyncStatus = 'local_only' | 'synced' | 'pending' | 'conflict' | 'error';
+
+export type BookingPageStatus = 'draft' | 'published';
+
+export type ReminderChannel = 'whatsapp' | 'email' | 'facebook' | 'instagram';
+
+export type ReminderStatus = 'pending' | 'sent' | 'cancelled' | 'failed' | 'skipped';
+
+export type BookingCustomFieldType =
+  | 'text'
+  | 'textarea'
+  | 'email'
+  | 'phone'
+  | 'number'
+  | 'dropdown'
+  | 'checkbox'
+  | 'date';
+
+export interface CalendarConnectionPublic {
+  id: string;
+  tenantId: string;
+  provider: 'google';
+  email?: string;
+  displayName?: string;
+  photoUrl?: string;
+  status: 'connected' | 'disconnected' | 'needs_reauth' | 'error';
+  authMode: 'offline_oauth' | 'browser_session' | 'none';
+  hasRefreshToken: boolean;
+  grantedScopes: string[];
+  calendarAccessGranted: boolean;
+  gmailAccessGranted: boolean;
+  contactsAccessGranted: boolean;
+  driveAccessGranted: boolean;
+  tokenExpiresAt?: string;
+  lastSyncAt?: string;
+  lastError?: string;
+  connectedAt?: string;
+  updatedAt: string;
+}
+
+export interface MarkaCalendar {
+  id: string;
+  tenantId: string;
+  name: string;
+  description?: string;
+  color: string;
+  timezone: string;
+  isDefault: boolean;
+  active: boolean;
+  googleCalendarId?: string;
+  googleCalendarSummary?: string;
+  syncDirection: GoogleSyncDirection;
+  syncEnabled: boolean;
+  assignmentMode: 'manual' | 'round_robin_ready';
+  roundRobinCursorUserId?: string;
+  roundRobinUpdatedAt?: string;
+  lastSyncAt?: string;
+  lastSyncStatus?: 'idle' | 'ok' | 'error' | 'conflict';
+  lastSyncError?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BookingService {
+  id: string;
+  tenantId: string;
+  calendarId: string;
+  name: string;
+  description?: string;
+  durationMinutes: number;
+  bufferBeforeMinutes: number;
+  bufferAfterMinutes: number;
+  price?: number;
+  currency?: string;
+  color: string;
+  locationType: 'online' | 'phone' | 'in_person' | 'google_meet' | 'custom';
+  locationValue?: string;
+  active: boolean;
+  reminderOffsetsMinutes: number[];
+  reminderChannels: ReminderChannel[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BookingCustomField {
+  id: string;
+  key: string;
+  label: string;
+  type: BookingCustomFieldType;
+  required: boolean;
+  placeholder?: string;
+  options?: string[];
+}
+
+export interface BookingPageBranding {
+  primaryColor: string;
+  logoUrl?: string;
+  coverImageUrl?: string;
+  welcomeMessage?: string;
+  confirmationMessage?: string;
+  companyDisplayName?: string;
+}
+
+export interface BookingPagePolicies {
+  cancellationNoticeHours: number;
+  rescheduleAllowed: boolean;
+  cancelAllowed: boolean;
+  requireConfirmation: boolean;
+  consentRequired: boolean;
+  consentLabel?: string;
+  spamHoneypotEnabled: boolean;
+  cancellationPolicyText?: string;
+  autoCreateGoogleEvent: boolean;
+  autoCreateMeetLink: boolean;
+}
+
+export interface BookingPage {
+  id: string;
+  tenantId: string;
+  tenantSlug: string;
+  slug: string;
+  title: string;
+  subtitle?: string;
+  description?: string;
+  calendarId: string;
+  serviceIds: string[];
+  status: BookingPageStatus;
+  timezone: string;
+  language: 'en' | 'ar';
+  branding: BookingPageBranding;
+  customFields: BookingCustomField[];
+  policies: BookingPagePolicies;
+  totalBookings: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AvailabilityBreakRange {
+  start: string; // HH:mm
+  end: string; // HH:mm
+}
+
+export interface DayAvailabilityRule {
+  dayOfWeek: number; // 0 = Sunday .. 6 = Saturday
+  enabled: boolean;
+  start: string; // HH:mm
+  end: string; // HH:mm
+  breaks: AvailabilityBreakRange[];
+}
+
+export interface AvailabilityDateOverride {
+  date: string; // YYYY-MM-DD
+  blocked: boolean;
+  reason?: string;
+  start?: string; // HH:mm
+  end?: string; // HH:mm
+  breaks?: AvailabilityBreakRange[];
+}
+
+export interface CalendarAvailability {
+  id: string;
+  tenantId: string;
+  calendarId: string;
+  userId?: string;
+  timezone: string;
+  weeklyRules: DayAvailabilityRule[];
+  dateOverrides: AvailabilityDateOverride[];
+  minNoticeMinutes: number;
+  maxAdvanceDays: number;
+  dailyBookingLimit: number; // 0 = unlimited
+  slotIntervalMinutes: number;
+  updatedAt: string;
+}
+
+export interface CalendarTeamMember {
+  id: string;
+  tenantId: string;
+  calendarId: string;
+  userId: string;
+  name: string;
+  email: string;
+  role: string;
+  active: boolean;
+  weight: number;
+  googleCalendarId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AppointmentConflictDetails {
+  reason: string;
+  detectedAt: string;
+  localUpdatedAt: string;
+  remoteUpdatedAt?: string;
+  remoteStartTime?: string;
+  remoteEndTime?: string;
+  remoteSummary?: string;
+}
+
+export interface Appointment {
+  id: string;
+  tenantId: string;
+  calendarId: string;
+  serviceId?: string;
+  bookingPageId?: string;
+  contactId?: string;
+  conversationId?: string;
+  assignedUserId?: string;
+  title: string;
+  description?: string;
+  startTime: string; // ISO UTC
+  endTime: string; // ISO UTC
+  timezone: string;
+  status: AppointmentStatus;
+  attendeeName: string;
+  attendeeEmail?: string;
+  attendeePhone?: string;
+  customResponses?: Record<string, string | boolean | number>;
+  location?: string;
+  meetLink?: string;
+  source: AppointmentSource;
+  externalGoogleEventId?: string;
+  externalGoogleCalendarId?: string;
+  externalGoogleEtag?: string;
+  syncStatus: AppointmentSyncStatus;
+  syncError?: string;
+  syncVersion?: number;
+  lastUpdatedBy?: 'marka' | 'google';
+  lastSyncedAt?: string;
+  conflictDetails?: AppointmentConflictDetails;
+  cancelReason?: string;
+  archivedAt?: string;
+  notes?: string;
+  reminderOffsetsMinutes: number[];
+  reminderChannels: ReminderChannel[];
+  idempotencyKey?: string;
+  rescheduleCount: number;
+  publicManageUrl?: string;
+  rescheduleUrl?: string;
+  cancelUrl?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CalendarExternalEvent {
+  id: string;
+  tenantId: string;
+  calendarId: string;
+  googleCalendarId: string;
+  externalEventId: string;
+  etag?: string;
+  summary: string;
+  description?: string;
+  startTime: string; // ISO UTC
+  endTime: string; // ISO UTC
+  isAllDay: boolean;
+  status: 'confirmed' | 'tentative' | 'cancelled';
+  transparency?: 'opaque' | 'transparent';
+  htmlLink?: string;
+  hangoutLink?: string;
+  originAppointmentId?: string;
+  updatedAtRemote?: string;
+  syncedAt: string;
+}
+
+export interface CalendarSyncState {
+  id: string;
+  tenantId: string;
+  resourceType: 'google_calendar' | 'gmail' | 'google_contacts';
+  resourceKey: string;
+  syncToken?: string;
+  historyId?: string;
+  lastSyncedAt?: string;
+  lastFullSyncAt?: string;
+  status: 'idle' | 'syncing' | 'ok' | 'error';
+  errorCount: number;
+  lastError?: string;
+  updatedAt: string;
+}
+
+export interface CalendarWebhookChannel {
+  id: string;
+  tenantId: string;
+  calendarId: string;
+  googleCalendarId: string;
+  resourceId?: string;
+  address: string;
+  expiration: string;
+  active: boolean;
+  lastNotifiedAt?: string;
+  createdAt: string;
+}
+
+export interface AppointmentReminder {
+  id: string;
+  tenantId: string;
+  appointmentId: string;
+  channel: ReminderChannel;
+  offsetMinutes: number;
+  scheduledFor: string;
+  status: ReminderStatus;
+  attempts: number;
+  maxAttempts: number;
+  dedupeKey: string;
+  lastError?: string;
+  sentAt?: string;
+  messagePreview?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CalendarSyncLog {
+  id: string;
+  tenantId: string;
+  category: 'calendar_sync' | 'webhook' | 'reminder' | 'gmail' | 'contacts' | 'booking' | 'oauth';
+  status: 'ok' | 'error' | 'skipped' | 'conflict';
+  message: string;
+  entityId?: string;
+  details?: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface AvailableTimeSlot {
+  startTime: string; // ISO UTC
+  endTime: string; // ISO UTC
+  label: string; // formatted in requested timezone
+  availableMemberIds?: string[];
+}
+
+export interface PublicBookingPageResponse {
+  page: BookingPage;
+  tenantName: string;
+  tenantLogoUrl?: string;
+  services: BookingService[];
+  calendarName: string;
+  timezone: string;
+}
+
+export interface GmailAttachmentMeta {
+  attachmentId?: string;
+  filename: string;
+  mimeType: string;
+  size: number;
+}
+
+export interface GmailAttachmentInput {
+  filename: string;
+  mimeType: string;
+  contentBase64: string;
+  size?: number;
+}
+
+export interface GmailMessageDetail {
+  id: string;
+  threadId: string;
+  labelIds: string[];
+  isUnread: boolean;
+  subject: string;
+  from: string;
+  fromEmail: string;
+  to: string;
+  cc?: string;
+  bcc?: string;
+  date: string;
+  messageIdHeader?: string;
+  referencesHeader?: string;
+  snippet: string;
+  bodyText: string;
+  bodyHtmlSanitized?: string;
+  attachments: GmailAttachmentMeta[];
+  contactId?: string;
+  contactName?: string;
+}
+
+export interface GmailThreadSummary {
+  threadId: string;
+  subject: string;
+  from: string;
+  fromEmail: string;
+  snippet: string;
+  lastDate: string;
+  messageCount: number;
+  isUnread: boolean;
+  labelIds: string[];
+  hasAttachments: boolean;
+  contactId?: string;
+  contactName?: string;
+}
+
+export interface GoogleContactEntry {
+  resourceName: string;
+  etag?: string;
+  name: string;
+  email: string;
+  phone: string;
+  organization: string;
+  jobTitle?: string;
+  photoUrl?: string;
+  linkedContactId?: string;
+  duplicateMatch?: {
+    contactId: string;
+    contactName: string;
+    matchedBy: 'google_id' | 'email' | 'phone';
+  };
+  deleted?: boolean;
+  syncStatus?: 'linked' | 'new' | 'duplicate' | 'conflict' | 'remote_deleted';
+}
+
+export interface GoogleContactLinkRecord {
+  id: string;
+  tenantId: string;
+  contactId: string;
+  googleResourceName: string;
+  googleEtag?: string;
+  normalizedEmail?: string;
+  normalizedPhone?: string;
+  lastSyncedAt: string;
+  lastDirection: 'import' | 'push' | 'sync';
+  status: 'linked' | 'conflict' | 'error' | 'remote_deleted';
+  lastError?: string;
+}
+
+export interface GoogleCalendarSummaryItem {
+  id: string;
+  summary: string;
+  description?: string;
+  timeZone?: string;
+  primary?: boolean;
+  accessRole?: string;
+  backgroundColor?: string;
+}
+
+export interface CalendarEcosystemOverview {
+  todayCount: number;
+  upcomingCount: number;
+  pendingCount: number;
+  completedCount: number;
+  cancelledCount: number;
+  noShowCount: number;
+  activeBookingPages: number;
+  activeServices: number;
+  syncedCalendarsCount: number;
+  conflictCount: number;
+  pendingRemindersCount: number;
+  failedRemindersCount: number;
+  connection: CalendarConnectionPublic | null;
+  upcomingAppointments: Appointment[];
+  recentLogs: CalendarSyncLog[];
+}
+
+// ==================== CENTRAL STORAGE, MEDIA LIBRARY & DRIVE SYNC ====================
+
+export type StorageSectionKey =
+  | 'all'
+  | 'my_files'
+  | 'shared'
+  | 'recent'
+  | 'starred'
+  | 'trash'
+  | 'drive'
+  | 'knowledge'
+  | 'media';
+
+export type StorageFileCategory =
+  | 'image'
+  | 'video'
+  | 'audio'
+  | 'pdf'
+  | 'document'
+  | 'spreadsheet'
+  | 'presentation'
+  | 'text'
+  | 'archive'
+  | 'other';
+
+export type StorageDriveSyncDirection = 'bidirectional' | 'marka_to_drive' | 'drive_to_marka';
+export type StorageDriveSyncStatus = 'none' | 'pending' | 'synced' | 'error' | 'conflict' | 'remote_deleted';
+
+export interface StorageFolderRecord {
+  id: string;
+  tenantId: string;
+  name: string;
+  parentId: string | null;
+  visibility: 'private' | 'shared';
+  ownerUserId: string;
+  ownerName: string;
+  color?: string;
+  driveFolderId?: string;
+  driveSyncEnabled: boolean;
+  driveSyncDirection?: StorageDriveSyncDirection;
+  driveSyncStatus?: StorageDriveSyncStatus;
+  trashedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StorageUsageReference {
+  module: 'social_post' | 'scheduled_campaign' | 'message' | 'snippet' | 'knowledge_base' | 'workflow' | 'email';
+  entityId: string;
+  label: string;
+  detail?: string;
+}
+
+export interface StorageFileRecord {
+  id: string;
+  tenantId: string;
+  folderId: string | null;
+  name: string;
+  originalName: string;
+  mimeType: string;
+  extension: string;
+  category: StorageFileCategory;
+  sizeBytes: number;
+  sha256: string;
+  provider: 'local' | 'postgres' | 'google_drive';
+  storageKey?: string;
+  visibility: 'private' | 'shared';
+  ownerUserId: string;
+  ownerName: string;
+  starredByUserIds: string[];
+  description?: string;
+  tags: string[];
+  isKnowledgeSource: boolean;
+  version: number;
+  driveFileId?: string;
+  driveParentId?: string;
+  driveWebViewLink?: string;
+  driveModifiedTime?: string;
+  driveSyncStatus: StorageDriveSyncStatus;
+  driveSyncError?: string;
+  lastSyncedAt?: string;
+  trashedAt?: string;
+  deletedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+  usageReferences?: StorageUsageReference[];
+  usageCount?: number;
+  previewUrl?: string;
+  downloadUrl?: string;
+}
+
+export interface StorageDriveSyncConfig {
+  tenantId: string;
+  enabled: boolean;
+  direction: StorageDriveSyncDirection;
+  rootDriveFolderId?: string;
+  rootDriveFolderName?: string;
+  syncedFolderIds: string[];
+  deletionPolicy: 'keep_remote' | 'trash_remote';
+  changePageToken?: string;
+  lastSyncAt?: string;
+  lastSyncStatus?: 'idle' | 'ok' | 'error' | 'conflict';
+  lastError?: string;
+  updatedAt: string;
+}
+
+export interface StorageDriveSyncJob {
+  id: string;
+  tenantId: string;
+  type: 'push_file' | 'push_folder' | 'rename_move_file' | 'trash_file' | 'pull_changes';
+  entityId: string;
+  payload?: Record<string, unknown>;
+  status: 'pending' | 'processing' | 'done' | 'failed';
+  attempts: number;
+  maxAttempts: number;
+  nextRunAt: string;
+  lastError?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StorageDriveConflictRecord {
+  id: string;
+  tenantId: string;
+  fileId: string;
+  driveFileId: string;
+  localName: string;
+  remoteName: string;
+  localModifiedAt: string;
+  remoteModifiedAt: string;
+  status: 'open' | 'resolved';
+  resolution?: 'keep_local' | 'keep_remote';
+  createdAt: string;
+  resolvedAt?: string;
+}
+
+export interface StorageOverviewResponse {
+  totalFiles: number;
+  totalFolders: number;
+  totalBytes: number;
+  quotaBytes: number;
+  countsBySection: Record<StorageSectionKey, number>;
+  countsByCategory: Record<string, number>;
+  driveConfig: StorageDriveSyncConfig;
+  openConflictsCount: number;
+  pendingJobsCount: number;
+  googleConnected: boolean;
+  googleEmail?: string;
+}
+
+// ==================== STRUCTURED AI KNOWLEDGE BASE ====================
+
+export type StructuredColumnSemanticField =
+  | 'ignore'
+  | 'name'
+  | 'sku'
+  | 'description'
+  | 'price'
+  | 'currency'
+  | 'category'
+  | 'stock'
+  | 'availability'
+  | 'variants'
+  | 'attributes'
+  | 'custom';
+
+export interface SpreadsheetSheetPreview {
+  name: string;
+  rowCount: number;
+  headerRowIndex: number;
+  headers: string[];
+  sampleRows: Array<Record<string, string>>;
+  suggestedMapping: Record<string, StructuredColumnSemanticField>;
+  missingValueCounts: Record<string, number>;
+  duplicateKeyCount: number;
+  warnings: string[];
+}
+
+export interface SpreadsheetPreviewResult {
+  fileName: string;
+  storageFileId?: string;
+  fileType: 'xlsx' | 'csv' | 'xls' | 'txt' | 'pdf' | 'docx';
+  sheets: SpreadsheetSheetPreview[];
+  textPreview?: string;
+  error?: string;
+}
+
+export interface StructuredKnowledgeDataset {
+  id: string;
+  tenantId: string;
+  docId: string;
+  name: string;
+  fileName: string;
+  storageFileId?: string;
+  sourceType: 'XLSX' | 'CSV' | 'XLS';
+  sheetNames: string[];
+  columnMapping: Record<string, { field: StructuredColumnSemanticField; customLabel?: string }>;
+  defaultCurrency?: string;
+  version: number;
+  recordsCount: number;
+  active: boolean;
+  authorizedAgentIds: string[];
+  validationWarnings: string[];
+  lastError?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StructuredKnowledgeRecord {
+  id: string;
+  tenantId: string;
+  datasetId: string;
+  recordKey: string;
+  sheetName: string;
+  name: string;
+  sku?: string;
+  description?: string;
+  price?: number | null;
+  priceRaw?: string;
+  currency?: string;
+  category?: string;
+  stock?: number | null;
+  stockRaw?: string;
+  availability?: string;
+  variants?: string;
+  attributes: Record<string, string>;
+  rawFields: Record<string, string>;
+  updatedAt: string;
+}
+
+

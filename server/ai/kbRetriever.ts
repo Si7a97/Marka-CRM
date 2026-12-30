@@ -126,8 +126,8 @@ export function retrieveKnowledgeContext(params: {
 }): KBRetrievalResult {
   const eligibleDocs =
     params.authorizedDocIds && params.authorizedDocIds.length > 0
-      ? params.docs.filter((d) => d.tenantId === params.tenantId && params.authorizedDocIds!.includes(d.id))
-      : params.docs.filter((d) => d.tenantId === params.tenantId);
+      ? params.docs.filter((d) => d.tenantId === params.tenantId && d.active !== false && params.authorizedDocIds!.includes(d.id))
+      : params.docs.filter((d) => d.tenantId === params.tenantId && d.active !== false);
 
   if (eligibleDocs.length === 0) {
     return { status: 'empty_kb', contextText: '', sources: [], chunks: [] };

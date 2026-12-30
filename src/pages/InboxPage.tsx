@@ -9,6 +9,7 @@ import {
   Clock,
   Download,
   FileText,
+  HardDrive,
   Image as ImageIcon,
   Info,
   Loader2,
@@ -28,6 +29,7 @@ import {
   Video,
   X,
 } from 'lucide-react';
+import { GmailInboxPanel } from '../components/GmailInboxPanel.tsx';
 import type {
   CommunicationPlatform,
   Contact,
@@ -40,11 +42,14 @@ import type {
   Opportunity,
   Pipeline,
   Snippet,
+  StorageFileRecord,
   Tag,
   TeamUser,
   WhatsAppSession,
 } from '../types.ts';
 import { api } from '../lib/api.ts';
+import { storageApi } from '../lib/storageApi.ts';
+import { MarkaFilePickerModal } from '../components/storage/MarkaFilePickerModal.tsx';
 import { socialApi, type ConversationChannelOption } from '../lib/socialApi.ts';
 import { formatClock, formatRelativeTime, isArabicText } from '../lib/format.ts';
 import { t, type Lang } from '../lib/i18n.ts';
@@ -92,6 +97,8 @@ interface InboxPageProps {
   onDeleteOpportunity: (id: string) => Promise<void>;
   onSyncHistory?: () => Promise<void>;
   onContactMerged?: () => void;
+  onCreateContactFromEmail?: (payload: { name: string; email: string }) => Promise<void>;
+  onOpenContact?: (contactId: string) => void;
   onToast: (msg: string, tone?: 'ok' | 'err') => void;
 }
 
@@ -122,6 +129,8 @@ export function InboxPage({
   onDeleteOpportunity,
   onSyncHistory,
   onContactMerged,
+  onCreateContactFromEmail,
+  onOpenContact,
   onToast,
 }: InboxPageProps) {
   const isAr = lang === 'ar';
@@ -193,6 +202,7 @@ export function InboxPage({
   // Snippets picker state
   const [showSnippets, setShowSnippets] = useState(false);
   const [snippets, setSnippets] = useState<Snippet[]>([]);
+  const [storagePickerOpen, setStoragePickerOpen] = useState(false);
   const [snippetsLoading, setSnippetsLoading] = useState(false);
   const [snippetSearch, setSnippetSearch] = useState('');
 
@@ -322,6 +332,7 @@ export function InboxPage({
       facebook: 0,
       instagram: 0,
       tiktok: 0,
+      email: 0,
     };
     for (const c of conversations) {
       const platform = getConvPlatform(c);
@@ -723,6 +734,15 @@ export function InboxPage({
 
     // Explicit social channel routing (never silently falls back to WhatsApp or another platform)
     if (selectedChannel.platform !== 'whatsapp') {
+      if (selectedChannel.platform === 'email') {
+        onToast(
+          isAr
+            ? 'يرجى استخدام تبويب البريد (Gmail) لإرسال رسائل البريد الإلكتروني.'
+            : 'Use the Email (Gmail) tab to send email messages.',
+          'err'
+        );
+        return;
+      }
       if (selectedChannel.platform === 'tiktok') {
         onToast(
           isAr
@@ -899,6 +919,66 @@ export function InboxPage({
     await handleUpdateConv({ tags: next });
   }
 
+  if (channelFilter === 'email') {
+    return (
+      <div className="h-full flex flex-col overflow-hidden">
+        <div
+          className="px-3.5 py-2.5 border-b flex items-center gap-1 overflow-x-auto shrink-0"
+          style={{ backgroundColor: 'var(--ar-surface)', borderColor: 'var(--ar-border)' }}
+        >
+          {(
+            [
+              { id: 'all', label: isAr ? 'كل المنصات' : 'All Platforms', count: conversations.length },
+              { id: 'whatsapp', label: 'WhatsApp', count: channelCounts.whatsapp },
+              { id: 'facebook', label: 'Facebook', count: channelCounts.facebook },
+              { id: 'instagram', label: 'Instagram', count: channelCounts.instagram },
+              { id: 'tiktok', label: 'TikTok', count: channelCounts.tiktok },
+              { id: 'email', label: isAr ? 'البريد (Gmail)' : 'Email', count: channelCounts.email },
+            ] as Array<{ id: 'all' | CommunicationPlatform; label: string; count: number }>
+          ).map((ch) => {
+            const active = channelFilter === ch.id;
+            return (
+              <button
+                key={ch.id}
+                type="button"
+                onClick={() => setChannelFilter(ch.id)}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-[11px] font-semibold whitespace-nowrap cursor-pointer border transition-colors shrink-0"
+                style={
+                  active
+                    ? {
+                        backgroundColor: 'var(--ar-primary-soft)',
+                        borderColor: 'var(--ar-primary)',
+                        color: 'var(--ar-primary-ink)',
+                      }
+                    : {
+                        backgroundColor: 'var(--ar-surface)',
+                        borderColor: 'var(--ar-border-subtle)',
+                        color: 'var(--ar-text-secondary)',
+                      }
+                }
+              >
+                <span>{ch.label}</span>
+                {ch.id !== 'email' && (
+                  <span className="font-mono text-[10px] tabular-nums opacity-75">{ch.count}</span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+        <div className="flex-1 min-h-0 flex overflow-hidden">
+          <GmailInboxPanel
+            tenantId={tenantId}
+            lang={lang}
+            contacts={contacts}
+            onToast={onToast}
+            onCreateContactFromEmail={onCreateContactFromEmail}
+            onOpenContact={onOpenContact}
+          />
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="h-full flex overflow-hidden relative">
       {/* Column 1: Single Unified Chat Box List with Private / Groups Toggle */}
@@ -907,7 +987,7 @@ export function InboxPage({
         style={{ backgroundColor: 'var(--ar-surface)', borderColor: 'var(--ar-border)' }}
       >
         <div className="p-3.5 border-b space-y-2.5" style={{ borderColor: 'var(--ar-border-subtle)' }}>
-          {/* Prominent 5-Platform Tabs (Always visible) */}
+          {/* Prominent 6-Platform Tabs (Always visible) */}
           <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
             {(
               [
@@ -916,6 +996,7 @@ export function InboxPage({
                 { id: 'facebook', label: 'Facebook', count: channelCounts.facebook },
                 { id: 'instagram', label: 'Instagram', count: channelCounts.instagram },
                 { id: 'tiktok', label: 'TikTok', count: channelCounts.tiktok },
+                { id: 'email', label: isAr ? 'البريد' : 'Email', count: channelCounts.email },
               ] as Array<{ id: 'all' | CommunicationPlatform; label: string; count: number }>
             ).map((ch) => {
               const active = channelFilter === ch.id;
@@ -940,7 +1021,9 @@ export function InboxPage({
                   }
                 >
                   <span>{ch.label}</span>
-                  <span className="font-mono text-[10px] tabular-nums opacity-75">{ch.count}</span>
+                  {ch.id !== 'email' && (
+                    <span className="font-mono text-[10px] tabular-nums opacity-75">{ch.count}</span>
+                  )}
                 </button>
               );
             })}
@@ -1906,6 +1989,17 @@ export function InboxPage({
                         <Paperclip className="w-4 h-4" />
                       </button>
                     )}
+                    {(selectedChannel.platform === 'whatsapp' || selectedChannel.platform === 'facebook' || selectedChannel.platform === 'instagram') && (
+                      <button
+                        type="button"
+                        onClick={() => setStoragePickerOpen(true)}
+                        title={isAr ? 'إرفاق من مساحة تخزين MARKA' : 'Attach from MARKA Storage'}
+                        className="ar-btn-secondary p-2.5 rounded-lg shrink-0 cursor-pointer"
+                        aria-label="Attach from Storage"
+                      >
+                        <HardDrive className="w-4 h-4" />
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => setShowSnippets((v) => !v)}
@@ -2263,6 +2357,48 @@ export function InboxPage({
           </div>
         </div>
       )}
+
+      <MarkaFilePickerModal
+        open={storagePickerOpen}
+        onClose={() => setStoragePickerOpen(false)}
+        language={lang}
+        title={isAr ? 'إرفاق ملف من مساحة تخزين MARKA' : 'Attach File from MARKA Storage'}
+        onSelect={(picked: StorageFileRecord[]) => {
+          const f = picked[0];
+          if (!f) return;
+          if (selectedChannel.platform === 'whatsapp') {
+            void (async () => {
+              try {
+                const { dataUrl, mimeType, fileName } = await storageApi.fetchFileContent(f.id);
+                const kind: 'image' | 'video' | 'audio' | 'document' =
+                  f.category === 'image'
+                    ? 'image'
+                    : f.category === 'video'
+                      ? 'video'
+                      : f.category === 'audio'
+                        ? 'audio'
+                        : 'document';
+                setPendingMedia({
+                  dataUrl,
+                  mimeType: mimeType || f.mimeType,
+                  fileName: fileName || f.name,
+                  sizeBytes: f.sizeBytes,
+                  kind,
+                });
+              } catch (err) {
+                onToast(err instanceof Error ? err.message : 'Failed to load Storage file.', 'err');
+              }
+            })();
+          } else if (f.previewUrl) {
+            const absUrl = f.previewUrl.startsWith('http') ? f.previewUrl : `${window.location.origin}${f.previewUrl}`;
+            setSocialAttType(
+              f.category === 'image' ? 'image' : f.category === 'video' ? 'video' : f.category === 'audio' ? 'audio' : 'file'
+            );
+            setSocialAttUrl(absUrl);
+            setSocialAttOpen(true);
+          }
+        }}
+      />
     </div>
   );
 }

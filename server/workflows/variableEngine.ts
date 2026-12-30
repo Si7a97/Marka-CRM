@@ -213,6 +213,24 @@ export function getContextualVariables(params: {
     { path: 'social.story_id', token: '{{social.story_id}}', label: 'Story ID', group: 'Trigger Event', type: 'string' },
     { path: 'social.event_field', token: '{{social.event_field}}', label: 'Webhook Event Field', group: 'Trigger Event', type: 'string' },
 
+    // Calendar & Appointment Booking
+    { path: 'booking_page.url', token: '{{booking_page.url}}', label: 'Booking Page URL', group: 'Calendar & Booking', type: 'string' },
+    { path: 'appointment.id', token: '{{appointment.id}}', label: 'Appointment ID', group: 'Calendar & Booking', type: 'string' },
+    { path: 'appointment.date', token: '{{appointment.date}}', label: 'Appointment Date', group: 'Calendar & Booking', type: 'string' },
+    { path: 'appointment.time', token: '{{appointment.time}}', label: 'Appointment Time', group: 'Calendar & Booking', type: 'string' },
+    { path: 'appointment.service', token: '{{appointment.service}}', label: 'Appointment Service', group: 'Calendar & Booking', type: 'string' },
+    { path: 'appointment.status', token: '{{appointment.status}}', label: 'Appointment Status', group: 'Calendar & Booking', type: 'string' },
+    { path: 'appointment.reschedule_url', token: '{{appointment.reschedule_url}}', label: 'Reschedule URL', group: 'Calendar & Booking', type: 'string' },
+    { path: 'appointment.cancel_url', token: '{{appointment.cancel_url}}', label: 'Cancel URL', group: 'Calendar & Booking', type: 'string' },
+    { path: 'calendar.name', token: '{{calendar.name}}', label: 'Calendar Name', group: 'Calendar & Booking', type: 'string' },
+
+    // Storage & Files
+    { path: 'file.id', token: '{{file.id}}', label: 'File ID', group: 'Storage & Files', type: 'string' },
+    { path: 'file.name', token: '{{file.name}}', label: 'File Name', group: 'Storage & Files', type: 'string' },
+    { path: 'file.url', token: '{{file.url}}', label: 'File URL', group: 'Storage & Files', type: 'string' },
+    { path: 'file.type', token: '{{file.type}}', label: 'File Type', group: 'Storage & Files', type: 'string' },
+    { path: 'file.size', token: '{{file.size}}', label: 'File Size (bytes)', group: 'Storage & Files', type: 'number' },
+
     // Workflow / Trigger metadata
     { path: 'workflow.id', token: '{{workflow.id}}', label: 'Workflow ID', group: 'Workflow', type: 'string' },
     { path: 'workflow.name', token: '{{workflow.name}}', label: 'Workflow Name', group: 'Workflow', type: 'string' },
@@ -403,6 +421,23 @@ export function buildRuntimeVariableContext(params: {
       stage_id: latestOpp?.stageId || params.triggerPayload.stageId || '',
       pipeline_id: latestOpp?.pipelineId || params.triggerPayload.pipelineId || '',
       status: latestOpp?.status || params.triggerPayload.opportunityStatus || '',
+    },
+    booking_page: {
+      url: String(params.triggerPayload.bookingPageUrl || ''),
+      id: String(params.triggerPayload.bookingPageId || ''),
+    },
+    appointment: {
+      id: String(params.triggerPayload.appointmentId || ''),
+      date: String(params.triggerPayload.date || ''),
+      time: String(params.triggerPayload.time || ''),
+      service: String(params.triggerPayload.serviceName || params.triggerPayload.title || ''),
+      status: String(params.triggerPayload.status || ''),
+      reschedule_url: String(params.triggerPayload.rescheduleUrl || ''),
+      cancel_url: String(params.triggerPayload.cancelUrl || ''),
+    },
+    calendar: {
+      id: String(params.triggerPayload.calendarId || ''),
+      name: String(params.triggerPayload.calendarName || ''),
     },
     workflow: {
       id: params.workflow?.id || '',

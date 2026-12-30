@@ -12,6 +12,7 @@ const PLATFORM_META: Record<CommunicationPlatform, PlatformMeta> = {
   facebook: { label: 'Facebook', bg: '#1877F2', fg: '#ffffff', ring: 'var(--ar-surface)' },
   instagram: { label: 'Instagram', bg: '#E1306C', fg: '#ffffff', ring: 'var(--ar-surface)' },
   tiktok: { label: 'TikTok', bg: '#111111', fg: '#ffffff', ring: 'var(--ar-surface)' },
+  email: { label: 'Email', bg: '#E8432E', fg: '#ffffff', ring: 'var(--ar-surface)' },
 };
 
 export function getPlatformDisplayName(platform: CommunicationPlatform): string {
@@ -25,6 +26,14 @@ export function PlatformIcon({
   platform: CommunicationPlatform;
   className?: string;
 }) {
+  if (platform === 'email') {
+    return (
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+        <rect x="3" y="5" width="18" height="14" rx="2.5" />
+        <path d="m3 7 9 6 9-6" />
+      </svg>
+    );
+  }
   if (platform === 'facebook') {
     return (
       <svg viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">

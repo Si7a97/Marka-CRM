@@ -47,6 +47,8 @@ export const GOOGLE_WORKSPACE_SCOPES = [
   'https://www.googleapis.com/auth/drive.photos.readonly',
   'https://www.googleapis.com/auth/drive.readonly',
   'https://www.googleapis.com/auth/drive.scripts',
+  'https://www.googleapis.com/auth/calendar',
+  'https://www.googleapis.com/auth/calendar.events',
 ] as const;
 
 const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
@@ -135,6 +137,10 @@ export const signInWithGoogle = async () => {
 };
 
 export const getWorkspaceAccessToken = async (): Promise<string | null> => {
+  return cachedWorkspaceAccessToken;
+};
+
+export const getWorkspaceAccessTokenSync = (): string | null => {
   return cachedWorkspaceAccessToken;
 };
 

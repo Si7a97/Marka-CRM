@@ -6,6 +6,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  HardDrive,
   Image as ImageIcon,
   Link2,
   Loader2,
@@ -21,10 +22,12 @@ import type {
   SocialContentItemRecord,
   SocialMediaAttachment,
   SocialPlatform,
+  StorageFileRecord,
 } from '../types.ts';
 import type { Lang } from '../lib/i18n.ts';
 import { socialApi } from '../lib/socialApi.ts';
 import { PlatformIcon } from './PlatformBadge.tsx';
+import { MarkaFilePickerModal } from './storage/MarkaFilePickerModal.tsx';
 
 interface SocialPostComposerProps {
   accounts: SocialAccountPublic[];
@@ -124,6 +127,7 @@ export function SocialPostComposer({
   const [urlInput, setUrlInput] = useState('');
   const [urlKind, setUrlKind] = useState<'image' | 'video'>('image');
   const [uploading, setUploading] = useState(false);
+  const [storagePickerOpen, setStoragePickerOpen] = useState(false);
 
   const [overridesOpen, setOverridesOpen] = useState(false);
   const [captionOverrides, setCaptionOverrides] = useState<Record<string, string>>(() => {
@@ -612,6 +616,15 @@ export function SocialPostComposer({
               {uploading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
               <span>{isAr ? 'رفع صور / فيديو' : 'Upload Image / Video'}</span>
             </button>
+            <button
+              type="button"
+              disabled={media.length >= 10}
+              onClick={() => setStoragePickerOpen(true)}
+              className="ar-btn-secondary px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <HardDrive className="w-3.5 h-3.5" />
+              <span>{isAr ? 'من مساحة التخزين' : 'From Storage'}</span>
+            </button>
 
             <div className="flex-1 min-w-[220px] flex items-center gap-1.5">
               <select
@@ -1059,6 +1072,39 @@ export function SocialPostComposer({
           )}
         </div>
       </div>
+
+      <MarkaFilePickerModal
+        open={storagePickerOpen}
+        onClose={() => setStoragePickerOpen(false)}
+        multiple
+        maxSelect={Math.max(1, 10 - media.length)}
+        allowedCategories={['image', 'video']}
+        title={isAr ? 'اختر وسائط للنشر' : 'Select Media from MARKA Storage'}
+        description={isAr ? 'صور وفيديو (حتى 10 ملفات للمنشور أو الكاروسيل)' : 'Images & videos (up to 10 items per post/carousel)'}
+        language={lang}
+        onSelect={(picked: StorageFileRecord[]) => {
+          const added: SocialMediaAttachment[] = picked
+            .filter((f) => f.previewUrl)
+            .map((f) => ({
+              id: `st_${f.id}`,
+              type: f.category === 'video' ? 'video' : 'image',
+              url: f.previewUrl!,
+              previewUrl: f.previewUrl,
+              storageFileId: f.id,
+              mimeType: f.mimeType,
+              fileName: f.name,
+              sizeBytes: f.sizeBytes,
+              source: 'storage',
+            }));
+          if (added.length) {
+            setMedia((prev) => [...prev, ...added].slice(0, 10));
+            onToast(
+              isAr ? `تمت إضافة ${added.length} ملف من مساحة التخزين.` : `Added ${added.length} file(s) from Storage.`,
+              'ok'
+            );
+          }
+        }}
+      />
     </div>
   );
 }

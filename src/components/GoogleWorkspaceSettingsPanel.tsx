@@ -3,6 +3,8 @@ import { createPortal } from 'react-dom';
 import type { User } from 'firebase/auth';
 import {
   AlertCircle,
+  CalendarDays,
+  CheckCircle2,
   ExternalLink,
   FolderOpen,
   HardDrive,
@@ -19,6 +21,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../lib/api.ts';
+import { calendarApi, type GoogleStatusPayload } from '../lib/calendarApi.ts';
 import type { Lang } from '../lib/i18n.ts';
 import {
   clearWorkspaceAccessToken,
@@ -118,6 +121,7 @@ export function GoogleWorkspaceSettingsPanel({
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState(false);
+  const [googleStatus, setGoogleStatus] = useState<GoogleStatusPayload | null>(null);
 
   const [confirmDialog, setConfirmDialog] = useState<ConfirmDialogState | null>(null);
 
@@ -126,6 +130,13 @@ export function GoogleWorkspaceSettingsPanel({
   const [composeTo, setComposeTo] = useState('');
   const [composeSubject, setComposeSubject] = useState('');
   const [composeBody, setComposeBody] = useState('');
+
+  useEffect(() => {
+    calendarApi
+      .getGoogleStatus()
+      .then((res) => setGoogleStatus(res))
+      .catch(() => undefined);
+  }, [tenantId]);
 
   useEffect(() => {
     const unsubscribe = subscribeWorkspaceAuth(
@@ -276,6 +287,14 @@ export function GoogleWorkspaceSettingsPanel({
       setUser(res.user);
       setToken(res.accessToken);
       setNeedsAuth(false);
+      await calendarApi
+        .syncGoogleSession({
+          email: res.user.email || undefined,
+          displayName: res.user.displayName || undefined,
+          photoUrl: res.user.photoURL || undefined,
+        })
+        .then(() => calendarApi.getGoogleStatus().then(setGoogleStatus))
+        .catch(() => undefined);
       onToast(isAr ? 'تم الاتصال بمساحة عمل Google بنجاح' : 'Connected to Google Workspace', 'ok');
     } catch (err) {
       const msg =
@@ -292,6 +311,7 @@ export function GoogleWorkspaceSettingsPanel({
 
   const handleDisconnect = async () => {
     try {
+      await calendarApi.disconnectGoogle().catch(() => undefined);
       await logOut();
     } finally {
       clearWorkspaceAccessToken();
@@ -302,6 +322,19 @@ export function GoogleWorkspaceSettingsPanel({
       setMessages([]);
       setFiles([]);
       setErrorMsg(null);
+      calendarApi.getGoogleStatus().then(setGoogleStatus).catch(() => undefined);
+    }
+  };
+
+  const handleStartOfflineOAuth = async () => {
+    try {
+      const res = await calendarApi.startGoogleOfflineOAuth();
+      const targetUrl = res.authUrl || res.url;
+      if (targetUrl) {
+        window.location.href = targetUrl;
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Offline OAuth is not configured.', 'err');
     }
   };
 
@@ -519,7 +552,7 @@ export function GoogleWorkspaceSettingsPanel({
           </div>
         )}
 
-        <div className="pt-1">
+        <div className="pt-1 flex flex-wrap items-center gap-3">
           <button
             type="button"
             onClick={() => void handleConnect()}
@@ -542,7 +575,37 @@ export function GoogleWorkspaceSettingsPanel({
                   : 'Sign in with Google'}
             </span>
           </button>
+          {googleStatus?.offlineOAuthConfigured && (
+            <button
+              type="button"
+              onClick={() => void handleStartOfflineOAuth()}
+              className="ar-btn-secondary rounded-md px-3.5 py-2.5 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <CalendarDays className="w-4 h-4" />
+              <span>{isAr ? 'تفعيل المزامنة الخلفية (Offline OAuth)' : 'Enable Background Sync (OAuth)'}</span>
+            </button>
+          )}
         </div>
+        {googleStatus?.connection && (
+          <div className="text-[11px] pt-2 border-t flex flex-wrap items-center gap-3" style={{ borderColor: 'var(--ar-border-subtle)', color: 'var(--ar-text-muted)' }}>
+            <span className="inline-flex items-center gap-1">
+              <CheckCircle2 className="w-3.5 h-3.5" style={{ color: googleStatus.connection.calendarAccessGranted ? 'var(--ar-success)' : 'var(--ar-text-muted)' }} />
+              Calendar
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <CheckCircle2 className="w-3.5 h-3.5" style={{ color: googleStatus.connection.gmailAccessGranted ? 'var(--ar-success)' : 'var(--ar-text-muted)' }} />
+              Gmail
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <CheckCircle2 className="w-3.5 h-3.5" style={{ color: googleStatus.connection.contactsAccessGranted ? 'var(--ar-success)' : 'var(--ar-text-muted)' }} />
+              Contacts
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <CheckCircle2 className="w-3.5 h-3.5" style={{ color: googleStatus.connection.driveAccessGranted ? 'var(--ar-success)' : 'var(--ar-text-muted)' }} />
+              Drive
+            </span>
+          </div>
+        )}
       </div>
     );
   }

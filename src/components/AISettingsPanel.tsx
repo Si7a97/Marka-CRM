@@ -26,6 +26,7 @@ import type { Lang } from '../lib/i18n.ts';
 import { AIProvidersTab } from './ai/AIProvidersTab.tsx';
 import { AIAgentsTab } from './ai/AIAgentsTab.tsx';
 import { AIExecutionLogsTab } from './ai/AIExecutionLogsTab.tsx';
+import { KnowledgeBaseManager } from './ai/KnowledgeBaseManager.tsx';
 
 interface AISettingsPanelProps {
   tenant: Tenant;
@@ -199,69 +200,14 @@ export function AISettingsPanel({
 
       {subTab === 'knowledge' && (
         <div className="space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h3 className="font-display font-semibold text-sm" style={{ color: 'var(--ar-text)' }}>
-                {isAr ? 'قاعدة المعرفة (RAG للمنشأة)' : 'Business Knowledge Base'}
-              </h3>
-              <p className="text-xs mt-0.5" style={{ color: 'var(--ar-text-muted)' }}>
-                {isAr
-                  ? 'يدعم البحث العربي والإنجليزي ويتخطى التحيات العادية تلقائياً لتسريع الردود.'
-                  : 'Arabic & English chunk retrieval that automatically skips casual greetings for speed.'}
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => setShowAddDoc(true)}
-              className="px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
-              style={{ backgroundColor: 'var(--ar-primary)', color: 'var(--ar-primary-foreground)' }}
-            >
-              <Plus className="w-3.5 h-3.5" />
-              {isAr ? 'إضافة مستند' : 'Add Document'}
-            </button>
-          </div>
-
-          {knowledgeDocs.length === 0 ? (
-            <div
-              className="rounded-xl border p-8 text-center text-xs"
-              style={{ backgroundColor: 'var(--ar-surface)', borderColor: 'var(--ar-border)', color: 'var(--ar-text-muted)' }}
-            >
-              {isAr ? 'لا توجد مستندات بعد.' : 'No knowledge documents yet.'}
-            </div>
-          ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              {knowledgeDocs.map((doc) => (
-                <div
-                  key={doc.id}
-                  className="rounded-xl border p-4 space-y-2"
-                  style={{ backgroundColor: 'var(--ar-surface)', borderColor: 'var(--ar-border)' }}
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="font-semibold text-xs truncate" style={{ color: 'var(--ar-text)' }}>
-                        {doc.name}
-                      </div>
-                      <div className="text-[10px] font-mono mt-0.5" style={{ color: 'var(--ar-text-muted)' }}>
-                        {doc.sourceType} · {doc.chunksCount} chunks · {formatRelativeTime(doc.updatedAt)}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void onDeleteDoc(doc.id)}
-                      className="p-1.5 rounded-lg border cursor-pointer"
-                      style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-danger)' }}
-                      aria-label="Delete document"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                  <p className="text-[11px] line-clamp-3 whitespace-pre-wrap" dir="auto" style={{ color: 'var(--ar-text-secondary)' }}>
-                    {doc.content}
-                  </p>
-                </div>
-              ))}
-            </div>
-          )}
+          <KnowledgeBaseManager
+            docs={knowledgeDocs}
+            agents={agents}
+            lang={lang}
+            onCreateManualDoc={onCreateDoc}
+            onDeleteDoc={onDeleteDoc}
+            onToast={onToast}
+          />
 
           {showAddDoc && (
             <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50">

@@ -1022,12 +1022,12 @@ export const api = {
   // Business-scoped CRM Snippets
   getSnippets: (tenantId: string) =>
     request<{ snippets: Snippet[] }>('/snippets', tenantId),
-  createSnippet: (tenantId: string, body: { title: string; content: string; category?: string }) =>
+  createSnippet: (tenantId: string, body: { title: string; content: string; category?: string; attachmentFileIds?: string[] }) =>
     request<{ snippet: Snippet }>('/snippets', tenantId, {
       method: 'POST',
       body: JSON.stringify(body),
     }),
-  updateSnippet: (tenantId: string, id: string, body: { title?: string; content?: string; category?: string }) =>
+  updateSnippet: (tenantId: string, id: string, body: { title?: string; content?: string; category?: string; attachmentFileIds?: string[] }) =>
     request<{ snippet: Snippet }>(`/snippets/${id}`, tenantId, {
       method: 'PATCH',
       body: JSON.stringify(body),

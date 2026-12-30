@@ -31,7 +31,9 @@ import { SettingsPage, type SettingsTab } from './pages/SettingsPage.tsx';
 import { BusinessBuildPage } from './pages/BusinessBuildPage.tsx';
 import { HierarchyPage } from './pages/HierarchyPage.tsx';
 import { SocialMediaPage } from './pages/SocialMediaPage.tsx';
+import { CalendarPage } from './pages/CalendarPage.tsx';
 import { UXSettingsPage } from './pages/UXSettingsPage.tsx';
+import { StoragePage } from './pages/StoragePage.tsx';
 
 const BUSINESS_USER_ALLOWED_PAGES: PageKey[] = [
   'dashboard',
@@ -39,7 +41,9 @@ const BUSINESS_USER_ALLOWED_PAGES: PageKey[] = [
   'inbox',
   'private_inbox',
   'group_inbox',
+  'calendar',
   'analytics',
+  'storage',
   'settings',
   'ux_settings',
 ];
@@ -50,9 +54,11 @@ const BUSINESS_ADMIN_ALLOWED_PAGES: PageKey[] = [
   'inbox',
   'private_inbox',
   'group_inbox',
+  'calendar',
   'social',
   'opportunities',
   'analytics',
+  'storage',
   'business_build',
   'settings',
   'ux_settings',
@@ -97,6 +103,7 @@ export default function App() {
   const [dashboard, setDashboard] = useState<DashboardSummary | null>(null);
   const [loading, setLoading] = useState(false);
   const [jumpConversationId, setJumpConversationId] = useState<string | null>(null);
+  const [jumpContactId, setJumpContactId] = useState<string | null>(null);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('company');
   const [settingsIntegrationsSubTab, setSettingsIntegrationsSubTab] = useState<'ghl' | 'social' | 'google'>('ghl');
   const [settingsGhlLocationId, setSettingsGhlLocationId] = useState<string | undefined>(undefined);
@@ -142,7 +149,28 @@ export default function App() {
     const requestedTab = params.get('settingsTab');
     const ghlLocation = params.get('ghlLocation') || undefined;
     const ghlStatus = params.get('ghlStatus');
-    if (requestedTab === 'social') {
+    const googleStatus = params.get('googleStatus');
+    const googleError = params.get('googleError');
+    if (googleStatus || googleError) {
+      setSettingsInitialTab('integrations');
+      setSettingsIntegrationsSubTab('google');
+      setActivePage('settings');
+      if (googleStatus === 'connected') {
+        showToast(
+          lang === 'ar'
+            ? 'تم ربط حساب Google بنجاح (مع دعم المزامنة الخلفية).'
+            : 'Google connected successfully with offline background sync.'
+        );
+      } else if (googleError) {
+        showToast(googleError, 'err');
+      }
+      params.delete('googleStatus');
+      params.delete('googleError');
+      params.delete('settingsTab');
+      const nextSearch = params.toString();
+      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+      window.history.replaceState({}, '', nextUrl);
+    } else if (requestedTab === 'social') {
       setSettingsInitialTab('social');
       setActivePage('settings');
       params.delete('settingsTab');
@@ -680,6 +708,8 @@ export default function App() {
               }}
               onOpenChatForContact={handleOpenChatForContact}
               onContactMerged={() => void loadData(tenantId)}
+              initialSelectedContactId={jumpContactId}
+              onClearInitialContact={() => setJumpContactId(null)}
               onToast={showToast}
             />
           )}
@@ -823,8 +853,44 @@ export default function App() {
                 refreshDashboard();
               }}
               onContactMerged={() => void loadData(tenantId)}
+              onCreateContactFromEmail={async ({ name, email }) => {
+                const res = await api.createContact(tenantId, {
+                  name,
+                  email,
+                  phone: '',
+                  source: 'gmail',
+                });
+                handleContactSynced(res.contact);
+                showToast(
+                  lang === 'ar'
+                    ? `تمت إضافة "${res.contact.name}" إلى جهات الاتصال.`
+                    : `Added "${res.contact.name}" to CRM contacts.`
+                );
+              }}
+              onOpenContact={(contactId) => {
+                setJumpContactId(contactId);
+                setActivePage('contacts');
+              }}
               onToast={showToast}
             />
+          )}
+
+          {effectivePage === 'calendar' && (
+            <div className="p-4 sm:p-6">
+              <CalendarPage
+                tenantId={tenantId}
+                contacts={workspace.contacts}
+                users={workspace.users}
+                lang={lang}
+                onToast={showToast}
+                onOpenGoogleSettings={() => {
+                  setSettingsInitialTab('integrations');
+                  setSettingsIntegrationsSubTab('google');
+                  setActivePage('settings');
+                }}
+                onOpenContact={() => handleSafeNavigate('contacts')}
+              />
+            </div>
           )}
 
           {effectivePage === 'social' && !isRestrictedEditor && (
@@ -951,6 +1017,13 @@ export default function App() {
               agents={workspace.aiAgents}
               currency={workspace.tenant.currency}
               lang={lang}
+            />
+          )}
+
+          {effectivePage === 'storage' && (
+            <StoragePage
+              language={lang}
+              currentUserId={authUser?.id}
             />
           )}
 
