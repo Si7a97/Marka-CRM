@@ -14,6 +14,8 @@ import type {
   SocialPublishedPostRecord,
   SocialSyncLogRecord,
   SocialWebhookEventRecord,
+  UnifiedSocialComment,
+  YouTubeUploadJobRecord,
 } from '../../src/types.ts';
 
 /**
@@ -31,6 +33,8 @@ const MAX_WEBHOOK_EVENTS = 300;
 const MAX_SYNC_LOGS = 300;
 const MAX_PUBLISHED_POSTS = 500;
 const MAX_CONTENT_ITEMS = 500;
+const MAX_UNIFIED_COMMENTS = 2000;
+const MAX_YOUTUBE_UPLOAD_JOBS = 200;
 const WEBHOOK_DEDUPE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 export type SocialAccountType =
@@ -39,7 +43,8 @@ export type SocialAccountType =
   | 'instagram_login'
   | 'tiktok_user'
   | 'tiktok_advertiser'
-  | 'tiktok_business_account';
+  | 'tiktok_business_account'
+  | 'youtube_channel';
 
 export interface SocialAccountRecord {
   id: string;
@@ -79,6 +84,8 @@ interface SocialState {
   syncLogs: SocialSyncLogRecord[];
   publishedPosts?: SocialPublishedPostRecord[];
   contentItems?: SocialContentItemRecord[];
+  unifiedComments?: UnifiedSocialComment[];
+  youtubeUploadJobs?: YouTubeUploadJobRecord[];
 }
 
 function emptyState(): SocialState {
@@ -91,6 +98,8 @@ function emptyState(): SocialState {
     syncLogs: [],
     publishedPosts: [],
     contentItems: [],
+    unifiedComments: [],
+    youtubeUploadJobs: [],
   };
 }
 
@@ -205,6 +214,8 @@ export async function hydrateSocialStore(): Promise<void> {
           syncLogs: Array.isArray(stored.syncLogs) ? stored.syncLogs : [],
           publishedPosts: Array.isArray(stored.publishedPosts) ? stored.publishedPosts : [],
           contentItems: Array.isArray(stored.contentItems) ? stored.contentItems : [],
+          unifiedComments: Array.isArray(stored.unifiedComments) ? stored.unifiedComments : [],
+          youtubeUploadJobs: Array.isArray(stored.youtubeUploadJobs) ? stored.youtubeUploadJobs : [],
         };
         pruneWebhookDedupe(Date.now());
       }
@@ -725,6 +736,94 @@ export function listDueScheduledContentItems(nowMs = Date.now()): SocialContentI
   });
 }
 
+// ==================== UNIFIED COMMENTS (DEDUPLICATED, TENANT-ISOLATED) ====================
+
+function commentDedupeKey(c: Pick<UnifiedSocialComment, 'tenantId' | 'platform' | 'accountId' | 'nativePostId' | 'nativeCommentId'>): string {
+  return `${c.tenantId}::${c.platform}::${c.accountId}::${c.nativePostId}::${c.nativeCommentId}`;
+}
+
+export function upsertUnifiedComments(comments: UnifiedSocialComment[]): UnifiedSocialComment[] {
+  if (!Array.isArray(state.unifiedComments)) state.unifiedComments = [];
+  if (comments.length === 0) return [];
+  const indexByKey = new Map<string, number>();
+  state.unifiedComments.forEach((c, idx) => indexByKey.set(commentDedupeKey(c), idx));
+
+  const flattenInput: UnifiedSocialComment[] = [];
+  for (const item of comments) {
+    const { replies, ...topLevel } = item;
+    flattenInput.push(topLevel);
+    if (Array.isArray(replies)) {
+      for (const r of replies) {
+        const { replies: _nested, ...flatReply } = r;
+        flattenInput.push(flatReply);
+      }
+    }
+  }
+
+  for (const entry of flattenInput) {
+    const key = commentDedupeKey(entry);
+    const existingIdx = indexByKey.get(key);
+    if (existingIdx !== undefined) {
+      state.unifiedComments[existingIdx] = {
+        ...state.unifiedComments[existingIdx],
+        ...entry,
+      };
+    } else {
+      state.unifiedComments.unshift(entry);
+      indexByKey.set(key, 0);
+      // Rebuild index map lazily only if multiple inserts happen
+      indexByKey.clear();
+      state.unifiedComments.forEach((c, idx) => indexByKey.set(commentDedupeKey(c), idx));
+    }
+  }
+
+  if (state.unifiedComments.length > MAX_UNIFIED_COMMENTS) {
+    state.unifiedComments.length = MAX_UNIFIED_COMMENTS;
+  }
+  schedulePersist();
+  return flattenInput;
+}
+
+export function listCachedUnifiedComments(
+  tenantId: string,
+  accountId: string,
+  nativePostId: string
+): UnifiedSocialComment[] {
+  const list = Array.isArray(state.unifiedComments) ? state.unifiedComments : [];
+  return list.filter(
+    (c) => c.tenantId === tenantId && c.accountId === accountId && c.nativePostId === nativePostId
+  );
+}
+
+// ==================== YOUTUBE RESUMABLE UPLOAD JOBS ====================
+
+export function saveYouTubeUploadJob(job: YouTubeUploadJobRecord): YouTubeUploadJobRecord {
+  if (!Array.isArray(state.youtubeUploadJobs)) state.youtubeUploadJobs = [];
+  const idx = state.youtubeUploadJobs.findIndex((j) => j.id === job.id);
+  if (idx >= 0) {
+    state.youtubeUploadJobs[idx] = job;
+  } else {
+    state.youtubeUploadJobs.unshift(job);
+    if (state.youtubeUploadJobs.length > MAX_YOUTUBE_UPLOAD_JOBS) {
+      state.youtubeUploadJobs.length = MAX_YOUTUBE_UPLOAD_JOBS;
+    }
+  }
+  schedulePersist();
+  return job;
+}
+
+export function findYouTubeUploadJobById(id: string): YouTubeUploadJobRecord | undefined {
+  const list = Array.isArray(state.youtubeUploadJobs) ? state.youtubeUploadJobs : [];
+  return list.find((j) => j.id === id);
+}
+
+export function listYouTubeUploadJobs(tenantId: string, accountId?: string, limit = 50): YouTubeUploadJobRecord[] {
+  const list = Array.isArray(state.youtubeUploadJobs) ? state.youtubeUploadJobs : [];
+  return list
+    .filter((j) => j.tenantId === tenantId && (!accountId || j.accountId === accountId))
+    .slice(0, limit);
+}
+
 
 // ==================== TENANT ARCHIVE & PURGE ====================
 
@@ -741,6 +840,8 @@ export function exportTenantSocialSnapshot(tenantId: string): {
   syncLogs: SocialSyncLogRecord[];
   publishedPosts: SocialPublishedPostRecord[];
   contentItems: SocialContentItemRecord[];
+  unifiedComments: UnifiedSocialComment[];
+  youtubeUploadJobs: YouTubeUploadJobRecord[];
 } {
   const accounts = Object.values(state.accounts)
     .filter((acc) => acc.tenantId === tenantId)
@@ -763,6 +864,12 @@ export function exportTenantSocialSnapshot(tenantId: string): {
   const contentItems = (Array.isArray(state.contentItems) ? state.contentItems : []).filter(
     (item) => item.tenantId === tenantId
   );
+  const unifiedComments = (Array.isArray(state.unifiedComments) ? state.unifiedComments : []).filter(
+    (c) => c.tenantId === tenantId
+  );
+  const youtubeUploadJobs = (Array.isArray(state.youtubeUploadJobs) ? state.youtubeUploadJobs : []).filter(
+    (j) => j.tenantId === tenantId
+  );
 
   return {
     accounts,
@@ -772,6 +879,8 @@ export function exportTenantSocialSnapshot(tenantId: string): {
     syncLogs,
     publishedPosts,
     contentItems,
+    unifiedComments,
+    youtubeUploadJobs,
   };
 }
 
@@ -813,6 +922,16 @@ export function purgeTenantSocialData(tenantId: string): number {
     const beforeItems = state.contentItems.length;
     state.contentItems = state.contentItems.filter((item) => item.tenantId !== tenantId);
     removed += beforeItems - state.contentItems.length;
+  }
+  if (Array.isArray(state.unifiedComments)) {
+    const beforeComments = state.unifiedComments.length;
+    state.unifiedComments = state.unifiedComments.filter((c) => c.tenantId !== tenantId);
+    removed += beforeComments - state.unifiedComments.length;
+  }
+  if (Array.isArray(state.youtubeUploadJobs)) {
+    const beforeJobs = state.youtubeUploadJobs.length;
+    state.youtubeUploadJobs = state.youtubeUploadJobs.filter((j) => j.tenantId !== tenantId);
+    removed += beforeJobs - state.youtubeUploadJobs.length;
   }
   if (removed > 0) {
     schedulePersist();

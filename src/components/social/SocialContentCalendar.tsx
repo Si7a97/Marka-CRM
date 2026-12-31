@@ -234,6 +234,7 @@ export function SocialContentCalendar({
             <option value="facebook">Facebook</option>
             <option value="instagram">Instagram</option>
             <option value="tiktok">TikTok</option>
+            <option value="youtube">YouTube</option>
           </select>
 
           <select

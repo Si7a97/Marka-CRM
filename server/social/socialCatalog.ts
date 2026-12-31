@@ -192,6 +192,39 @@ export const OAUTH_SCOPE_CONFIGS: Record<SocialOAuthMode, OAuthScopeConfig> = {
     ],
     unsupported: [],
   },
+
+  youtube: {
+    mode: 'youtube',
+    required: [
+      {
+        scope: 'https://www.googleapis.com/auth/youtube.readonly',
+        label: 'View YouTube channels, videos, and statistics',
+        required: true,
+        requirement: 'app_review',
+      },
+    ],
+    optional: [
+      {
+        scope: 'https://www.googleapis.com/auth/youtube.upload',
+        label: 'Upload videos, set thumbnails, and schedule publication',
+        required: false,
+        requirement: 'app_review',
+      },
+      {
+        scope: 'https://www.googleapis.com/auth/youtube.force-ssl',
+        label: 'Read, post, reply to, and moderate YouTube comments',
+        required: false,
+        requirement: 'app_review',
+      },
+      {
+        scope: 'https://www.googleapis.com/auth/yt-analytics.readonly',
+        label: 'Retrieve YouTube Analytics performance metrics',
+        required: false,
+        requirement: 'app_review',
+      },
+    ],
+    unsupported: [],
+  },
 };
 
 /**
@@ -201,6 +234,7 @@ export const SOCIAL_SCOPES: Record<SocialPlatform, SocialScopeDefinition[]> = {
   facebook: [...OAUTH_SCOPE_CONFIGS.facebook.required, ...OAUTH_SCOPE_CONFIGS.facebook.optional],
   instagram: [...OAUTH_SCOPE_CONFIGS.instagram.required, ...OAUTH_SCOPE_CONFIGS.instagram.optional],
   tiktok: [...OAUTH_SCOPE_CONFIGS.tiktok.required, ...OAUTH_SCOPE_CONFIGS.tiktok.optional],
+  youtube: [...OAUTH_SCOPE_CONFIGS.youtube.required, ...OAUTH_SCOPE_CONFIGS.youtube.optional],
 };
 
 export const INSTAGRAM_LOGIN_SCOPES: SocialScopeDefinition[] = [
@@ -334,6 +368,20 @@ export const SOCIAL_CAPABILITIES: Record<SocialPlatform, {
       'Content Posting API supports videos and JPEG/WebP photo carousels via PULL_FROM_URL on a verified HTTPS domain; public direct posts require TikTok app audit (otherwise SELF_ONLY or draft).',
     ],
   },
+  youtube: {
+    authentication: true,
+    webhooks: false,
+    directMessages: false,
+    comments: true,
+    publishing: true,
+    insights: true,
+    notes: [
+      'Official Google OAuth 2.0 + YouTube Data API v3 & YouTube Analytics API v2.',
+      'Supports channel metadata, uploaded videos, resumable video uploads with native publishAt scheduling, custom thumbnails (requires verified YouTube channel), video analytics, and comment threads/replies/held-for-review moderation.',
+      'YouTube Data API v3 does NOT support liking comments or direct messaging; those actions are disabled and never simulated.',
+      'Unverified Google OAuth apps are restricted to private video uploads until Google API Services verification & YouTube upload audit are approved.',
+    ],
+  },
 };
 
 export const INSTAGRAM_LOGIN_CAPABILITIES = {
@@ -354,10 +402,12 @@ export const PLATFORM_LABELS: Record<SocialPlatform, string> = {
   facebook: 'Facebook',
   instagram: 'Instagram',
   tiktok: 'TikTok',
+  youtube: 'YouTube',
 };
 
 export const PLATFORM_DESCRIPTIONS: Record<SocialPlatform, string> = {
   facebook: 'Connect Facebook Pages to receive Messenger conversations, comments and Page publishing.',
   instagram: 'Legacy: Connect Instagram Professional accounts linked to a Facebook Page.',
   tiktok: 'Connect TikTok accounts for profile and video data via Login Kit.',
+  youtube: 'Connect YouTube channels via Google OAuth 2.0 for video uploads, scheduling, analytics, and comment management.',
 };

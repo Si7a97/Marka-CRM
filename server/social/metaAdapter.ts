@@ -333,6 +333,7 @@ export interface SocialPostSummary {
   createdAt?: string;
   likeCount?: number;
   commentCount?: number;
+  shareCount?: number;
 }
 
 export async function listFacebookPagePosts(
@@ -341,20 +342,32 @@ export async function listFacebookPagePosts(
   limit = 15,
   fetchFn: typeof fetch = fetch
 ): Promise<SocialPostSummary[]> {
-  const url = graphUrl(`/${encodeURIComponent(pageId)}/posts`, {
-    fields: 'id,message,created_time,permalink_url,full_picture',
-    limit,
-    access_token: pageAccessToken,
-  });
-  const data = await metaFetchJson<{
-    data?: Array<{
-      id: string;
-      message?: string;
-      created_time?: string;
-      permalink_url?: string;
-      full_picture?: string;
-    }>;
-  }>(url, { method: 'GET' }, fetchFn);
+  type FbPostRaw = {
+    id: string;
+    message?: string;
+    created_time?: string;
+    permalink_url?: string;
+    full_picture?: string;
+    shares?: { count?: number };
+    likes?: { summary?: { total_count?: number } };
+    comments?: { summary?: { total_count?: number } };
+  };
+  let data: { data?: FbPostRaw[] };
+  try {
+    const richUrl = graphUrl(`/${encodeURIComponent(pageId)}/posts`, {
+      fields: 'id,message,created_time,permalink_url,full_picture,shares,likes.summary(true),comments.summary(true)',
+      limit,
+      access_token: pageAccessToken,
+    });
+    data = await metaFetchJson<{ data?: FbPostRaw[] }>(richUrl, { method: 'GET' }, fetchFn);
+  } catch {
+    const fallbackUrl = graphUrl(`/${encodeURIComponent(pageId)}/posts`, {
+      fields: 'id,message,created_time,permalink_url,full_picture',
+      limit,
+      access_token: pageAccessToken,
+    });
+    data = await metaFetchJson<{ data?: FbPostRaw[] }>(fallbackUrl, { method: 'GET' }, fetchFn);
+  }
 
   return (data.data || []).map((p) => ({
     id: p.id,
@@ -363,6 +376,9 @@ export async function listFacebookPagePosts(
     permalink: p.permalink_url,
     mediaType: p.full_picture ? 'IMAGE' : 'TEXT',
     createdAt: p.created_time,
+    likeCount: p.likes?.summary?.total_count,
+    commentCount: p.comments?.summary?.total_count,
+    shareCount: p.shares?.count,
   }));
 }
 
@@ -584,6 +600,89 @@ export interface SocialCommentSummary {
   createdAt?: string;
 }
 
+export interface MetaThreadedCommentSummary extends SocialCommentSummary {
+  likeCount?: number;
+  isHidden?: boolean;
+  parentId?: string;
+  replies: MetaThreadedCommentSummary[];
+}
+
+export async function listMetaCommentsPaginated(
+  objectId: string,
+  pageAccessToken: string,
+  platform: 'facebook' | 'instagram',
+  options: { limit?: number; after?: string } = {},
+  fetchFn: typeof fetch = fetch
+): Promise<{ comments: MetaThreadedCommentSummary[]; nextCursor?: string }> {
+  const limit = options.limit ?? 25;
+  const fields =
+    platform === 'facebook'
+      ? 'id,message,created_time,from{id,name},like_count,is_hidden,comments.limit(10){id,message,created_time,from{id,name},like_count,is_hidden}'
+      : 'id,text,timestamp,username,from{id,username},like_count,hidden,replies.limit(10){id,text,timestamp,username,from{id,username},like_count,hidden}';
+
+  type RawMetaComment = {
+    id: string;
+    message?: string;
+    text?: string;
+    created_time?: string;
+    timestamp?: string;
+    username?: string;
+    from?: { id?: string; name?: string; username?: string };
+    like_count?: number;
+    is_hidden?: boolean;
+    hidden?: boolean;
+    comments?: { data?: RawMetaComment[] };
+    replies?: { data?: RawMetaComment[] };
+  };
+
+  let data: { data?: RawMetaComment[]; paging?: { cursors?: { after?: string }; next?: string } };
+  try {
+    const url = graphUrl(`/${encodeURIComponent(objectId)}/comments`, {
+      fields,
+      limit,
+      ...(options.after ? { after: options.after } : {}),
+      access_token: pageAccessToken,
+    });
+    data = await metaFetchJson(url, { method: 'GET' }, fetchFn);
+  } catch (err) {
+    // Fallback to basic fields if nested replies edge is restricted for a specific post
+    if (err instanceof MetaApiError && (err.code === 100 || err.status === 400)) {
+      const basicFields =
+        platform === 'facebook' ? 'id,message,created_time,from{id,name}' : 'id,text,timestamp,username,from{id,username}';
+      const url = graphUrl(`/${encodeURIComponent(objectId)}/comments`, {
+        fields: basicFields,
+        limit,
+        ...(options.after ? { after: options.after } : {}),
+        access_token: pageAccessToken,
+      });
+      data = await metaFetchJson(url, { method: 'GET' }, fetchFn);
+    } else {
+      throw err;
+    }
+  }
+
+  const mapNode = (c: RawMetaComment, parentId?: string): MetaThreadedCommentSummary => {
+    const rawReplies = platform === 'facebook' ? c.comments?.data || [] : c.replies?.data || [];
+    return {
+      id: c.id,
+      objectId,
+      parentId,
+      authorId: c.from?.id,
+      authorName: c.from?.name || c.from?.username || c.username,
+      text: c.message || c.text || '',
+      createdAt: c.created_time || c.timestamp,
+      likeCount: typeof c.like_count === 'number' ? c.like_count : undefined,
+      isHidden: Boolean(c.is_hidden || c.hidden),
+      replies: parentId ? [] : rawReplies.map((r) => mapNode(r, c.id)),
+    };
+  };
+
+  return {
+    comments: (data.data || []).map((c) => mapNode(c)),
+    nextCursor: data.paging?.next ? data.paging?.cursors?.after : undefined,
+  };
+}
+
 export async function listMetaComments(
   objectId: string,
   pageAccessToken: string,
@@ -591,32 +690,26 @@ export async function listMetaComments(
   limit = 25,
   fetchFn: typeof fetch = fetch
 ): Promise<SocialCommentSummary[]> {
-  const fields = platform === 'facebook' ? 'id,message,created_time,from{id,name}' : 'id,text,timestamp,username,from{id,username}';
-  const url = graphUrl(`/${encodeURIComponent(objectId)}/comments`, {
-    fields,
-    limit,
-    access_token: pageAccessToken,
-  });
-  const data = await metaFetchJson<{
-    data?: Array<{
-      id: string;
-      message?: string;
-      text?: string;
-      created_time?: string;
-      timestamp?: string;
-      username?: string;
-      from?: { id?: string; name?: string; username?: string };
-    }>;
-  }>(url, { method: 'GET' }, fetchFn);
+  const result = await listMetaCommentsPaginated(objectId, pageAccessToken, platform, { limit }, fetchFn);
+  return result.comments;
+}
 
-  return (data.data || []).map((c) => ({
-    id: c.id,
-    objectId,
-    authorId: c.from?.id,
-    authorName: c.from?.name || c.from?.username || c.username,
-    text: c.message || c.text || '',
-    createdAt: c.created_time || c.timestamp,
-  }));
+export async function createFacebookTopLevelComment(
+  postId: string,
+  pageAccessToken: string,
+  message: string,
+  fetchFn: typeof fetch = fetch
+): Promise<{ id: string }> {
+  const url = graphUrl(`/${encodeURIComponent(postId)}/comments`, { access_token: pageAccessToken });
+  return metaFetchJson<{ id: string }>(
+    url,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message }),
+    },
+    fetchFn
+  );
 }
 
 export async function replyToMetaComment(

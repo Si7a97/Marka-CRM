@@ -63,6 +63,9 @@ const HierarchyPage = lazy(() =>
 const SocialMediaPage = lazy(() =>
   import('./pages/SocialMediaPage.tsx').then((m) => ({ default: m.SocialMediaPage }))
 );
+const SocialWallPage = lazy(() =>
+  import('./pages/SocialWallPage.tsx').then((m) => ({ default: m.SocialWallPage }))
+);
 const CalendarPage = lazy(() =>
   import('./pages/CalendarPage.tsx').then((m) => ({ default: m.CalendarPage }))
 );
@@ -102,6 +105,7 @@ const BUSINESS_ADMIN_ALLOWED_PAGES: PageKey[] = [
   'group_inbox',
   'calendar',
   'social',
+  'social_wall',
   'opportunities',
   'team',
   'analytics',
@@ -1174,6 +1178,15 @@ export default function App() {
 
           {effectivePage === 'social' && !isRestrictedEditor && (
             <SocialMediaPage
+              tenantId={tenantId}
+              lang={lang}
+              onNavigate={handleSafeNavigate}
+              onToast={showToast}
+            />
+          )}
+
+          {effectivePage === 'social_wall' && !isRestrictedEditor && (
+            <SocialWallPage
               tenantId={tenantId}
               lang={lang}
               onNavigate={handleSafeNavigate}

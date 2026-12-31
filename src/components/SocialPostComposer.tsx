@@ -43,6 +43,7 @@ const PLATFORM_ACCENT: Record<SocialPlatform, string> = {
   facebook: '#1877F2',
   instagram: '#E1306C',
   tiktok: '#111111',
+  youtube: '#FF0000',
 };
 
 const COMMON_TIMEZONES = [
@@ -149,6 +150,13 @@ export function SocialPostComposer({
   const [tiktokPrivacy, setTiktokPrivacy] = useState<'PUBLIC_TO_EVERYONE' | 'MUTUAL_FOLLOW_FRIENDS' | 'SELF_ONLY'>(
     editingItem?.tiktokPrivacyLevel || 'SELF_ONLY'
   );
+  const [youtubeTitle, setYoutubeTitle] = useState(editingItem?.youtubeTitle || '');
+  const [youtubeTagsText, setYoutubeTagsText] = useState((editingItem?.youtubeTags || []).join(', '));
+  const [youtubeCategoryId, setYoutubeCategoryId] = useState(editingItem?.youtubeCategoryId || '22');
+  const [youtubePrivacy, setYoutubePrivacy] = useState<'public' | 'unlisted' | 'private'>(
+    editingItem?.youtubePrivacyStatus || 'private'
+  );
+  const [youtubeThumbnailUrl, setYoutubeThumbnailUrl] = useState(editingItem?.youtubeThumbnailUrl || '');
 
   const [showSchedule, setShowSchedule] = useState(editingItem?.status === 'scheduled');
   const [scheduledLocal, setScheduledLocal] = useState(toDatetimeLocalValue(editingItem?.scheduledFor));
@@ -174,6 +182,7 @@ export function SocialPostComposer({
   const hasFacebook = selectedAccounts.some((a) => a.platform === 'facebook');
   const hasInstagram = selectedAccounts.some((a) => a.platform === 'instagram');
   const hasTikTok = selectedAccounts.some((a) => a.platform === 'tiktok');
+  const hasYouTube = selectedAccounts.some((a) => a.platform === 'youtube');
   const hasVideo = media.some((m) => m.type === 'video');
   const hasImage = media.some((m) => m.type === 'image');
 
@@ -182,8 +191,9 @@ export function SocialPostComposer({
     if (hasFacebook) list.push('facebook');
     if (hasInstagram) list.push('instagram');
     if (hasTikTok) list.push('tiktok');
+    if (hasYouTube) list.push('youtube');
     return list;
-  }, [hasFacebook, hasInstagram, hasTikTok]);
+  }, [hasFacebook, hasInstagram, hasTikTok, hasYouTube]);
 
   const activePreviewPlatform: SocialPlatform = selectedPlatforms.includes(previewPlatform)
     ? previewPlatform
@@ -262,9 +272,27 @@ export function SocialPostComposer({
           });
         }
       }
+      if (acc.platform === 'youtube') {
+        if (!hasVideo) {
+          issues.push({
+            level: 'error',
+            text: isAr
+              ? `${acc.accountName}: النشر على YouTube يتطلب مرفق فيديو (MP4 / MOV / WebM).`
+              : `${acc.accountName} (YouTube): Requires a video attachment (MP4, MOV, or WebM).`,
+          });
+        }
+        if (!(youtubeTitle.trim() || effectiveText.trim())) {
+          issues.push({
+            level: 'error',
+            text: isAr
+              ? `${acc.accountName}: أدخل عنواناً لفيديو YouTube.`
+              : `${acc.accountName} (YouTube): Provide a video title.`,
+          });
+        }
+      }
     }
     return issues;
-  }, [selectedAccounts, captionOverrides, caption, linkOverrides, link, media, hasImage, hasVideo, isAr]);
+  }, [selectedAccounts, captionOverrides, caption, linkOverrides, link, media, hasImage, hasVideo, youtubeTitle, isAr]);
 
   const hasBlockingErrors = validationIssues.some((i) => i.level === 'error');
 
@@ -379,12 +407,28 @@ export function SocialPostComposer({
       scheduledForIso = parsed.toISOString();
     }
 
+    const parsedYtTags = youtubeTagsText
+      .split(',')
+      .map((t) => t.trim())
+      .filter(Boolean)
+      .slice(0, 30);
+
     const targetsPayload = selectedIds.map((accountId) => ({
       accountId,
       ...(captionOverrides[accountId]?.trim() ? { captionOverride: captionOverrides[accountId].trim() } : {}),
       ...(linkOverrides[accountId]?.trim() ? { linkOverride: linkOverrides[accountId].trim() } : {}),
       tiktokMode,
       tiktokPrivacyLevel: tiktokPrivacy,
+      ...(hasYouTube
+        ? {
+            youtubeTitle: (youtubeTitle || caption).trim().slice(0, 100) || undefined,
+            youtubeDescription: caption.trim().slice(0, 5000) || undefined,
+            youtubeTags: parsedYtTags.length ? parsedYtTags : undefined,
+            youtubeCategoryId: youtubeCategoryId || '22',
+            youtubePrivacyStatus: youtubePrivacy,
+            youtubeThumbnailUrl: youtubeThumbnailUrl.trim() || undefined,
+          }
+        : {}),
     }));
 
     setSubmitting(action);
@@ -401,6 +445,16 @@ export function SocialPostComposer({
           timezone,
           tiktokMode,
           tiktokPrivacyLevel: tiktokPrivacy,
+          ...(hasYouTube
+            ? {
+                youtubeTitle: (youtubeTitle || caption).trim().slice(0, 100) || undefined,
+                youtubeDescription: caption.trim().slice(0, 5000) || undefined,
+                youtubeTags: parsedYtTags.length ? parsedYtTags : undefined,
+                youtubeCategoryId: youtubeCategoryId || '22',
+                youtubePrivacyStatus: youtubePrivacy,
+                youtubeThumbnailUrl: youtubeThumbnailUrl.trim() || undefined,
+              }
+            : {}),
         });
         item = res.item;
       } else if (editingItem && action === 'publish_now') {
@@ -425,6 +479,16 @@ export function SocialPostComposer({
           timezone,
           tiktokMode,
           tiktokPrivacyLevel: tiktokPrivacy,
+          ...(hasYouTube
+            ? {
+                youtubeTitle: (youtubeTitle || caption).trim().slice(0, 100) || undefined,
+                youtubeDescription: caption.trim().slice(0, 5000) || undefined,
+                youtubeTags: parsedYtTags.length ? parsedYtTags : undefined,
+                youtubeCategoryId: youtubeCategoryId || '22',
+                youtubePrivacyStatus: youtubePrivacy,
+                youtubeThumbnailUrl: youtubeThumbnailUrl.trim() || undefined,
+              }
+            : {}),
         });
         item = res.item;
       }
@@ -748,6 +812,96 @@ export function SocialPostComposer({
               {isAr
                 ? 'يتطلب TikTok PULL_FROM_URL نطاقاً موثقاً بصيغة HTTPS. قد تظهر المنشورات من التطبيقات غير المراجعة بخصوصية خاصة فقط.'
                 : 'TikTok PULL_FROM_URL requires a verified HTTPS domain. Unaudited apps may be limited to Self Only privacy.'}
+            </p>
+          </div>
+        )}
+
+        {/* YouTube Video Metadata Settings */}
+        {hasYouTube && (
+          <div
+            className="rounded-lg p-3.5 border space-y-2.5 text-xs"
+            style={{ borderColor: 'var(--ar-border)', backgroundColor: 'var(--ar-surface-muted)' }}
+          >
+            <div className="font-semibold flex items-center gap-2" style={{ color: 'var(--ar-text)' }}>
+              <span className="w-5 h-5 rounded-full flex items-center justify-center text-white" style={{ backgroundColor: '#FF0000' }}>
+                <PlatformIcon platform="youtube" className="w-3 h-3" />
+              </span>
+              <span>{isAr ? 'إعدادات فيديو YouTube' : 'YouTube Video Metadata'}</span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1 sm:col-span-2">
+                <label className="text-[11px] font-medium" style={{ color: 'var(--ar-text-muted)' }}>
+                  {isAr ? 'عنوان الفيديو (حتى 100 حرف)' : 'Video Title (max 100 chars)'}
+                </label>
+                <input
+                  type="text"
+                  maxLength={100}
+                  value={youtubeTitle}
+                  onChange={(e) => setYoutubeTitle(e.target.value)}
+                  placeholder={isAr ? 'مثال: إطلاق منتج ماركا الجديد' : 'e.g. Product Launch Walkthrough'}
+                  className="ar-input w-full rounded-lg px-2.5 py-1.5 text-xs"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium" style={{ color: 'var(--ar-text-muted)' }}>
+                  {isAr ? 'مستوى الخصوصية' : 'Privacy Status'}
+                </label>
+                <select
+                  value={youtubePrivacy}
+                  onChange={(e) => setYoutubePrivacy(e.target.value as 'public' | 'unlisted' | 'private')}
+                  className="ar-input w-full rounded-lg px-2.5 py-1.5 text-xs"
+                >
+                  <option value="private">{isAr ? 'خاص (Private)' : 'Private'}</option>
+                  <option value="unlisted">{isAr ? 'غير مدرج (Unlisted)' : 'Unlisted'}</option>
+                  <option value="public">{isAr ? 'عام (Public)' : 'Public'}</option>
+                </select>
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium" style={{ color: 'var(--ar-text-muted)' }}>
+                  {isAr ? 'التصنيف (Category ID)' : 'Category'}
+                </label>
+                <select
+                  value={youtubeCategoryId}
+                  onChange={(e) => setYoutubeCategoryId(e.target.value)}
+                  className="ar-input w-full rounded-lg px-2.5 py-1.5 text-xs"
+                >
+                  <option value="22">{isAr ? 'أشخاص ومدونات (22)' : 'People & Blogs (22)'}</option>
+                  <option value="27">{isAr ? 'تعليم (27)' : 'Education (27)'}</option>
+                  <option value="28">{isAr ? 'علوم وتكنولوجيا (28)' : 'Science & Tech (28)'}</option>
+                  <option value="24">{isAr ? 'ترفيه (24)' : 'Entertainment (24)'}</option>
+                  <option value="26">{isAr ? 'إرشادات وأناقة (26)' : 'Howto & Style (26)'}</option>
+                  <option value="25">{isAr ? 'أخبار وسياسة (25)' : 'News & Politics (25)'}</option>
+                </select>
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium" style={{ color: 'var(--ar-text-muted)' }}>
+                  {isAr ? 'الوسوم (مفصولة بفاصلة)' : 'Tags (comma-separated)'}
+                </label>
+                <input
+                  type="text"
+                  value={youtubeTagsText}
+                  onChange={(e) => setYoutubeTagsText(e.target.value)}
+                  placeholder="crm, marketing, demo"
+                  className="ar-input w-full rounded-lg px-2.5 py-1.5 text-xs"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] font-medium" style={{ color: 'var(--ar-text-muted)' }}>
+                  {isAr ? 'رابط الصورة المصغرة (اختياري)' : 'Custom Thumbnail URL (optional)'}
+                </label>
+                <input
+                  type="url"
+                  value={youtubeThumbnailUrl}
+                  onChange={(e) => setYoutubeThumbnailUrl(e.target.value)}
+                  placeholder="https://..."
+                  className="ar-input w-full rounded-lg px-2.5 py-1.5 text-xs"
+                />
+              </div>
+            </div>
+            <p className="text-[11px]" style={{ color: 'var(--ar-text-muted)' }}>
+              {isAr
+                ? 'عند جدولة فيديو YouTube، يُرفع بخصوصية "خاص" مع تاريخ نشر رسمي (publishAt) وفقاً لواجهة YouTube Data API v3.'
+                : 'When scheduled, YouTube Data API v3 requires videos to upload as Private with an official publishAt timestamp.'}
             </p>
           </div>
         )}

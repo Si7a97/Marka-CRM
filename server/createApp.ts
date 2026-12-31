@@ -593,8 +593,12 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     if (req.path.startsWith('/api/v1/webhooks/social/') || req.path.startsWith('/api/v1/webhooks/payments/')) {
       return next();
     }
-    // Social Media upload endpoint mounts its own higher-limit JSON parser (for base64 videos up to 25MB).
-    if (req.path === '/api/v1/social/media/upload' || req.path === '/api/v1/users/me/avatar') {
+    // Social Media upload endpoints mount their own higher-limit JSON parser (for base64 videos up to 30MB).
+    if (
+      req.path === '/api/v1/social/media/upload' ||
+      req.path === '/api/v1/users/me/avatar' ||
+      /^\/api\/v1\/social\/accounts\/[^/]+\/youtube\/upload$/.test(req.path)
+    ) {
       return next();
     }
     return express.json({ limit: '10mb' })(req, res, next);

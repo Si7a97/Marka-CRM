@@ -250,35 +250,77 @@ export interface InstagramLoginComment {
   createdAt?: string;
 }
 
+export interface InstagramLoginThreadedComment extends InstagramLoginComment {
+  likeCount?: number;
+  isHidden?: boolean;
+  parentId?: string;
+  replies: InstagramLoginThreadedComment[];
+}
+
+export async function listInstagramLoginCommentsPaginated(
+  mediaId: string,
+  accessToken: string,
+  options: { limit?: number; after?: string } = {},
+  fetchFn: typeof fetch = fetch
+): Promise<{ comments: InstagramLoginThreadedComment[]; nextCursor?: string }> {
+  type RawIgComment = {
+    id: string;
+    text?: string;
+    username?: string;
+    timestamp?: string;
+    from?: { id?: string; username?: string };
+    like_count?: number;
+    hidden?: boolean;
+    replies?: { data?: RawIgComment[] };
+  };
+
+  let data: { data?: RawIgComment[]; paging?: { cursors?: { after?: string }; next?: string } };
+  try {
+    const url = igUrl(`/${mediaId}/comments`, {
+      fields:
+        'id,text,username,timestamp,from,like_count,hidden,replies.limit(10){id,text,username,timestamp,from,like_count,hidden}',
+      limit: options.limit ?? 25,
+      ...(options.after ? { after: options.after } : {}),
+      access_token: accessToken,
+    });
+    data = await igFetchJson(url, { method: 'GET' }, fetchFn);
+  } catch {
+    const url = igUrl(`/${mediaId}/comments`, {
+      fields: 'id,text,username,timestamp,from',
+      limit: options.limit ?? 25,
+      ...(options.after ? { after: options.after } : {}),
+      access_token: accessToken,
+    });
+    data = await igFetchJson(url, { method: 'GET' }, fetchFn);
+  }
+
+  const mapNode = (c: RawIgComment, parentId?: string): InstagramLoginThreadedComment => ({
+    id: c.id,
+    objectId: mediaId,
+    parentId,
+    authorName: c.username || c.from?.username,
+    authorId: c.from?.id,
+    text: c.text || '',
+    createdAt: c.timestamp,
+    likeCount: typeof c.like_count === 'number' ? c.like_count : undefined,
+    isHidden: Boolean(c.hidden),
+    replies: parentId ? [] : (c.replies?.data || []).map((r) => mapNode(r, c.id)),
+  });
+
+  return {
+    comments: (data.data || []).map((c) => mapNode(c)),
+    nextCursor: data.paging?.next ? data.paging?.cursors?.after : undefined,
+  };
+}
+
 export async function listInstagramLoginComments(
   mediaId: string,
   accessToken: string,
   limit = 25,
   fetchFn: typeof fetch = fetch
 ): Promise<InstagramLoginComment[]> {
-  const url = igUrl(`/${mediaId}/comments`, {
-    fields: 'id,text,username,timestamp,from',
-    limit,
-    access_token: accessToken,
-  });
-  const data = await igFetchJson<{
-    data?: Array<{
-      id: string;
-      text?: string;
-      username?: string;
-      timestamp?: string;
-      from?: { id?: string; username?: string };
-    }>;
-  }>(url, { method: 'GET' }, fetchFn);
-
-  return (data.data || []).map((c) => ({
-    id: c.id,
-    objectId: mediaId,
-    authorName: c.username || c.from?.username,
-    authorId: c.from?.id,
-    text: c.text || '',
-    createdAt: c.timestamp,
-  }));
+  const result = await listInstagramLoginCommentsPaginated(mediaId, accessToken, { limit }, fetchFn);
+  return result.comments;
 }
 
 export async function replyToInstagramLoginComment(

@@ -56,12 +56,14 @@ const PLATFORM_ACCENT: Record<SocialPlatform, string> = {
   facebook: '#1877F2',
   instagram: '#E1306C',
   tiktok: '#111111',
+  youtube: '#FF0000',
 };
 
 const PLATFORM_LABELS: Record<SocialPlatform, string> = {
   facebook: 'Facebook',
   instagram: 'Instagram',
   tiktok: 'TikTok',
+  youtube: 'YouTube',
 };
 
 function formatDate(iso: string | undefined, isAr: boolean, tz?: string): string {
@@ -88,6 +90,9 @@ function getAccountTypeLabel(acc: SocialAccountPublic, isAr: boolean): string {
   }
   if (acc.accountType === 'facebook_page') {
     return isAr ? 'صفحة Facebook' : 'Facebook Page';
+  }
+  if (acc.accountType === 'youtube_channel' || acc.platform === 'youtube') {
+    return isAr ? 'قناة YouTube' : 'YouTube Channel';
   }
   return 'TikTok';
 }
@@ -427,6 +432,14 @@ export function SocialMediaPage({ tenantId, lang, onNavigate, onToast }: SocialM
           </button>
           <button
             type="button"
+            onClick={() => onNavigate('social_wall')}
+            className="ar-btn-secondary px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+          >
+            <LayoutDashboard className="w-3.5 h-3.5" />
+            <span>{isAr ? 'حائط التواصل' : 'Social Wall'}</span>
+          </button>
+          <button
+            type="button"
             onClick={() => onNavigate('settings')}
             className="ar-btn-secondary px-3 py-2 rounded-lg text-xs font-medium flex items-center gap-1.5 cursor-pointer"
           >
@@ -450,7 +463,7 @@ export function SocialMediaPage({ tenantId, lang, onNavigate, onToast }: SocialM
       {/* Platform Tabs & Account Selector */}
       <div className="ar-surface rounded-xl p-3 flex flex-col md:flex-row md:items-center md:justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1">
-          {(['all', 'facebook', 'instagram', 'tiktok'] as PlatformFilter[]).map((p) => {
+          {(['all', 'facebook', 'instagram', 'tiktok', 'youtube'] as PlatformFilter[]).map((p) => {
             const active = platformFilter === p;
             const count =
               p === 'all'

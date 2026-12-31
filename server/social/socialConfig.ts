@@ -23,6 +23,12 @@ export const TIKTOK_AUTH_BASE = 'https://www.tiktok.com';
 export const TIKTOK_API_BASE = 'https://open.tiktokapis.com';
 export const TIKTOK_BUSINESS_AUTH_BASE = 'https://business-api.tiktok.com';
 export const TIKTOK_BUSINESS_API_BASE = 'https://business-api.tiktok.com';
+export const YOUTUBE_OAUTH_BASE = 'https://accounts.google.com/o/oauth2/v2/auth';
+export const YOUTUBE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
+export const YOUTUBE_REVOKE_URL = 'https://oauth2.googleapis.com/revoke';
+export const YOUTUBE_API_BASE = 'https://www.googleapis.com/youtube/v3';
+export const YOUTUBE_UPLOAD_BASE = 'https://www.googleapis.com/upload/youtube/v3';
+export const YOUTUBE_ANALYTICS_BASE = 'https://youtubeanalytics.googleapis.com/v2';
 
 function env(name: string): string {
   return (process.env[name] || '').trim();
@@ -137,6 +143,25 @@ export function getTikTokBusinessConfig(): TikTokBusinessConfig {
   };
 }
 
+export interface YouTubeConfig {
+  clientId: string;
+  clientSecret: string;
+  redirectUri: string;
+  stateSecret: string;
+}
+
+export function getYouTubeConfig(): YouTubeConfig {
+  const base = appBaseUrl();
+  return {
+    clientId: env('YOUTUBE_CLIENT_ID') || env('GOOGLE_CLIENT_ID'),
+    clientSecret: env('YOUTUBE_CLIENT_SECRET') || env('GOOGLE_CLIENT_SECRET'),
+    redirectUri:
+      env('YOUTUBE_REDIRECT_URI') ||
+      (base ? `${base}/api/v1/social/oauth/callback/youtube` : ''),
+    stateSecret: env('SOCIAL_STATE_SECRET') || env('GHL_STATE_SECRET') || env('AUTH_SESSION_SECRET'),
+  };
+}
+
 export function isMetaConfigured(): boolean {
   const cfg = getMetaConfig();
   return Boolean(cfg.appId && cfg.appSecret);
@@ -157,8 +182,15 @@ export function isTikTokBusinessConfigured(): boolean {
   return Boolean(cfg.appId && cfg.appSecret);
 }
 
+export function isYouTubeConfigured(): boolean {
+  const cfg = getYouTubeConfig();
+  return Boolean(cfg.clientId && cfg.clientSecret);
+}
+
 export function isSocialPlatformConfigured(platform: SocialPlatform): boolean {
-  return platform === 'tiktok' ? isTikTokConfigured() : isMetaConfigured();
+  if (platform === 'tiktok') return isTikTokConfigured();
+  if (platform === 'youtube') return isYouTubeConfigured();
+  return isMetaConfigured();
 }
 
 /** Dedicated social token key; falls back to the shared credential encryption key. */
@@ -213,6 +245,11 @@ export function getMissingConfig(platform: SocialPlatform): string[] {
     if (!cfg.appSecret) missing.push('META_APP_SECRET');
     if (platform === 'facebook' && !cfg.facebookRedirectUri) missing.push('META_FACEBOOK_REDIRECT_URI');
     if (platform === 'instagram' && !cfg.instagramRedirectUri) missing.push('META_INSTAGRAM_REDIRECT_URI');
+  } else if (platform === 'youtube') {
+    const cfg = getYouTubeConfig();
+    if (!cfg.clientId) missing.push('YOUTUBE_CLIENT_ID');
+    if (!cfg.clientSecret) missing.push('YOUTUBE_CLIENT_SECRET');
+    if (!cfg.redirectUri) missing.push('YOUTUBE_REDIRECT_URI');
   } else {
     const cfg = getTikTokConfig();
     if (!cfg.clientKey) missing.push('TIKTOK_CLIENT_KEY');

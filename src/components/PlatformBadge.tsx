@@ -1,4 +1,6 @@
-import type { CommunicationPlatform } from '../types.ts';
+import type { CommunicationPlatform, SocialPlatform } from '../types.ts';
+
+export type AnyPlatform = CommunicationPlatform | SocialPlatform;
 
 interface PlatformMeta {
   label: string;
@@ -7,15 +9,16 @@ interface PlatformMeta {
   ring: string;
 }
 
-const PLATFORM_META: Record<CommunicationPlatform, PlatformMeta> = {
+const PLATFORM_META: Record<AnyPlatform, PlatformMeta> = {
   whatsapp: { label: 'WhatsApp', bg: '#25D366', fg: '#ffffff', ring: 'var(--ar-surface)' },
   facebook: { label: 'Facebook', bg: '#1877F2', fg: '#ffffff', ring: 'var(--ar-surface)' },
   instagram: { label: 'Instagram', bg: '#E1306C', fg: '#ffffff', ring: 'var(--ar-surface)' },
   tiktok: { label: 'TikTok', bg: '#111111', fg: '#ffffff', ring: 'var(--ar-surface)' },
+  youtube: { label: 'YouTube', bg: '#FF0000', fg: '#ffffff', ring: 'var(--ar-surface)' },
   email: { label: 'Email', bg: '#E8432E', fg: '#ffffff', ring: 'var(--ar-surface)' },
 };
 
-export function getPlatformDisplayName(platform: CommunicationPlatform): string {
+export function getPlatformDisplayName(platform: AnyPlatform): string {
   return PLATFORM_META[platform]?.label || 'WhatsApp';
 }
 
@@ -23,9 +26,16 @@ export function PlatformIcon({
   platform,
   className = 'w-3 h-3',
 }: {
-  platform: CommunicationPlatform;
+  platform: AnyPlatform;
   className?: string;
 }) {
+  if (platform === 'youtube') {
+    return (
+      <svg viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
+        <path d="M23.5 6.19a3.02 3.02 0 0 0-2.12-2.14C19.5 3.54 12 3.54 12 3.54s-7.5 0-9.38.51A3.02 3.02 0 0 0 .5 6.19 31.6 31.6 0 0 0 0 12a31.6 31.6 0 0 0 .5 5.81 3.02 3.02 0 0 0 2.12 2.14c1.88.51 9.38.51 9.38.51s7.5 0 9.38-.51a3.02 3.02 0 0 0 2.12-2.14A31.6 31.6 0 0 0 24 12a31.6 31.6 0 0 0-.5-5.81zM9.55 15.57V8.43L15.82 12l-6.27 3.57z" />
+      </svg>
+    );
+  }
   if (platform === 'email') {
     return (
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
@@ -70,7 +80,7 @@ export function PlatformAvatarBadge({
   platform,
   size = 'sm',
 }: {
-  platform: CommunicationPlatform;
+  platform: AnyPlatform;
   size?: 'xs' | 'sm';
 }) {
   const meta = PLATFORM_META[platform] || PLATFORM_META.whatsapp;
@@ -97,7 +107,7 @@ export function PlatformTag({
   platform,
   compact = false,
 }: {
-  platform: CommunicationPlatform;
+  platform: AnyPlatform;
   compact?: boolean;
 }) {
   const meta = PLATFORM_META[platform] || PLATFORM_META.whatsapp;

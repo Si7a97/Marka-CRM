@@ -17,6 +17,7 @@ export type PageKey =
   | 'business_build'
   | 'hierarchy'
   | 'social'
+  | 'social_wall'
   | 'ux_settings'
   | 'settings';
 
@@ -37,6 +38,7 @@ export const navLabels: Record<PageKey, { en: string; ar: string }> = {
   business_build: { en: 'Business Build', ar: 'بناء الشركة' },
   hierarchy: { en: 'Accounts & Roles', ar: 'الحسابات والصلاحيات' },
   social: { en: 'Social Media', ar: 'السوشيال ميديا' },
+  social_wall: { en: 'Social Wall', ar: 'حائط التواصل' },
   ux_settings: { en: 'UX Settings', ar: 'تفضيلات الواجهة' },
   settings: { en: 'Settings', ar: 'الإعدادات' },
 };

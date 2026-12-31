@@ -30,6 +30,8 @@ import type {
   SocialPlatform,
   SocialPlatformInfo,
   SocialPublishTarget,
+  SocialWallPostStatus,
+  YouTubeUploadJobRecord,
 } from '../../src/types.ts';
 import {
   evaluateOptionalScopeFallback,
@@ -52,6 +54,7 @@ import {
   getMissingTikTokBusinessConfig,
   getTikTokBusinessConfig,
   getTikTokConfig,
+  getYouTubeConfig,
   isInstagramLoginConfigured,
   isMetaConfigured,
   isSocialEncryptionConfigured,
@@ -65,6 +68,7 @@ import {
   buildTikTokAccountHolderAuthorizeUrl,
   buildTikTokAdvertiserAuthorizeUrl,
   buildTikTokAuthorizeUrl,
+  buildYouTubeAuthorizeUrl,
   consumeSocialOAuthState,
   createPendingSocialSelection,
   createSocialOAuthState,
@@ -74,12 +78,15 @@ import {
   exchangeTikTokAccountHolderCodeForTokens,
   exchangeTikTokAdvertiserCodeForToken,
   exchangeTikTokCodeForTokens,
+  exchangeYouTubeCodeForTokens,
   getPendingSocialSelection,
   parseCookieHeader,
   refreshInstagramLoginLongLivedToken,
   refreshTikTokAccessToken,
   refreshTikTokAccountHolderAccessToken,
+  refreshYouTubeAccessToken,
   renderSocialOAuthCallbackHtml,
+  revokeYouTubeToken,
   SOCIAL_OAUTH_NONCE_COOKIE,
   type PendingSocialSelectionCandidate,
   type SocialOAuthFlow,
@@ -98,6 +105,7 @@ import {
   subscribeInstagramLoginWebhooks,
 } from './instagramLoginAdapter.ts';
 import {
+  createFacebookTopLevelComment,
   deleteFacebookPagePost,
   discoverFacebookPages,
   fetchGrantedMetaPermissions,
@@ -139,6 +147,29 @@ import {
   verifyTikTokWebhookSignature,
 } from './tiktokAdapter.ts';
 import {
+  createYouTubeTopLevelComment,
+  getYouTubeAnalyticsReport,
+  getYouTubeVideoProcessingStatus,
+  isYouTubeAuthError,
+  isYouTubeScopeError,
+  listYouTubeChannels,
+  listYouTubeChannelVideos,
+  listYouTubeCommentThreads,
+  listYouTubeVideoCategories,
+  replyToYouTubeComment,
+  setYouTubeCommentModerationStatus,
+  setYouTubeVideoThumbnail,
+  uploadYouTubeVideoResumable,
+  YouTubeApiError,
+} from './youtubeAdapter.ts';
+import {
+  buildCommentCapabilities,
+  fetchSocialWallFeed,
+  fetchUnifiedCommentsForPost,
+  likeFacebookComment,
+  resolveMediaBytesForUpload,
+} from './socialWallService.ts';
+import {
   decryptSocialToken,
   deleteContentItem,
   deleteSocialAccountRecord,
@@ -150,6 +181,7 @@ import {
   findSocialAccountByProviderAndType,
   findSocialAccountsByProvider,
   findSocialAccountsForWebhook,
+  findYouTubeUploadJobById,
   getMessageSourcesForConversation,
   isSocialStoreHydrated,
   listAllSocialAccounts,
@@ -160,6 +192,7 @@ import {
   listSocialAccounts,
   listSyncLogs,
   listWebhookEvents,
+  listYouTubeUploadJobs,
   markSocialAccountDisconnected,
   markWebhookEventProcessed,
   isWebhookEventProcessed,
@@ -171,6 +204,7 @@ import {
   removeContactIdentity,
   saveContentItem,
   saveSocialAccount,
+  saveYouTubeUploadJob,
   setMessageSource,
   setSocialAccountEnabled,
   setSocialAccountStatus,
@@ -202,7 +236,12 @@ export interface SocialRouteDeps {
   }) => Promise<void>;
 }
 
-const VALID_PLATFORMS: ReadonlySet<string> = new Set<SocialPlatform>(['facebook', 'instagram', 'tiktok']);
+const VALID_PLATFORMS: ReadonlySet<string> = new Set<SocialPlatform>([
+  'facebook',
+  'instagram',
+  'tiktok',
+  'youtube',
+]);
 const VALID_OAUTH_FLOWS: ReadonlySet<string> = new Set<SocialOAuthFlow>([
   'facebook',
   'instagram',
@@ -210,6 +249,7 @@ const VALID_OAUTH_FLOWS: ReadonlySet<string> = new Set<SocialOAuthFlow>([
   'tiktok',
   'tiktok_advertiser',
   'tiktok_account_holder',
+  'youtube',
 ]);
 const VALID_COMM_PLATFORMS: ReadonlySet<string> = new Set<CommunicationPlatform>([
   'whatsapp',
@@ -344,7 +384,7 @@ function hasGrantedScope(account: SocialAccountRecord, scope: string): boolean {
 
 function getPlatformInfoList(): SocialPlatformInfo[] {
   const metaCfg = getMetaConfig();
-  return (['facebook', 'instagram', 'tiktok'] as SocialPlatform[]).map((platform) => {
+  return (['facebook', 'instagram', 'tiktok', 'youtube'] as SocialPlatform[]).map((platform) => {
     const scopes = SOCIAL_SCOPES[platform];
     return {
       platform,
@@ -364,7 +404,9 @@ function getPlatformInfoList(): SocialPlatformInfo[] {
       webhookConfigured:
         platform === 'tiktok'
           ? Boolean(getTikTokConfig().clientSecret)
-          : Boolean(metaCfg.appSecret && metaCfg.webhookVerifyToken),
+          : platform === 'youtube'
+            ? false
+            : Boolean(metaCfg.appSecret && metaCfg.webhookVerifyToken),
     };
   });
 }
@@ -412,8 +454,8 @@ function clearNonceCookie(res: Response): void {
 }
 
 function mapProviderErrorStatus(err: unknown): number {
-  if (err instanceof MetaApiError || err instanceof TikTokApiError) {
-    if (err.status === 401 || err.status === 403) return err.status;
+  if (err instanceof MetaApiError || err instanceof TikTokApiError || err instanceof YouTubeApiError) {
+    if (err.status === 401 || err.status === 403 || err.status === 429) return err.status;
     if (err.status >= 400 && err.status < 500) return 400;
   }
   return 500;
@@ -425,6 +467,9 @@ function isTokenExpiredError(err: unknown): boolean {
   }
   if (err instanceof TikTokApiError) {
     return err.code === 'access_token_invalid' || err.status === 401;
+  }
+  if (err instanceof YouTubeApiError) {
+    return isYouTubeAuthError(err);
   }
   return false;
 }
@@ -491,6 +536,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     const igLoginCfg = getInstagramLoginConfig();
     const tiktokCfg = getTikTokConfig();
     const tiktokBusinessCfg = getTikTokBusinessConfig();
+    const youtubeCfg = getYouTubeConfig();
     const payload: SocialOverviewPayload & {
       callbackPaths: Record<SocialPlatform, string>;
       redirectUris: Record<SocialPlatform, string>;
@@ -522,11 +568,13 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         facebook: '/api/v1/social/oauth/callback/facebook',
         instagram: '/api/v1/social/oauth/callback/instagram',
         tiktok: '/api/v1/social/oauth/callback/tiktok',
+        youtube: '/api/v1/social/oauth/callback/youtube',
       },
       redirectUris: {
         facebook: metaCfg.facebookRedirectUri,
         instagram: metaCfg.instagramRedirectUri,
         tiktok: tiktokCfg.redirectUri,
+        youtube: youtubeCfg.redirectUri,
       },
       webhookUrls: {
         meta: buildSocialWebhookBaseUrl() ? `${buildSocialWebhookBaseUrl()}/meta` : undefined,
@@ -561,7 +609,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     if (!isSocialOAuthFlow(flow)) {
       return res.status(400).json({
         error:
-          'Unsupported social platform. Use facebook, instagram, instagram_login, tiktok, tiktok_advertiser, or tiktok_account_holder.',
+          'Unsupported social platform. Use facebook, instagram, instagram_login, tiktok, tiktok_advertiser, tiktok_account_holder, or youtube.',
       });
     }
     if (!isSocialEncryptionConfigured()) {
@@ -606,7 +654,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       userName: auth.name,
       platform: flow,
       scopeTier,
-      usePkce: flow === 'tiktok',
+      usePkce: flow === 'tiktok' || flow === 'youtube',
     });
 
     const built =
@@ -618,7 +666,9 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
             ? buildTikTokAdvertiserAuthorizeUrl(state)
             : flow === 'tiktok_account_holder'
               ? buildTikTokAccountHolderAuthorizeUrl(state, includeOptional)
-              : buildMetaAuthorizeUrl(flow, state, includeOptional);
+              : flow === 'youtube'
+                ? buildYouTubeAuthorizeUrl(state, codeChallenge!, includeOptional)
+                : buildMetaAuthorizeUrl(flow, state, includeOptional);
 
     if (!built.ok) {
       return res.status(400).json({ error: built.error });
@@ -1261,6 +1311,160 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         );
       }
 
+      if (flow === 'youtube') {
+        const ytCfg = getYouTubeConfig();
+        const tok = await exchangeYouTubeCodeForTokens(
+          code,
+          ytCfg.redirectUri,
+          verified.codeVerifier || '',
+          fetchFn
+        );
+        const grantedScopes = tok.scope
+          .split(/[,\s]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const channels = await listYouTubeChannels(tok.accessToken, fetchFn);
+        if (channels.length === 0) {
+          return res.status(400).type('html').send(
+            renderSocialOAuthCallbackHtml({
+              ok: false,
+              platform: 'youtube',
+              error:
+                'No YouTube channels were found for this Google account. Create or select a Brand Account with a YouTube channel and try again.',
+            })
+          );
+        }
+
+        const accessTokenEnc = encryptSocialToken(tok.accessToken);
+        const refreshTokenEnc = tok.refreshToken ? encryptSocialToken(tok.refreshToken) : undefined;
+        const permissions = buildPermissionGrants('youtube', grantedScopes);
+
+        if (channels.length > 1) {
+          const candidates: PendingSocialSelectionCandidate[] = channels.map((ch) => {
+            const existing = findSocialAccountByProviderAndType(tenantId, 'youtube', ch.channelId, 'youtube_channel');
+            return {
+              candidateId: ch.channelId,
+              providerAccountId: ch.channelId,
+              accountName: ch.title,
+              username: ch.customUrl,
+              accountType: 'youtube_channel',
+              avatarUrl: ch.avatarUrl,
+              alreadyConnected: Boolean(existing && existing.status !== 'disconnected'),
+              existingEnabled: existing ? existing.enabled !== false : undefined,
+              accessTokenEnc,
+              refreshTokenEnc: refreshTokenEnc || existing?.refreshTokenEnc,
+              tokenExpiresAt: tok.expiresAt,
+              scope: grantedScopes.join(' '),
+              permissions,
+              providerIdentifiers: {
+                authMode: 'youtube_google_oauth',
+                channelId: ch.channelId,
+                ...(ch.customUrl ? { customUrl: ch.customUrl } : {}),
+                ...(ch.uploadsPlaylistId ? { uploadsPlaylistId: ch.uploadsPlaylistId } : {}),
+                ...(typeof ch.subscriberCount === 'number' ? { subscriberCount: String(ch.subscriberCount) } : {}),
+                ...(typeof ch.videoCount === 'number' ? { videoCount: String(ch.videoCount) } : {}),
+                ...(typeof ch.viewCount === 'number' ? { viewCount: String(ch.viewCount) } : {}),
+              },
+            };
+          });
+          const pending = createPendingSocialSelection({
+            tenantId,
+            userId,
+            userName,
+            platform: 'youtube',
+            flow: 'youtube',
+            candidates,
+          });
+          return res.status(200).type('html').send(
+            renderSocialOAuthCallbackHtml({
+              ok: true,
+              platform: 'youtube',
+              pendingSelectionId: pending.id,
+              pendingCount: candidates.length,
+            })
+          );
+        }
+
+        const ch = channels[0];
+        const existing = findSocialAccountByProviderAndType(tenantId, 'youtube', ch.channelId, 'youtube_channel');
+        const alreadyActive = Boolean(existing && existing.status !== 'disconnected' && existing.enabled !== false);
+        if (!alreadyActive) {
+          const check = canConsumeResource(currentStore, tenantId, 'connectedSocialAccounts');
+          if (!check.allowed) {
+            return res.status(check.statusCode).type('html').send(
+              renderSocialOAuthCallbackHtml({
+                ok: false,
+                platform: 'youtube',
+                error: check.message || 'Social account limit reached.',
+              })
+            );
+          }
+        }
+        const id = existing
+          ? existing.id
+          : `soc_yt_${crypto.createHash('sha256').update(`${tenantId}:${ch.channelId}`).digest('hex').slice(0, 12)}`;
+        const now = new Date().toISOString();
+        saveSocialAccount({
+          id,
+          tenantId,
+          platform: 'youtube',
+          providerAccountId: ch.channelId,
+          accountName: ch.title,
+          username: ch.customUrl,
+          accountType: 'youtube_channel',
+          avatarUrl: ch.avatarUrl,
+          status: 'connected',
+          enabled: true,
+          permissions,
+          accessTokenEnc,
+          refreshTokenEnc: refreshTokenEnc || existing?.refreshTokenEnc,
+          tokenExpiresAt: tok.expiresAt,
+          refreshSupported: Boolean(refreshTokenEnc || existing?.refreshTokenEnc),
+          scope: grantedScopes.join(' '),
+          providerIdentifiers: {
+            authMode: 'youtube_google_oauth',
+            channelId: ch.channelId,
+            ...(ch.customUrl ? { customUrl: ch.customUrl } : {}),
+            ...(ch.uploadsPlaylistId ? { uploadsPlaylistId: ch.uploadsPlaylistId } : {}),
+            ...(typeof ch.subscriberCount === 'number' ? { subscriberCount: String(ch.subscriberCount) } : {}),
+            ...(typeof ch.videoCount === 'number' ? { videoCount: String(ch.videoCount) } : {}),
+            ...(typeof ch.viewCount === 'number' ? { viewCount: String(ch.viewCount) } : {}),
+          },
+          connectedAt: existing?.connectedAt || now,
+          connectedBy: userName,
+          lastSyncAt: now,
+          lastError: undefined,
+        });
+        pushSyncLog({
+          tenantId,
+          accountId: id,
+          platform: 'youtube',
+          action: 'oauth_connect',
+          status: 'ok',
+          message: `Connected YouTube channel "${ch.title}" (${ch.channelId}).`,
+        });
+        auditLogger(tenantId, userName, `Connected YouTube channel ${ch.title}`, 'social_account', id);
+        try {
+          publishEvent(
+            storeGetter(),
+            {
+              eventName: 'youtube.channel_connected',
+              tenantId,
+              idempotencyKey: `yt_conn:${id}:${now}`,
+              source: 'crm',
+              origin: 'employee',
+              payload: { accountId: id, channelId: ch.channelId, channelTitle: ch.title },
+            },
+            { saveStore: storeSaver }
+          );
+        } catch {
+          // non-fatal
+        }
+        return res.status(200).type('html').send(
+          renderSocialOAuthCallbackHtml({ ok: true, platform: 'youtube', connectedCount: 1 })
+        );
+      }
+
       // Existing TikTok Login Kit v2 flow (preserved intact, scoped strictly to accountType='tiktok_user')
       const cfg = getTikTokConfig();
       const tok = await exchangeTikTokCodeForTokens(code, cfg.redirectUri, verified.codeVerifier, fetchFn);
@@ -1403,7 +1607,9 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
           ? findSocialAccountByProvider('facebook', cand.providerAccountId)
           : cand.accountType === 'tiktok_advertiser'
             ? findSocialAccountByProviderAndType(selection.tenantId, 'tiktok', cand.providerAccountId, 'tiktok_advertiser')
-            : findSocialAccountByProviderAndType(selection.tenantId, 'instagram', cand.providerAccountId, 'instagram_business');
+            : cand.accountType === 'youtube_channel'
+              ? findSocialAccountByProviderAndType(selection.tenantId, 'youtube', cand.providerAccountId, 'youtube_channel')
+              : findSocialAccountByProviderAndType(selection.tenantId, 'instagram', cand.providerAccountId, 'instagram_business');
       const isAlreadyActiveForTenant = Boolean(
         existing &&
           existing.tenantId === selection.tenantId &&
@@ -1543,6 +1749,61 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
           lastError: undefined,
         };
         saveSocialAccount(record);
+        savedAccounts.push(findSocialAccountById(id) || record);
+      } else if (cand.accountType === 'youtube_channel') {
+        const existing = findSocialAccountByProviderAndType(
+          selection.tenantId,
+          'youtube',
+          cand.providerAccountId,
+          'youtube_channel'
+        );
+        const id = existing
+          ? existing.id
+          : `soc_yt_${crypto
+              .createHash('sha256')
+              .update(`${selection.tenantId}:${cand.providerAccountId}`)
+              .digest('hex')
+              .slice(0, 12)}`;
+        const record: SocialAccountRecord = {
+          id,
+          tenantId: selection.tenantId,
+          platform: 'youtube',
+          providerAccountId: cand.providerAccountId,
+          accountName: cand.accountName,
+          username: cand.username,
+          accountType: 'youtube_channel',
+          avatarUrl: cand.avatarUrl,
+          status: 'connected',
+          enabled: true,
+          permissions: cand.permissions,
+          accessTokenEnc: cand.accessTokenEnc,
+          refreshTokenEnc: cand.refreshTokenEnc || existing?.refreshTokenEnc,
+          tokenExpiresAt: cand.tokenExpiresAt,
+          refreshSupported: Boolean(cand.refreshTokenEnc || existing?.refreshTokenEnc),
+          scope: cand.scope,
+          providerIdentifiers: { ...cand.providerIdentifiers },
+          connectedAt: existing?.connectedAt || now,
+          connectedBy: req.auth!.name,
+          lastSyncAt: now,
+          lastError: undefined,
+        };
+        saveSocialAccount(record);
+        try {
+          publishEvent(
+            storeGetter(),
+            {
+              eventName: 'youtube.channel_connected',
+              tenantId: selection.tenantId,
+              idempotencyKey: `yt_conn:${id}:${now}`,
+              source: 'crm',
+              origin: 'employee',
+              payload: { accountId: id, channelId: cand.providerAccountId, channelTitle: cand.accountName },
+            },
+            { saveStore: storeSaver }
+          );
+        } catch {
+          // non-fatal
+        }
         savedAccounts.push(findSocialAccountById(id) || record);
       } else {
         const existing = findSocialAccountByProviderAndType(
@@ -1734,12 +1995,116 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     }
   }
 
+  async function ensureFreshYouTubeToken(account: SocialAccountRecord): Promise<string> {
+    if (!account.accessTokenEnc) {
+      throw new YouTubeApiError('YouTube channel is disconnected. Reconnect via Google OAuth.', 401, 'authError');
+    }
+    const expiresMs = account.tokenExpiresAt ? new Date(account.tokenExpiresAt).getTime() : NaN;
+    const isNearExpiry = Number.isFinite(expiresMs) && expiresMs - Date.now() <= 5 * 60 * 1000;
+    if (!isNearExpiry || !account.refreshTokenEnc) {
+      return decryptSocialToken(account.accessTokenEnc);
+    }
+    try {
+      const refreshTok = decryptSocialToken(account.refreshTokenEnc);
+      const refreshed = await refreshYouTubeAccessToken(refreshTok, fetchFn);
+      const granted = refreshed.scope
+        .split(/[,\s]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const now = new Date().toISOString();
+      updateSocialAccountTokens(account.id, {
+        accessTokenEnc: encryptSocialToken(refreshed.accessToken),
+        tokenExpiresAt: refreshed.expiresAt,
+        lastRefreshAt: now,
+        lastError: undefined,
+        status: 'connected',
+        ...(granted.length
+          ? {
+              scope: granted.join(' '),
+              permissions: buildPermissionGrants('youtube', granted),
+            }
+          : {}),
+      });
+      pushSyncLog({
+        tenantId: account.tenantId,
+        accountId: account.id,
+        platform: 'youtube',
+        action: 'token_auto_refresh',
+        status: 'ok',
+        message: 'YouTube Google OAuth access token refreshed automatically before expiry.',
+      });
+      return refreshed.accessToken;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'YouTube automatic token refresh failed.';
+      setSocialAccountStatus(account.id, 'needs_reauth', msg);
+      pushSyncLog({
+        tenantId: account.tenantId,
+        accountId: account.id,
+        platform: 'youtube',
+        action: 'token_auto_refresh',
+        status: 'failed',
+        message: msg,
+      });
+      throw new YouTubeApiError(msg, 401, 'authError');
+    }
+  }
+
   app.post('/api/v1/social/accounts/:id/refresh', requireAuth, requireBusinessAdmin, async (req, res) => {
     const account = resolveOwnedAccount(req, res);
     if (!account) return;
     const now = new Date().toISOString();
 
     try {
+      if (account.platform === 'youtube') {
+        if (!account.refreshTokenEnc) {
+          return res.status(400).json({
+            error: 'No Google refresh token stored for this YouTube channel. Reconnect via Google OAuth to grant offline access.',
+          });
+        }
+        const refreshTok = decryptSocialToken(account.refreshTokenEnc);
+        const refreshed = await refreshYouTubeAccessToken(refreshTok, fetchFn);
+        const granted = refreshed.scope
+          .split(/[,\s]+/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const channels = await listYouTubeChannels(refreshed.accessToken, fetchFn).catch(() => []);
+        const matched = channels.find((c) => c.channelId === account.providerAccountId) || channels[0];
+        const updated = updateSocialAccountTokens(account.id, {
+          accessTokenEnc: encryptSocialToken(refreshed.accessToken),
+          tokenExpiresAt: refreshed.expiresAt,
+          accountName: matched?.title || account.accountName,
+          username: matched?.customUrl || account.username,
+          avatarUrl: matched?.avatarUrl || account.avatarUrl,
+          lastRefreshAt: now,
+          lastError: undefined,
+          status: 'connected',
+          ...(granted.length
+            ? {
+                scope: granted.join(' '),
+                permissions: buildPermissionGrants('youtube', granted),
+              }
+            : {}),
+          providerIdentifiers: {
+            ...account.providerIdentifiers,
+            ...(matched?.uploadsPlaylistId ? { uploadsPlaylistId: matched.uploadsPlaylistId } : {}),
+            ...(typeof matched?.subscriberCount === 'number'
+              ? { subscriberCount: String(matched.subscriberCount) }
+              : {}),
+            ...(typeof matched?.videoCount === 'number' ? { videoCount: String(matched.videoCount) } : {}),
+            ...(typeof matched?.viewCount === 'number' ? { viewCount: String(matched.viewCount) } : {}),
+          },
+        });
+        pushSyncLog({
+          tenantId: account.tenantId,
+          accountId: account.id,
+          platform: 'youtube',
+          action: 'token_refresh',
+          status: 'ok',
+          message: 'YouTube Google OAuth access token refreshed.',
+        });
+        return res.json({ account: toFreshPublicAccount(updated!) });
+      }
+
       if (account.platform === 'tiktok') {
         if (isTikTokAdvertiserAccount(account)) {
           if (!account.accessTokenEnc) {
@@ -1888,6 +2253,43 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     }
 
     try {
+      if (account.platform === 'youtube') {
+        const freshTok = await ensureFreshYouTubeToken(account);
+        const channels = await listYouTubeChannels(freshTok, fetchFn);
+        const matched = channels.find((c) => c.channelId === account.providerAccountId) || channels[0];
+        if (!matched) {
+          return res.status(404).json({ error: 'Authorized YouTube channel was not returned by YouTube Data API.' });
+        }
+        const updated = updateSocialAccountTokens(account.id, {
+          accountName: matched.title,
+          username: matched.customUrl || account.username,
+          avatarUrl: matched.avatarUrl || account.avatarUrl,
+          status: 'connected',
+          lastSyncAt: new Date().toISOString(),
+          lastError: undefined,
+          providerIdentifiers: {
+            ...account.providerIdentifiers,
+            channelId: matched.channelId,
+            ...(matched.customUrl ? { customUrl: matched.customUrl } : {}),
+            ...(matched.uploadsPlaylistId ? { uploadsPlaylistId: matched.uploadsPlaylistId } : {}),
+            ...(typeof matched.subscriberCount === 'number'
+              ? { subscriberCount: String(matched.subscriberCount) }
+              : {}),
+            ...(typeof matched.videoCount === 'number' ? { videoCount: String(matched.videoCount) } : {}),
+            ...(typeof matched.viewCount === 'number' ? { viewCount: String(matched.viewCount) } : {}),
+          },
+        });
+        pushSyncLog({
+          tenantId: account.tenantId,
+          accountId: account.id,
+          platform: 'youtube',
+          action: 'sync',
+          status: 'ok',
+          message: `Synced YouTube channel "${matched.title}" (${matched.videoCount ?? 0} videos, ${matched.subscriberCount ?? 0} subscribers).`,
+        });
+        return res.json({ account: toFreshPublicAccount(updated!) });
+      }
+
       const token = decryptSocialToken(account.accessTokenEnc);
       if (account.platform === 'tiktok') {
         if (isTikTokAdvertiserAccount(account)) {
@@ -2107,6 +2509,9 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     if (account.platform === 'tiktok') {
       return res.status(400).json({ error: 'TikTok webhook subscriptions are configured in the TikTok Developer Portal.' });
     }
+    if (account.platform === 'youtube') {
+      return res.status(400).json({ error: 'YouTube uses polling via YouTube Data API v3 rather than Meta-style page webhooks.' });
+    }
     if (!account.accessTokenEnc || account.status === 'disconnected') {
       return res.status(400).json({ error: 'Account is disconnected. Connect via OAuth first.' });
     }
@@ -2191,12 +2596,33 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     }
   });
 
-  const handleDisconnect = (req: Request, res: Response) => {
+  const handleDisconnect = async (req: Request, res: Response) => {
     const account = resolveOwnedAccount(req, res);
     if (!account) return;
-    const updated = markSocialAccountDisconnected(account.id, `Disconnected by ${req.auth!.name}`);
-    auditLogger(account.tenantId, req.auth!.name, `Disconnected ${PLATFORM_LABELS[account.platform]} account ${account.accountName}`, 'social_account', account.id);
-    res.json({ account: updated ? toPublicSocialAccount(updated) : null, disconnected: true });
+    let revokedRemotely = false;
+    if (account.platform === 'youtube') {
+      const tokenToRevoke = account.refreshTokenEnc
+        ? decryptSocialToken(account.refreshTokenEnc)
+        : account.accessTokenEnc
+          ? decryptSocialToken(account.accessTokenEnc)
+          : null;
+      if (tokenToRevoke) {
+        const rev = await revokeYouTubeToken(tokenToRevoke, fetchFn).catch(() => ({ revoked: false }));
+        revokedRemotely = rev.revoked;
+      }
+    }
+    const updated = markSocialAccountDisconnected(
+      account.id,
+      `Disconnected by ${req.auth!.name}${revokedRemotely ? ' (Google OAuth token revoked)' : ''}`
+    );
+    auditLogger(
+      account.tenantId,
+      req.auth!.name,
+      `Disconnected ${PLATFORM_LABELS[account.platform]} account ${account.accountName}`,
+      'social_account',
+      account.id
+    );
+    res.json({ account: updated ? toPublicSocialAccount(updated) : null, disconnected: true, revokedRemotely });
   };
 
   app.patch('/api/v1/social/accounts/:id/toggle', requireAuth, requireBusinessAdmin, (req, res) => {
@@ -2475,6 +2901,16 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
           ? await listInstagramLoginMedia(token, limit, fetchFn)
           : await listInstagramMedia(account.providerAccountId, token, limit, fetchFn);
         return res.json({ platform: 'instagram', posts });
+      }
+      if (account.platform === 'youtube') {
+        const ytToken = await ensureFreshYouTubeToken(account);
+        const uploadsPlaylistId =
+          account.providerIdentifiers.uploadsPlaylistId ||
+          (account.providerAccountId.startsWith('UC') ? `UU${account.providerAccountId.slice(2)}` : '');
+        const ytRes = uploadsPlaylistId
+          ? await listYouTubeChannelVideos(ytToken, uploadsPlaylistId, limit, undefined, fetchFn)
+          : { videos: [] };
+        return res.json({ platform: 'youtube', posts: ytRes.videos });
       }
       if (isTikTokAdvertiserAccount(account)) {
         return res.status(400).json({
@@ -3169,6 +3605,12 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       if (linkOverride && !isValidPublicHttpsUrl(linkOverride)) {
         return { ok: false, error: `Invalid link override for ${account.accountName}.` };
       }
+      const ytTags = Array.isArray(overrideObj.youtubeTags)
+        ? overrideObj.youtubeTags
+            .map((t) => String(t || '').trim())
+            .filter(Boolean)
+            .slice(0, 30)
+        : undefined;
       targets.push({
         accountId: account.id,
         accountName: account.accountName,
@@ -3185,6 +3627,24 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         overrideObj.tiktokPrivacyLevel === 'MUTUAL_FOLLOW_FRIENDS' ||
         overrideObj.tiktokPrivacyLevel === 'SELF_ONLY'
           ? { tiktokPrivacyLevel: overrideObj.tiktokPrivacyLevel }
+          : {}),
+        ...(typeof overrideObj.youtubeTitle === 'string' && overrideObj.youtubeTitle.trim()
+          ? { youtubeTitle: overrideObj.youtubeTitle.trim().slice(0, 100) }
+          : {}),
+        ...(typeof overrideObj.youtubeDescription === 'string' && overrideObj.youtubeDescription.trim()
+          ? { youtubeDescription: overrideObj.youtubeDescription.trim().slice(0, 5000) }
+          : {}),
+        ...(ytTags && ytTags.length > 0 ? { youtubeTags: ytTags } : {}),
+        ...(typeof overrideObj.youtubeCategoryId === 'string' && overrideObj.youtubeCategoryId.trim()
+          ? { youtubeCategoryId: overrideObj.youtubeCategoryId.trim().slice(0, 16) }
+          : {}),
+        ...(overrideObj.youtubePrivacyStatus === 'public' ||
+        overrideObj.youtubePrivacyStatus === 'unlisted' ||
+        overrideObj.youtubePrivacyStatus === 'private'
+          ? { youtubePrivacyStatus: overrideObj.youtubePrivacyStatus }
+          : {}),
+        ...(typeof overrideObj.youtubeThumbnailUrl === 'string' && overrideObj.youtubeThumbnailUrl.trim()
+          ? { youtubeThumbnailUrl: overrideObj.youtubeThumbnailUrl.trim() }
           : {}),
         status: 'pending',
         attempts: 0,
@@ -3292,6 +3752,74 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         fetchFn
       );
       return { id: created.id };
+    }
+
+    if (account.platform === 'youtube') {
+      const videoItem = videos[0];
+      if (!videoItem) {
+        throw new Error('YouTube publishing requires a video attachment.');
+      }
+      const ytToken = await ensureFreshYouTubeToken(account);
+      const videoTitle = (target.youtubeTitle || item.youtubeTitle || text || videoItem.fileName || 'Untitled Video')
+        .trim()
+        .slice(0, 100);
+      const videoDesc = (target.youtubeDescription || item.youtubeDescription || text || '').trim().slice(0, 5000);
+      const tags = target.youtubeTags || item.youtubeTags;
+      const categoryId = target.youtubeCategoryId || item.youtubeCategoryId || '22';
+      const privacyStatus = target.youtubePrivacyStatus || item.youtubePrivacyStatus || 'private';
+      const publishAt =
+        item.scheduledFor && new Date(item.scheduledFor).getTime() > Date.now() + 60_000
+          ? item.scheduledFor
+          : undefined;
+      const resolvedVideoBytes = await resolveMediaBytesForUpload({
+        tenantId: item.tenantId,
+        mediaBaseDir: socialMediaStorage.baseDir,
+        storageKey: videoItem.storageKey,
+        url: videoItem.url,
+        mimeType: videoItem.mimeType,
+        maxBytes: 30 * 1024 * 1024,
+        isValidPublicUrl: isValidPublicHttpsUrl,
+        fetchFn,
+      });
+      const uploaded = await uploadYouTubeVideoResumable(
+        ytToken,
+        {
+          videoBuffer: resolvedVideoBytes.buffer,
+          mimeType: resolvedVideoBytes.mimeType,
+          title: videoTitle,
+          description: videoDesc,
+          tags,
+          categoryId,
+          privacyStatus,
+          publishAt,
+        },
+        undefined,
+        fetchFn
+      );
+      const thumbUrl = target.youtubeThumbnailUrl || item.youtubeThumbnailUrl;
+      if (thumbUrl) {
+        try {
+          const thumbBytes = await resolveMediaBytesForUpload({
+            tenantId: item.tenantId,
+            mediaBaseDir: socialMediaStorage.baseDir,
+            url: thumbUrl,
+            maxBytes: 2 * 1024 * 1024,
+            isValidPublicUrl: isValidPublicHttpsUrl,
+            fetchFn,
+          });
+          await setYouTubeVideoThumbnail(ytToken, uploaded.videoId, thumbBytes.buffer, thumbBytes.mimeType, fetchFn);
+        } catch (thumbErr) {
+          pushSyncLog({
+            tenantId: item.tenantId,
+            accountId: account.id,
+            platform: 'youtube',
+            action: 'youtube_thumbnail',
+            status: 'failed',
+            message: `Video ${uploaded.videoId} uploaded, but custom thumbnail failed: ${thumbErr instanceof Error ? thumbErr.message : 'Unknown error'}`,
+          });
+        }
+      }
+      return { id: uploaded.videoId, permalink: uploaded.permalink };
     }
 
     // TikTok Content Posting API v2
@@ -3511,7 +4039,10 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       : undefined;
     const rawPlatform = String(req.query.platform || '').trim();
     const platform =
-      rawPlatform === 'facebook' || rawPlatform === 'instagram' || rawPlatform === 'tiktok'
+      rawPlatform === 'facebook' ||
+      rawPlatform === 'instagram' ||
+      rawPlatform === 'tiktok' ||
+      rawPlatform === 'youtube'
         ? rawPlatform
         : undefined;
     const limit = Math.min(Math.max(Number(req.query.limit) || 150, 1), 400);
@@ -3536,6 +4067,12 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       timezone?: string;
       tiktokMode?: 'direct' | 'draft';
       tiktokPrivacyLevel?: 'PUBLIC_TO_EVERYONE' | 'MUTUAL_FOLLOW_FRIENDS' | 'SELF_ONLY';
+      youtubeTitle?: string;
+      youtubeDescription?: string;
+      youtubeTags?: string[];
+      youtubeCategoryId?: string;
+      youtubePrivacyStatus?: 'public' | 'unlisted' | 'private';
+      youtubeThumbnailUrl?: string;
     };
     const action = body.action || 'draft';
     if (action !== 'draft' && action !== 'schedule' && action !== 'publish_now') {
@@ -3567,6 +4104,12 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       scheduledFor = new Date(ts).toISOString();
     }
 
+    const ytTags = Array.isArray(body.youtubeTags)
+      ? body.youtubeTags
+          .map((t) => String(t || '').trim())
+          .filter(Boolean)
+          .slice(0, 30)
+      : undefined;
     const now = new Date().toISOString();
     const item: SocialContentItemRecord = {
       id: `scnt_${crypto.randomBytes(6).toString('hex')}`,
@@ -3583,6 +4126,24 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       body.tiktokPrivacyLevel === 'MUTUAL_FOLLOW_FRIENDS' ||
       body.tiktokPrivacyLevel === 'SELF_ONLY'
         ? { tiktokPrivacyLevel: body.tiktokPrivacyLevel }
+        : {}),
+      ...(typeof body.youtubeTitle === 'string' && body.youtubeTitle.trim()
+        ? { youtubeTitle: body.youtubeTitle.trim().slice(0, 100) }
+        : {}),
+      ...(typeof body.youtubeDescription === 'string' && body.youtubeDescription.trim()
+        ? { youtubeDescription: body.youtubeDescription.trim().slice(0, 5000) }
+        : {}),
+      ...(ytTags && ytTags.length > 0 ? { youtubeTags: ytTags } : {}),
+      ...(typeof body.youtubeCategoryId === 'string' && body.youtubeCategoryId.trim()
+        ? { youtubeCategoryId: body.youtubeCategoryId.trim().slice(0, 16) }
+        : {}),
+      ...(body.youtubePrivacyStatus === 'public' ||
+      body.youtubePrivacyStatus === 'unlisted' ||
+      body.youtubePrivacyStatus === 'private'
+        ? { youtubePrivacyStatus: body.youtubePrivacyStatus }
+        : {}),
+      ...(typeof body.youtubeThumbnailUrl === 'string' && body.youtubeThumbnailUrl.trim()
+        ? { youtubeThumbnailUrl: body.youtubeThumbnailUrl.trim() }
         : {}),
       createdBy: auth.name,
       createdAt: now,
@@ -3791,6 +4352,63 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       return res.status(400).json({ error: 'Account is not connected.' });
     }
     try {
+      if (account.platform === 'youtube') {
+        const ytToken = await ensureFreshYouTubeToken(account);
+        const channels = await listYouTubeChannels(ytToken, fetchFn);
+        const ch = channels.find((c) => c.channelId === account.providerAccountId) || channels[0];
+        const baseMetrics: Array<{ name: string; title: string; period: string; value: number | null }> = [
+          { name: 'subscriber_count', title: 'Subscribers', period: 'lifetime', value: ch?.subscriberCount ?? null },
+          { name: 'view_count', title: 'Total Channel Views', period: 'lifetime', value: ch?.viewCount ?? null },
+          { name: 'video_count', title: 'Uploaded Videos', period: 'lifetime', value: ch?.videoCount ?? null },
+        ];
+        const hasAnalyticsScope =
+          hasGrantedScope(account, 'https://www.googleapis.com/auth/yt-analytics.readonly') ||
+          (account.scope || '').includes('yt-analytics.readonly');
+        if (!hasAnalyticsScope) {
+          return res.json({
+            platform: 'youtube',
+            metrics: baseMetrics,
+            note: 'Showing YouTube channel lifetime totals. Grant optional scope "yt-analytics.readonly" to include 28-day watch time and subscriber deltas.',
+          });
+        }
+        try {
+          const endDate = new Date().toISOString().slice(0, 10);
+          const startDate = new Date(Date.now() - 28 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+          const report = await getYouTubeAnalyticsReport(ytToken, { startDate, endDate }, fetchFn);
+          const findMetric = (n: string) => report.metrics.find((m) => m.name === n)?.value ?? null;
+          return res.json({
+            platform: 'youtube',
+            metrics: [
+              ...baseMetrics,
+              { name: 'views_28d', title: 'Views (28d)', period: '28d', value: findMetric('views') },
+              {
+                name: 'estimated_minutes_watched_28d',
+                title: 'Watch Minutes (28d)',
+                period: '28d',
+                value: findMetric('estimatedMinutesWatched'),
+              },
+              { name: 'likes_28d', title: 'Likes (28d)', period: '28d', value: findMetric('likes') },
+              { name: 'comments_28d', title: 'Comments (28d)', period: '28d', value: findMetric('comments') },
+              {
+                name: 'subscribers_gained_28d',
+                title: 'Subscribers Gained (28d)',
+                period: '28d',
+                value: findMetric('subscribersGained'),
+              },
+            ],
+            note: `Includes YouTube Analytics API v2 metrics (${startDate} to ${endDate}).`,
+          });
+        } catch (analyticsErr) {
+          return res.json({
+            platform: 'youtube',
+            metrics: baseMetrics,
+            note: isYouTubeScopeError(analyticsErr)
+              ? 'YouTube Analytics API scope was not authorized for this channel; displaying Data API lifetime channel totals.'
+              : `YouTube Analytics API unavailable (${analyticsErr instanceof Error ? analyticsErr.message : 'error'}); displaying lifetime channel totals.`,
+          });
+        }
+      }
+
       const token = decryptSocialToken(account.accessTokenEnc);
       if (account.platform === 'tiktok') {
         if (isTikTokAdvertiserAccount(account)) {
@@ -3922,6 +4540,19 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       return res.status(400).json({ error: 'objectId query parameter (post or media id) is required.' });
     }
     try {
+      if (account.platform === 'youtube') {
+        const ytToken = await ensureFreshYouTubeToken(account);
+        const result = await listYouTubeCommentThreads(ytToken, objectId, { maxResults: 25 }, fetchFn);
+        const comments = result.comments.map((t) => ({
+          id: t.id,
+          fromName: t.authorDisplayName,
+          fromId: t.authorChannelId,
+          text: t.text,
+          createdTime: t.publishedAt,
+          likeCount: t.likeCount,
+        }));
+        return res.json({ platform: 'youtube', comments, nextPageToken: result.nextPageToken });
+      }
       const token = decryptSocialToken(account.accessTokenEnc);
       const comments = isInstagramLoginAccount(account)
         ? await listInstagramLoginComments(objectId, token, 25, fetchFn)
@@ -3965,6 +4596,11 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     const message = String((req.body || {}).message || '').trim();
     if (!message) return res.status(400).json({ error: 'Reply message is required.' });
     try {
+      if (account.platform === 'youtube') {
+        const ytToken = await ensureFreshYouTubeToken(account);
+        const created = await replyToYouTubeComment(ytToken, String(req.params.commentId), message, fetchFn);
+        return res.status(201).json({ replied: true, id: created.id });
+      }
       const token = decryptSocialToken(account.accessTokenEnc);
       const created = isInstagramLoginAccount(account)
         ? await replyToInstagramLoginComment(String(req.params.commentId), token, message, fetchFn)
@@ -3987,6 +4623,624 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         error: err instanceof Error ? err.message : 'Failed to reply to comment.',
       });
     }
+  });
+
+  // ==================== YOUTUBE RESUMABLE UPLOADS, CATEGORIES & PROCESSING ====================
+
+  app.get('/api/v1/social/accounts/:id/youtube/categories', requireAuth, requireSettingsView, async (req, res) => {
+    const account = resolveOwnedAccount(req, res);
+    if (!account) return;
+    if (account.platform !== 'youtube') {
+      return res.status(400).json({ error: 'Video categories are only available for YouTube channels.' });
+    }
+    if (!account.accessTokenEnc || account.status === 'disconnected') {
+      return res.status(400).json({ error: 'YouTube channel is disconnected.' });
+    }
+    try {
+      const ytToken = await ensureFreshYouTubeToken(account);
+      const regionCode = String(req.query.regionCode || 'US')
+        .trim()
+        .toUpperCase()
+        .slice(0, 4);
+      const categories = await listYouTubeVideoCategories(ytToken, regionCode || 'US', fetchFn);
+      return res.json({ categories });
+    } catch (err) {
+      return res.status(mapProviderErrorStatus(err)).json({
+        error: err instanceof Error ? err.message : 'Failed to fetch YouTube video categories.',
+      });
+    }
+  });
+
+  app.get('/api/v1/social/accounts/:id/youtube/uploads', requireAuth, requireSettingsView, (req, res) => {
+    const account = resolveOwnedAccount(req, res);
+    if (!account) return;
+    if (account.platform !== 'youtube') {
+      return res.status(400).json({ error: 'Upload history is only available for YouTube channels.' });
+    }
+    const jobs = listYouTubeUploadJobs(req.auth!.tenantId, account.id, 50);
+    return res.json({ jobs });
+  });
+
+  app.get('/api/v1/social/youtube/uploads/:jobId', requireAuth, requireSettingsView, async (req, res) => {
+    const job = findYouTubeUploadJobById(String(req.params.jobId || ''));
+    if (!job || job.tenantId !== req.auth!.tenantId) {
+      return res.status(404).json({ error: 'YouTube upload job not found.' });
+    }
+    // If uploaded and still processing on YouTube, poll live processing status
+    if (job.videoId && (job.status === 'processing' || job.processingStatus === 'processing')) {
+      const account = findSocialAccountById(job.accountId);
+      if (account && account.tenantId === req.auth!.tenantId && account.accessTokenEnc && account.status === 'connected') {
+        try {
+          const ytToken = await ensureFreshYouTubeToken(account);
+          const proc = await getYouTubeVideoProcessingStatus(ytToken, job.videoId, fetchFn);
+          if (proc) {
+            job.uploadStatus = proc.uploadStatus;
+            job.processingStatus = proc.processingStatus;
+            job.processingFailureReason = proc.failureReason || proc.rejectionReason;
+            if (proc.processingStatus === 'succeeded' || proc.uploadStatus === 'processed') {
+              job.status = job.publishAt && new Date(job.publishAt).getTime() > Date.now() ? 'scheduled' : 'completed';
+            } else if (
+              proc.processingStatus === 'failed' ||
+              proc.processingStatus === 'terminated' ||
+              proc.uploadStatus === 'failed' ||
+              proc.uploadStatus === 'rejected'
+            ) {
+              job.status = 'failed';
+              job.error = job.processingFailureReason || 'YouTube processing failed.';
+            }
+            job.updatedAt = new Date().toISOString();
+            saveYouTubeUploadJob(job);
+          }
+        } catch {
+          // Keep last known job status if status poll transiently fails
+        }
+      }
+    }
+    return res.json({ job });
+  });
+
+  app.post(
+    '/api/v1/social/accounts/:id/youtube/upload',
+    express.json({ limit: '45mb' }),
+    requireAuth,
+    requireSocialOperations,
+    async (req, res) => {
+      const account = resolveOwnedAccount(req, res);
+      if (!account) return;
+      if (account.platform !== 'youtube') {
+        return res.status(400).json({ error: 'Direct resumable video upload is only available for YouTube channels.' });
+      }
+      if (!account.accessTokenEnc || account.status === 'disconnected') {
+        return res.status(400).json({ error: 'YouTube channel is disconnected. Reconnect via Google OAuth.' });
+      }
+      if (account.enabled === false) {
+        return res.status(400).json({ error: 'YouTube channel is disabled in Social Media Settings.' });
+      }
+      const body = (req.body || {}) as {
+        title?: string;
+        description?: string;
+        tags?: string[];
+        categoryId?: string;
+        privacyStatus?: 'public' | 'unlisted' | 'private';
+        publishAt?: string;
+        videoBase64?: string;
+        videoUrl?: string;
+        storageKey?: string;
+        mimeType?: string;
+        fileName?: string;
+        thumbnailBase64?: string;
+        thumbnailUrl?: string;
+        thumbnailMimeType?: string;
+      };
+
+      const title = String(body.title || '').trim().slice(0, 100);
+      if (!title) {
+        return res.status(400).json({ error: 'Video title is required for YouTube upload.' });
+      }
+      const description = String(body.description || '').trim().slice(0, 5000);
+      const tags = Array.isArray(body.tags)
+        ? body.tags
+            .map((t) => String(t || '').trim())
+            .filter(Boolean)
+            .slice(0, 30)
+        : [];
+      const categoryId = String(body.categoryId || '22').trim().slice(0, 16) || '22';
+      let privacyStatus: 'public' | 'unlisted' | 'private' =
+        body.privacyStatus === 'public' || body.privacyStatus === 'unlisted' || body.privacyStatus === 'private'
+          ? body.privacyStatus
+          : 'private';
+
+      let publishAt: string | undefined;
+      if (body.publishAt && String(body.publishAt).trim()) {
+        const ts = new Date(String(body.publishAt)).getTime();
+        if (!Number.isFinite(ts) || ts <= Date.now() + 60_000) {
+          return res.status(400).json({ error: 'Scheduled publishAt timestamp must be at least 1 minute in the future.' });
+        }
+        publishAt = new Date(ts).toISOString();
+        privacyStatus = 'private'; // Enforced by YouTube Data API v3
+      }
+
+      let videoBytes: { buffer: Buffer; mimeType: string };
+      try {
+        videoBytes = await resolveMediaBytesForUpload({
+          tenantId: account.tenantId,
+          mediaBaseDir: socialMediaStorage.baseDir,
+          storageKey: body.storageKey,
+          url: body.videoUrl,
+          dataBase64: body.videoBase64,
+          mimeType: body.mimeType,
+          maxBytes: 30 * 1024 * 1024,
+          isValidPublicUrl: isValidPublicHttpsUrl,
+          fetchFn,
+        });
+      } catch (err) {
+        return res.status(400).json({
+          error: err instanceof Error ? err.message : 'Invalid video source for YouTube upload.',
+        });
+      }
+
+      const chunkSizeBytes =
+        typeof (body as { chunkSizeBytes?: unknown }).chunkSizeBytes === 'number'
+          ? Math.min(Math.max(Number((body as { chunkSizeBytes?: number }).chunkSizeBytes), 256 * 1024), 16 * 1024 * 1024)
+          : undefined;
+      const now = new Date().toISOString();
+      const job: YouTubeUploadJobRecord = {
+        id: `ytjob_${crypto.randomBytes(6).toString('hex')}`,
+        tenantId: account.tenantId,
+        accountId: account.id,
+        accountName: account.accountName,
+        title,
+        description,
+        tags,
+        categoryId,
+        privacyStatus,
+        ...(publishAt ? { publishAt } : {}),
+        status: 'uploading',
+        bytesUploaded: 0,
+        totalBytes: videoBytes.buffer.length,
+        progressPercent: 0,
+        retries: 0,
+        createdBy: req.auth!.name,
+        createdAt: now,
+        updatedAt: now,
+      };
+      saveYouTubeUploadJob(job);
+
+      try {
+        const ytToken = await ensureFreshYouTubeToken(account);
+        const uploaded = await uploadYouTubeVideoResumable(
+          ytToken,
+          {
+            videoBuffer: videoBytes.buffer,
+            mimeType: videoBytes.mimeType,
+            title,
+            description,
+            tags,
+            categoryId,
+            privacyStatus,
+            publishAt,
+            ...(chunkSizeBytes ? { chunkSizeBytes } : {}),
+          },
+          ({ bytesUploaded, totalBytes, percent, retries }) => {
+            job.bytesUploaded = bytesUploaded;
+            job.totalBytes = totalBytes;
+            job.progressPercent = percent;
+            job.retries = retries;
+            job.updatedAt = new Date().toISOString();
+            saveYouTubeUploadJob(job);
+          },
+          fetchFn
+        );
+
+        job.videoId = uploaded.videoId;
+        job.permalink = uploaded.permalink;
+        job.bytesUploaded = videoBytes.buffer.length;
+        job.progressPercent = 100;
+        job.uploadStatus = uploaded.uploadStatus;
+        job.status = publishAt ? 'scheduled' : uploaded.uploadStatus === 'processed' ? 'completed' : 'processing';
+        job.processingStatus = uploaded.uploadStatus === 'processed' ? 'succeeded' : 'processing';
+
+        let thumbnailWarning: string | undefined;
+        if (body.thumbnailBase64 || body.thumbnailUrl) {
+          try {
+            const thumb = await resolveMediaBytesForUpload({
+              tenantId: account.tenantId,
+              mediaBaseDir: socialMediaStorage.baseDir,
+              url: body.thumbnailUrl,
+              dataBase64: body.thumbnailBase64,
+              mimeType: body.thumbnailMimeType || 'image/jpeg',
+              maxBytes: 2 * 1024 * 1024,
+              isValidPublicUrl: isValidPublicHttpsUrl,
+              fetchFn,
+            });
+            const thumbRes = await setYouTubeVideoThumbnail(
+              ytToken,
+              uploaded.videoId,
+              thumb.buffer,
+              thumb.mimeType,
+              fetchFn
+            );
+            job.thumbnailUrl = thumbRes.thumbnailUrl;
+          } catch (thumbErr) {
+            thumbnailWarning =
+              thumbErr instanceof Error
+                ? thumbErr.message
+                : 'Custom thumbnail upload failed (channel may require YouTube verification for custom thumbnails).';
+          }
+        }
+
+        job.updatedAt = new Date().toISOString();
+        saveYouTubeUploadJob(job);
+
+        pushSyncLog({
+          tenantId: account.tenantId,
+          accountId: account.id,
+          platform: 'youtube',
+          action: publishAt ? 'youtube_schedule_video' : 'youtube_upload_video',
+          status: 'ok',
+          message: `Uploaded YouTube video "${title}" (${uploaded.videoId})${publishAt ? ` scheduled for ${publishAt}` : ''}.`,
+        });
+        recordPublishedPost({
+          tenantId: account.tenantId,
+          accountId: account.id,
+          accountName: account.accountName,
+          platform: 'youtube',
+          accountType: account.accountType,
+          mediaType: 'video',
+          caption: title,
+          mediaUrl: body.videoUrl,
+          externalPostId: uploaded.videoId,
+          permalink: uploaded.permalink,
+          status: 'published',
+          publishedBy: req.auth!.name,
+        });
+        try {
+          publishEvent(
+            storeGetter(),
+            {
+              eventName: 'youtube.video_published',
+              tenantId: account.tenantId,
+              idempotencyKey: `yt_vid:${uploaded.videoId}`,
+              source: 'crm',
+              origin: 'employee',
+              payload: {
+                accountId: account.id,
+                videoId: uploaded.videoId,
+                title,
+                privacyStatus,
+                permalink: uploaded.permalink,
+              },
+            },
+            { saveStore: storeSaver }
+          );
+        } catch {
+          // non-fatal
+        }
+        return res.status(201).json({
+          job,
+          ...(thumbnailWarning ? { thumbnailWarning } : {}),
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'YouTube resumable upload failed.';
+        if (isTokenExpiredError(err)) {
+          setSocialAccountStatus(account.id, 'needs_reauth', msg);
+        }
+        job.status = 'failed';
+        job.error = msg;
+        job.updatedAt = new Date().toISOString();
+        saveYouTubeUploadJob(job);
+        pushSyncLog({
+          tenantId: account.tenantId,
+          accountId: account.id,
+          platform: 'youtube',
+          action: 'youtube_upload_video',
+          status: 'failed',
+          message: msg,
+        });
+        recordPublishedPost({
+          tenantId: account.tenantId,
+          accountId: account.id,
+          accountName: account.accountName,
+          platform: 'youtube',
+          accountType: account.accountType,
+          mediaType: 'video',
+          caption: title,
+          status: 'failed',
+          error: msg,
+          publishedBy: req.auth!.name,
+        });
+        try {
+          publishEvent(
+            storeGetter(),
+            {
+              eventName: 'youtube.video_upload_failed',
+              tenantId: account.tenantId,
+              idempotencyKey: `yt_fail:${job.id}`,
+              source: 'crm',
+              origin: 'system',
+              payload: { accountId: account.id, jobId: job.id, error: msg },
+            },
+            { saveStore: storeSaver }
+          );
+        } catch {
+          // non-fatal
+        }
+        return res.status(mapProviderErrorStatus(err)).json({ error: msg, job });
+      }
+    }
+  );
+
+  // ==================== UNIFIED SOCIAL WALL & UNIFIED COMMENTS ====================
+
+  app.get('/api/v1/social/wall', requireAuth, requireSettingsView, async (req, res) => {
+    const rawPlatform = String(req.query.platform || '').trim().toLowerCase();
+    const platform = isSocialPlatform(rawPlatform) ? rawPlatform : undefined;
+    const accountId = String(req.query.accountId || '').trim() || undefined;
+    const rawStatus = String(req.query.status || '').trim().toLowerCase();
+    const status: SocialWallPostStatus | undefined =
+      rawStatus === 'published' || rawStatus === 'scheduled' || rawStatus === 'failed' || rawStatus === 'processing'
+        ? rawStatus
+        : undefined;
+    const from = String(req.query.from || '').trim() || undefined;
+    const to = String(req.query.to || '').trim() || undefined;
+    const q = String(req.query.q || '').trim() || undefined;
+    const limit = Math.min(Math.max(Number(req.query.limit) || 20, 1), 60);
+    const offset = Math.max(Number(req.query.offset) || 0, 0);
+
+    try {
+      const feed = await fetchSocialWallFeed(
+        {
+          tenantId: req.auth!.tenantId,
+          platform,
+          accountId,
+          status,
+          from,
+          to,
+          q,
+          limit,
+          offset,
+        },
+        {
+          ensureFreshTikTokToken,
+          ensureFreshYouTubeToken,
+          fetchFn,
+        }
+      );
+      return res.json(feed);
+    } catch (err) {
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to load Social Wall feed.',
+      });
+    }
+  });
+
+  app.get('/api/v1/social/wall/comments', requireAuth, requireSettingsView, async (req, res) => {
+    const accountId = String(req.query.accountId || '').trim();
+    const postId = String(req.query.postId || '').trim();
+    const pageToken = String(req.query.pageToken || '').trim() || undefined;
+    const moderationStatus =
+      String(req.query.moderationStatus || '').trim() === 'heldForReview' ? 'heldForReview' : 'published';
+    const limit = Math.min(Math.max(Number(req.query.limit) || 20, 1), 50);
+
+    if (!accountId || !postId) {
+      return res.status(400).json({ error: 'accountId and postId query parameters are required.' });
+    }
+    const account = findSocialAccountById(accountId);
+    if (!account || account.tenantId !== req.auth!.tenantId) {
+      return res.status(404).json({ error: 'Social account not found.' });
+    }
+
+    try {
+      const result = await fetchUnifiedCommentsForPost(
+        { account, postId, pageToken, limit, moderationStatus },
+        { ensureFreshYouTubeToken, fetchFn }
+      );
+      return res.json(result);
+    } catch (err) {
+      if (isTokenExpiredError(err)) {
+        setSocialAccountStatus(account.id, 'needs_reauth', err instanceof Error ? err.message : 'Token expired');
+      }
+      if (isMetaPermissionError(err) || isYouTubeScopeError(err)) {
+        return res.status(403).json({
+          error: err instanceof Error ? err.message : 'Missing required permission to read comments.',
+          permissionRequired: true,
+          capabilities: buildCommentCapabilities(account.platform, account),
+        });
+      }
+      return res.status(mapProviderErrorStatus(err)).json({
+        error: err instanceof Error ? err.message : 'Failed to load comments.',
+        capabilities: buildCommentCapabilities(account.platform, account),
+      });
+    }
+  });
+
+  app.post('/api/v1/social/wall/comments/reply', requireAuth, requireSocialOperations, async (req, res) => {
+    const { accountId, postId, commentId, text } = (req.body || {}) as {
+      accountId?: string;
+      postId?: string;
+      commentId?: string;
+      text?: string;
+    };
+    const cleanText = String(text || '').trim();
+    if (!accountId || !commentId || !cleanText) {
+      return res.status(400).json({ error: 'accountId, commentId, and text are required.' });
+    }
+    const account = findSocialAccountById(String(accountId));
+    if (!account || account.tenantId !== req.auth!.tenantId) {
+      return res.status(404).json({ error: 'Social account not found.' });
+    }
+    const capabilities = buildCommentCapabilities(account.platform, account);
+    if (!capabilities.reply.supported) {
+      return res.status(400).json({
+        error: capabilities.reply.reason || 'Replying to comments is not supported on this channel.',
+        supported: false,
+      });
+    }
+    if (!account.accessTokenEnc || account.status === 'disconnected') {
+      return res.status(400).json({ error: 'Account is disconnected.' });
+    }
+
+    try {
+      if (account.platform === 'youtube') {
+        const ytToken = await ensureFreshYouTubeToken(account);
+        const created = await replyToYouTubeComment(ytToken, String(commentId), cleanText, fetchFn);
+        pushSyncLog({
+          tenantId: account.tenantId,
+          accountId: account.id,
+          platform: 'youtube',
+          action: 'comment_reply',
+          status: 'ok',
+          message: `Replied to YouTube comment ${commentId}.`,
+        });
+        try {
+          publishEvent(
+            storeGetter(),
+            {
+              eventName: 'youtube.comment_replied',
+              tenantId: account.tenantId,
+              idempotencyKey: `yt_reply:${created.id}`,
+              source: 'crm',
+              origin: 'employee',
+              payload: { accountId: account.id, videoId: postId || '', commentId: created.id },
+            },
+            { saveStore: storeSaver }
+          );
+        } catch {
+          // non-fatal
+        }
+        return res.status(201).json({ replied: true, id: created.id });
+      }
+      if (account.platform !== 'facebook' && account.platform !== 'instagram') {
+        return res.status(400).json({ error: 'Comment reply is not supported for this platform.', supported: false });
+      }
+      const token = decryptSocialToken(account.accessTokenEnc);
+      const created = isInstagramLoginAccount(account)
+        ? await replyToInstagramLoginComment(String(commentId), token, cleanText, fetchFn)
+        : await replyToMetaComment(String(commentId), token, account.platform, cleanText, fetchFn);
+      return res.status(201).json({ replied: true, id: created.id });
+    } catch (err) {
+      if (isTokenExpiredError(err)) {
+        setSocialAccountStatus(account.id, 'needs_reauth', err instanceof Error ? err.message : 'Token expired');
+      }
+      return res.status(mapProviderErrorStatus(err)).json({
+        error: err instanceof Error ? err.message : 'Failed to send comment reply.',
+      });
+    }
+  });
+
+  app.post('/api/v1/social/wall/comments/create', requireAuth, requireSocialOperations, async (req, res) => {
+    const { accountId, postId, text } = (req.body || {}) as {
+      accountId?: string;
+      postId?: string;
+      text?: string;
+    };
+    const cleanText = String(text || '').trim();
+    if (!accountId || !postId || !cleanText) {
+      return res.status(400).json({ error: 'accountId, postId, and text are required.' });
+    }
+    const account = findSocialAccountById(String(accountId));
+    if (!account || account.tenantId !== req.auth!.tenantId) {
+      return res.status(404).json({ error: 'Social account not found.' });
+    }
+    const capabilities = buildCommentCapabilities(account.platform, account);
+    if (!capabilities.createTopLevel.supported) {
+      return res.status(400).json({
+        error: capabilities.createTopLevel.reason || 'Posting top-level comments is not supported on this channel.',
+        supported: false,
+      });
+    }
+    if (!account.accessTokenEnc || account.status === 'disconnected') {
+      return res.status(400).json({ error: 'Account is disconnected.' });
+    }
+
+    try {
+      if (account.platform === 'youtube') {
+        const ytToken = await ensureFreshYouTubeToken(account);
+        const created = await createYouTubeTopLevelComment(ytToken, String(postId), cleanText, fetchFn);
+        return res.status(201).json({ created: true, id: created.id });
+      }
+      if (account.platform === 'facebook') {
+        const token = decryptSocialToken(account.accessTokenEnc);
+        const created = await createFacebookTopLevelComment(String(postId), token, cleanText, fetchFn);
+        return res.status(201).json({ created: true, id: created.id });
+      }
+      return res.status(400).json({
+        error: 'Creating top-level comments is not supported on this platform.',
+        supported: false,
+      });
+    } catch (err) {
+      if (isTokenExpiredError(err)) {
+        setSocialAccountStatus(account.id, 'needs_reauth', err instanceof Error ? err.message : 'Token expired');
+      }
+      return res.status(mapProviderErrorStatus(err)).json({
+        error: err instanceof Error ? err.message : 'Failed to create comment.',
+      });
+    }
+  });
+
+  app.post('/api/v1/social/wall/comments/:commentId/moderate', requireAuth, requireSocialOperations, async (req, res) => {
+    const commentId = String(req.params.commentId || '').trim();
+    const { accountId, action, banAuthor } = (req.body || {}) as {
+      accountId?: string;
+      action?: 'approve' | 'reject' | 'like';
+      banAuthor?: boolean;
+    };
+    if (!accountId || !commentId || !action) {
+      return res.status(400).json({ error: 'accountId, commentId, and action (approve, reject, or like) are required.' });
+    }
+    const account = findSocialAccountById(String(accountId));
+    if (!account || account.tenantId !== req.auth!.tenantId) {
+      return res.status(404).json({ error: 'Social account not found.' });
+    }
+    if (!account.accessTokenEnc || account.status === 'disconnected') {
+      return res.status(400).json({ error: 'Account is disconnected.' });
+    }
+
+    const capabilities = buildCommentCapabilities(account.platform, account);
+
+    if (action === 'like') {
+      // Strictly reject unsupported comment liking on YouTube, Instagram, and TikTok
+      if (!capabilities.like.supported || account.platform !== 'facebook') {
+        return res.status(400).json({
+          error:
+            capabilities.like.reason ||
+            `Liking comments is not supported by the official ${PLATFORM_LABELS[account.platform]} API.`,
+          supported: false,
+        });
+      }
+      try {
+        const token = decryptSocialToken(account.accessTokenEnc);
+        await likeFacebookComment(commentId, token, fetchFn);
+        return res.json({ ok: true, action: 'like', commentId });
+      } catch (err) {
+        return res.status(mapProviderErrorStatus(err)).json({
+          error: err instanceof Error ? err.message : 'Failed to like Facebook comment.',
+        });
+      }
+    }
+
+    if (action === 'approve' || action === 'reject') {
+      if (account.platform !== 'youtube' || !capabilities.moderate.supported) {
+        return res.status(400).json({
+          error:
+            capabilities.moderate.reason ||
+            'Comment moderation actions require an authorized YouTube channel with youtube.force-ssl scope.',
+          supported: false,
+        });
+      }
+      try {
+        const ytToken = await ensureFreshYouTubeToken(account);
+        const modStatus = action === 'approve' ? 'published' : 'rejected';
+        await setYouTubeCommentModerationStatus(ytToken, commentId, modStatus, fetchFn);
+        return res.json({ ok: true, action, moderationStatus: modStatus, commentId });
+      } catch (err) {
+        return res.status(mapProviderErrorStatus(err)).json({
+          error: err instanceof Error ? err.message : 'Failed to update YouTube comment moderation status.',
+        });
+      }
+    }
+
+    return res.status(400).json({ error: 'Invalid action. Use approve, reject, or like.' });
   });
 
   // ==================== INBOX CONVERSATION INGESTION & GRAPH SYNC ====================
@@ -4475,7 +5729,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     options?: { limit?: number }
   ): Promise<{ conversationsSynced: number; messagesSynced: number }> {
     if (
-      account.platform === 'tiktok' ||
+      (account.platform !== 'facebook' && account.platform !== 'instagram') ||
       account.enabled === false ||
       account.status !== 'connected' ||
       !account.accessTokenEnc

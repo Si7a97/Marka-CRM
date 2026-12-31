@@ -982,7 +982,7 @@ export interface WorkflowActionDefinitionPublic {
 
 export interface WorkflowConnectedAccountSummary {
   id: string;
-  platform: 'whatsapp' | 'facebook' | 'instagram' | 'tiktok';
+  platform: 'whatsapp' | 'facebook' | 'instagram' | 'tiktok' | 'youtube';
   accountName: string;
   username?: string;
   accountType: string;
@@ -1336,6 +1336,7 @@ export type SupportedChannel =
   | 'facebook'
   | 'facebook_messenger'
   | 'instagram'
+  | 'youtube'
   | 'crm'
   | 'email'
   | 'google'
@@ -1509,9 +1510,9 @@ export interface EventDispatchResult {
   }>;
 }
 
-// ==================== SOCIAL MEDIA INTEGRATION (FACEBOOK / INSTAGRAM / TIKTOK) ====================
+// ==================== SOCIAL MEDIA INTEGRATION (FACEBOOK / INSTAGRAM / TIKTOK / YOUTUBE) ====================
 
-export type SocialPlatform = 'facebook' | 'instagram' | 'tiktok';
+export type SocialPlatform = 'facebook' | 'instagram' | 'tiktok' | 'youtube';
 
 export type CommunicationPlatform = 'whatsapp' | SocialPlatform | 'email';
 
@@ -1708,6 +1709,13 @@ export interface SocialPublishTarget {
   tiktokMode?: 'direct' | 'draft';
   /** Optional TikTok privacy level override. */
   tiktokPrivacyLevel?: 'PUBLIC_TO_EVERYONE' | 'MUTUAL_FOLLOW_FRIENDS' | 'SELF_ONLY';
+  /** Optional YouTube publishing metadata. */
+  youtubeTitle?: string;
+  youtubeDescription?: string;
+  youtubeTags?: string[];
+  youtubeCategoryId?: string;
+  youtubePrivacyStatus?: 'public' | 'unlisted' | 'private';
+  youtubeThumbnailUrl?: string;
   status: SocialTargetStatus;
   externalPostId?: string;
   permalink?: string;
@@ -1731,11 +1739,153 @@ export interface SocialContentItemRecord {
   timezone?: string;
   tiktokMode?: 'direct' | 'draft';
   tiktokPrivacyLevel?: 'PUBLIC_TO_EVERYONE' | 'MUTUAL_FOLLOW_FRIENDS' | 'SELF_ONLY';
+  youtubeTitle?: string;
+  youtubeDescription?: string;
+  youtubeTags?: string[];
+  youtubeCategoryId?: string;
+  youtubePrivacyStatus?: 'public' | 'unlisted' | 'private';
+  youtubeThumbnailUrl?: string;
   createdBy: string;
   createdAt: string;
   updatedAt: string;
   lastRunAt?: string;
   completedAt?: string;
+}
+
+export type SocialCommentModerationStatus = 'published' | 'heldForReview' | 'likelySpam' | 'rejected' | 'hidden';
+
+export interface SocialCommentActionCapability {
+  supported: boolean;
+  reason?: string;
+  requiredScope?: string;
+}
+
+export interface SocialCommentCapabilities {
+  list: SocialCommentActionCapability;
+  reply: SocialCommentActionCapability;
+  createTopLevel: SocialCommentActionCapability;
+  moderate: SocialCommentActionCapability;
+  like: SocialCommentActionCapability;
+}
+
+export interface UnifiedSocialCommentAuthor {
+  id?: string;
+  name: string;
+  username?: string;
+  avatarUrl?: string;
+  profileUrl?: string;
+  isBusinessAccount?: boolean;
+}
+
+export interface UnifiedSocialCommentActions {
+  canReply: boolean;
+  canLike: boolean;
+  likeUnsupportedReason?: string;
+  canModerate: boolean;
+}
+
+export interface UnifiedSocialComment {
+  id: string;
+  tenantId: string;
+  platform: SocialPlatform;
+  accountId: string;
+  nativePostId: string;
+  nativeCommentId: string;
+  parentCommentId?: string;
+  author: UnifiedSocialCommentAuthor;
+  text: string;
+  timestamp: string;
+  updatedAt?: string;
+  likeCount?: number;
+  replyCount?: number;
+  isBusinessAccount: boolean;
+  moderationStatus?: SocialCommentModerationStatus;
+  replyCapability: SocialCommentActionCapability;
+  actions: UnifiedSocialCommentActions;
+  replies?: UnifiedSocialComment[];
+  nativeMetadata?: Record<string, string | number | boolean | null>;
+  syncedAt?: string;
+}
+
+export type SocialWallPostStatus = 'published' | 'scheduled' | 'failed' | 'processing';
+
+export interface SocialWallPostMetrics {
+  likes?: number;
+  comments?: number;
+  views?: number;
+  shares?: number;
+}
+
+export interface SocialWallPost {
+  id: string;
+  tenantId: string;
+  platform: SocialPlatform;
+  accountId: string;
+  accountName: string;
+  accountUsername?: string;
+  accountAvatarUrl?: string;
+  accountType?: string;
+  nativePostId: string;
+  contentItemId?: string;
+  title?: string;
+  caption: string;
+  mediaType: 'text' | 'link' | 'image' | 'video' | 'carousel';
+  mediaUrl?: string;
+  thumbnailUrl?: string;
+  permalink?: string;
+  publishedAt: string;
+  scheduledFor?: string;
+  status: SocialWallPostStatus;
+  privacyStatus?: string;
+  processingStatus?: string;
+  error?: string;
+  metrics: SocialWallPostMetrics;
+  commentCount?: number;
+  commentsSupported?: boolean;
+  commentsUnavailableReason?: string;
+  commentCapabilities: SocialCommentCapabilities;
+  tags?: string[];
+  categoryId?: string;
+  source?: 'live' | 'crm_record';
+}
+
+export type YouTubeUploadJobStatus =
+  | 'initializing'
+  | 'uploading'
+  | 'setting_thumbnail'
+  | 'processing'
+  | 'completed'
+  | 'scheduled'
+  | 'failed';
+
+export interface YouTubeUploadJobRecord {
+  id: string;
+  tenantId: string;
+  accountId: string;
+  accountName?: string;
+  title: string;
+  description: string;
+  tags: string[];
+  categoryId: string;
+  privacyStatus: 'public' | 'unlisted' | 'private';
+  publishAt?: string;
+  status: YouTubeUploadJobStatus;
+  bytesUploaded: number;
+  totalBytes: number;
+  progressPercent: number;
+  retries?: number;
+  videoId?: string;
+  permalink?: string;
+  thumbnailUrl?: string;
+  thumbnailApplied?: boolean;
+  thumbnailWarning?: string;
+  processingStatus?: string;
+  processingFailureReason?: string;
+  uploadStatus?: string;
+  error?: string;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 // ==================== REBUILT GHL-STYLE AI ENGINE ====================

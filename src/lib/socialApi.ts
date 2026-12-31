@@ -7,6 +7,7 @@ import type {
   Message,
   MessageSourceMetadata,
   SocialAccountPublic,
+  SocialCommentCapabilities,
   SocialContentItemRecord,
   SocialContentStatus,
   SocialMediaAttachment,
@@ -16,7 +17,11 @@ import type {
   SocialPlatformCapabilities,
   SocialPublishedPostRecord,
   SocialSyncLogRecord,
+  SocialWallPost,
+  SocialWallPostStatus,
   SocialWebhookEventRecord,
+  UnifiedSocialComment,
+  YouTubeUploadJobRecord,
 } from '../types.ts';
 
 export type SocialOAuthFlow =
@@ -291,11 +296,23 @@ export const socialApi = {
       linkOverride?: string;
       tiktokMode?: 'direct' | 'draft';
       tiktokPrivacyLevel?: 'PUBLIC_TO_EVERYONE' | 'MUTUAL_FOLLOW_FRIENDS' | 'SELF_ONLY';
+      youtubeTitle?: string;
+      youtubeDescription?: string;
+      youtubeTags?: string[];
+      youtubeCategoryId?: string;
+      youtubePrivacyStatus?: 'public' | 'unlisted' | 'private';
+      youtubeThumbnailUrl?: string;
     }>;
     scheduledFor?: string;
     timezone?: string;
     tiktokMode?: 'direct' | 'draft';
     tiktokPrivacyLevel?: 'PUBLIC_TO_EVERYONE' | 'MUTUAL_FOLLOW_FRIENDS' | 'SELF_ONLY';
+    youtubeTitle?: string;
+    youtubeDescription?: string;
+    youtubeTags?: string[];
+    youtubeCategoryId?: string;
+    youtubePrivacyStatus?: 'public' | 'unlisted' | 'private';
+    youtubeThumbnailUrl?: string;
   }) =>
     socialRequest<{ item: SocialContentItemRecord }>('/social/content', {
       method: 'POST',
@@ -314,12 +331,24 @@ export const socialApi = {
         linkOverride?: string;
         tiktokMode?: 'direct' | 'draft';
         tiktokPrivacyLevel?: 'PUBLIC_TO_EVERYONE' | 'MUTUAL_FOLLOW_FRIENDS' | 'SELF_ONLY';
+        youtubeTitle?: string;
+        youtubeDescription?: string;
+        youtubeTags?: string[];
+        youtubeCategoryId?: string;
+        youtubePrivacyStatus?: 'public' | 'unlisted' | 'private';
+        youtubeThumbnailUrl?: string;
       }>;
       status?: 'draft' | 'scheduled';
       scheduledFor?: string | null;
       timezone?: string;
       tiktokMode?: 'direct' | 'draft';
       tiktokPrivacyLevel?: 'PUBLIC_TO_EVERYONE' | 'MUTUAL_FOLLOW_FRIENDS' | 'SELF_ONLY';
+      youtubeTitle?: string;
+      youtubeDescription?: string;
+      youtubeTags?: string[];
+      youtubeCategoryId?: string;
+      youtubePrivacyStatus?: 'public' | 'unlisted' | 'private';
+      youtubeThumbnailUrl?: string;
     }
   ) =>
     socialRequest<{ item: SocialContentItemRecord }>(`/social/content/${encodeURIComponent(id)}`, {
@@ -450,6 +479,116 @@ export const socialApi = {
   ) =>
     socialRequest<{ message: Message; conversation: Conversation; messageSource: MessageSourceMetadata }>(
       `/conversations/${encodeURIComponent(conversationId)}/social-messages`,
+      { method: 'POST', body: JSON.stringify(body) }
+    ),
+
+  // YouTube dedicated upload, categories & processing status
+  getYouTubeCategories: (accountId: string, regionCode = 'US') =>
+    socialRequest<{ categories: Array<{ id: string; title: string; assignable: boolean }> }>(
+      `/social/accounts/${encodeURIComponent(accountId)}/youtube/categories?regionCode=${encodeURIComponent(regionCode)}`
+    ),
+
+  getYouTubeUploads: (accountId: string) =>
+    socialRequest<{ jobs: YouTubeUploadJobRecord[] }>(
+      `/social/accounts/${encodeURIComponent(accountId)}/youtube/uploads`
+    ),
+
+  getYouTubeUploadJob: (jobId: string) =>
+    socialRequest<{ job: YouTubeUploadJobRecord }>(`/social/youtube/uploads/${encodeURIComponent(jobId)}`),
+
+  uploadYouTubeVideo: (
+    accountId: string,
+    body: {
+      title: string;
+      description?: string;
+      tags?: string[];
+      categoryId?: string;
+      privacyStatus?: 'public' | 'unlisted' | 'private';
+      publishAt?: string;
+      videoBase64?: string;
+      videoUrl?: string;
+      storageKey?: string;
+      mimeType?: string;
+      fileName?: string;
+      thumbnailBase64?: string;
+      thumbnailUrl?: string;
+      thumbnailMimeType?: string;
+    }
+  ) =>
+    socialRequest<{ job: YouTubeUploadJobRecord; thumbnailWarning?: string }>(
+      `/social/accounts/${encodeURIComponent(accountId)}/youtube/upload`,
+      { method: 'POST', body: JSON.stringify(body) }
+    ),
+
+  // Unified Social Wall & Unified Comments
+  getSocialWall: (params?: {
+    platform?: SocialPlatform;
+    accountId?: string;
+    status?: SocialWallPostStatus;
+    from?: string;
+    to?: string;
+    q?: string;
+    limit?: number;
+    offset?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.platform) qs.set('platform', params.platform);
+    if (params?.accountId) qs.set('accountId', params.accountId);
+    if (params?.status) qs.set('status', params.status);
+    if (params?.from) qs.set('from', params.from);
+    if (params?.to) qs.set('to', params.to);
+    if (params?.q) qs.set('q', params.q);
+    if (params?.limit) qs.set('limit', String(params.limit));
+    if (params?.offset) qs.set('offset', String(params.offset));
+    const q = qs.toString();
+    return socialRequest<{
+      posts: SocialWallPost[];
+      total: number;
+      hasMore: boolean;
+      accountErrors: Array<{ accountId: string; accountName: string; platform: SocialPlatform; error: string }>;
+    }>(`/social/wall${q ? `?${q}` : ''}`);
+  },
+
+  getWallComments: (params: {
+    accountId: string;
+    postId: string;
+    pageToken?: string;
+    limit?: number;
+    moderationStatus?: 'published' | 'heldForReview';
+  }) => {
+    const qs = new URLSearchParams({
+      accountId: params.accountId,
+      postId: params.postId,
+    });
+    if (params.pageToken) qs.set('pageToken', params.pageToken);
+    if (params.limit) qs.set('limit', String(params.limit));
+    if (params.moderationStatus) qs.set('moderationStatus', params.moderationStatus);
+    return socialRequest<{
+      comments: UnifiedSocialComment[];
+      nextPageToken?: string;
+      capabilities: SocialCommentCapabilities;
+      moderationView: 'published' | 'heldForReview';
+    }>(`/social/wall/comments?${qs.toString()}`);
+  },
+
+  replyWallComment: (body: { accountId: string; postId: string; commentId: string; text: string }) =>
+    socialRequest<{ replied: boolean; id: string }>('/social/wall/comments/reply', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  createWallComment: (body: { accountId: string; postId: string; text: string }) =>
+    socialRequest<{ created: boolean; id: string; threadId?: string }>('/social/wall/comments/create', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  moderateWallComment: (
+    commentId: string,
+    body: { accountId: string; action: 'approve' | 'reject' | 'like'; banAuthor?: boolean }
+  ) =>
+    socialRequest<{ ok: boolean; action: string; moderationStatus?: string; commentId: string }>(
+      `/social/wall/comments/${encodeURIComponent(commentId)}/moderate`,
       { method: 'POST', body: JSON.stringify(body) }
     ),
 };

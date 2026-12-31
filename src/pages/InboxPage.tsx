@@ -332,6 +332,7 @@ export function InboxPage({
       facebook: 0,
       instagram: 0,
       tiktok: 0,
+      youtube: 0,
       email: 0,
     };
     for (const c of conversations) {
@@ -757,6 +758,15 @@ export function InboxPage({
           isAr
             ? 'يجب أن يكون رابط المرفق رابط HTTPS عام وصالح.'
             : 'Attachment URL must be a valid public HTTPS URL.',
+          'err'
+        );
+        return;
+      }
+      if (selectedChannel.platform !== 'facebook' && selectedChannel.platform !== 'instagram') {
+        onToast(
+          isAr
+            ? 'المراسلة المباشرة متاحة فقط لقنوات فيسبوك وإنستغرام.'
+            : 'Direct messaging is only supported on Facebook and Instagram.',
           'err'
         );
         return;

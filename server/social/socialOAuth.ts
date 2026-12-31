@@ -5,6 +5,7 @@ import {
   getMetaConfig,
   getTikTokBusinessConfig,
   getTikTokConfig,
+  getYouTubeConfig,
   INSTAGRAM_API_BASE,
   INSTAGRAM_GRAPH_BASE,
   INSTAGRAM_OAUTH_BASE,
@@ -14,6 +15,9 @@ import {
   TIKTOK_AUTH_BASE,
   TIKTOK_BUSINESS_API_BASE,
   TIKTOK_BUSINESS_AUTH_BASE,
+  YOUTUBE_OAUTH_BASE,
+  YOUTUBE_REVOKE_URL,
+  YOUTUBE_TOKEN_URL,
 } from './socialConfig.ts';
 import type { SocialAccountType } from './socialStore.ts';
 import type { SocialPermissionGrant, SocialPlatform } from '../../src/types.ts';
@@ -79,6 +83,7 @@ export interface PendingSocialSelectionCandidate {
   accountType: SocialAccountType;
   avatarUrl?: string;
   accessTokenEnc: string;
+  refreshTokenEnc?: string;
   userTokenEnc?: string;
   tokenExpiresAt?: string;
   scope: string;
@@ -165,9 +170,11 @@ function resolveStateSecret(platform: SocialOAuthFlow, override?: string): strin
       ? getTikTokConfig().stateSecret
       : platform === 'tiktok_advertiser' || platform === 'tiktok_account_holder'
         ? getTikTokBusinessConfig().stateSecret
-        : platform === 'instagram_login'
-          ? getInstagramLoginConfig().stateSecret
-          : getMetaConfig().stateSecret);
+        : platform === 'youtube'
+          ? getYouTubeConfig().stateSecret
+          : platform === 'instagram_login'
+            ? getInstagramLoginConfig().stateSecret
+            : getMetaConfig().stateSecret);
   if (configured) return configured;
   if (process.env['NODE_ENV'] === 'production') {
     throw new Error(
@@ -227,11 +234,12 @@ export function createSocialOAuthState(
 
   if (input.usePkce) {
     // TikTok Login Kit v2 requires unreserved charset [A-Za-z0-9-._~] (43-128 chars)
-    // and HEX-encoded SHA-256 code_challenge (not base64url).
+    // and HEX-encoded SHA-256 code_challenge; Google OAuth 2.0 (YouTube) requires standard RFC 7636 base64url.
     const pkceCharset = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~';
     const bytes = crypto.randomBytes(64);
     codeVerifier = Array.from(bytes, (b) => pkceCharset[b % pkceCharset.length]).join('');
-    codeChallenge = crypto.createHash('sha256').update(codeVerifier, 'ascii').digest('hex');
+    const encoding = input.platform === 'youtube' ? 'base64url' : 'hex';
+    codeChallenge = crypto.createHash('sha256').update(codeVerifier, 'ascii').digest(encoding);
   }
 
   const payload: SocialOAuthStatePayload = {
@@ -1133,6 +1141,188 @@ export async function refreshTikTokAccountHolderAccessToken(
     ...parsed,
     refreshToken: parsed.refreshToken || refreshToken,
   };
+}
+
+// ==================== YOUTUBE (GOOGLE OAUTH 2.0) ====================
+
+export interface YouTubeTokenResult {
+  accessToken: string;
+  refreshToken?: string;
+  expiresAt?: string;
+  scope: string;
+  tokenType?: string;
+}
+
+export function buildYouTubeAuthorizeUrl(
+  state: string,
+  codeChallenge: string,
+  includeOptionalScopes = true
+): { ok: true; url: string; redirectUri: string; scopes: string[]; scopeTier: SocialOAuthScopeTier } | { ok: false; error: string } {
+  const cfg = getYouTubeConfig();
+  const missing: string[] = [];
+  if (!cfg.clientId) missing.push('YOUTUBE_CLIENT_ID');
+  if (!cfg.clientSecret) missing.push('YOUTUBE_CLIENT_SECRET');
+  if (!cfg.redirectUri) missing.push('YOUTUBE_REDIRECT_URI');
+  if (missing.length > 0) {
+    return {
+      ok: false,
+      error: `YouTube OAuth is not configured. Missing: ${missing.join(', ')}.`,
+    };
+  }
+  if (cfg.redirectUri.includes('?') || cfg.redirectUri.includes('#')) {
+    return {
+      ok: false,
+      error: 'YOUTUBE_REDIRECT_URI must be an absolute static URL with no query parameters or fragments.',
+    };
+  }
+  if (process.env['NODE_ENV'] === 'production' && !cfg.redirectUri.startsWith('https://')) {
+    return {
+      ok: false,
+      error: 'YOUTUBE_REDIRECT_URI must use https:// in production.',
+    };
+  }
+
+  const scopeList = getScopesForOAuthFlow('youtube', includeOptionalScopes);
+  const url = new URL(YOUTUBE_OAUTH_BASE);
+  url.searchParams.set('client_id', cfg.clientId);
+  url.searchParams.set('redirect_uri', cfg.redirectUri);
+  url.searchParams.set('response_type', 'code');
+  url.searchParams.set('scope', scopeList.join(' '));
+  url.searchParams.set('access_type', 'offline');
+  url.searchParams.set('prompt', 'consent select_account');
+  url.searchParams.set('include_granted_scopes', 'true');
+  url.searchParams.set('state', state);
+  url.searchParams.set('code_challenge', codeChallenge);
+  url.searchParams.set('code_challenge_method', 'S256');
+  return {
+    ok: true,
+    url: url.toString(),
+    redirectUri: cfg.redirectUri,
+    scopes: scopeList,
+    scopeTier: includeOptionalScopes ? 'full' : 'required_only',
+  };
+}
+
+export async function exchangeYouTubeCodeForTokens(
+  code: string,
+  codeVerifier: string | undefined,
+  redirectUri: string,
+  fetchFn: typeof fetch = fetch
+): Promise<YouTubeTokenResult> {
+  const cfg = getYouTubeConfig();
+  if (!cfg.clientId || !cfg.clientSecret) {
+    throw new Error('YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET are required.');
+  }
+
+  const body = new URLSearchParams();
+  body.set('client_id', cfg.clientId);
+  body.set('client_secret', cfg.clientSecret);
+  body.set('code', code);
+  body.set('grant_type', 'authorization_code');
+  body.set('redirect_uri', redirectUri);
+  if (codeVerifier) {
+    body.set('code_verifier', codeVerifier);
+  }
+
+  const res = await fetchFn(YOUTUBE_TOKEN_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: body.toString(),
+  });
+  const json = (await res.json().catch(() => ({}))) as {
+    access_token?: string;
+    refresh_token?: string;
+    expires_in?: number;
+    scope?: string;
+    token_type?: string;
+    error?: string;
+    error_description?: string;
+  };
+  if (!res.ok || !json.access_token) {
+    throw new Error(
+      json.error_description || json.error || `YouTube OAuth token exchange failed (HTTP ${res.status}).`
+    );
+  }
+  return {
+    accessToken: json.access_token,
+    refreshToken: json.refresh_token,
+    expiresAt:
+      typeof json.expires_in === 'number' && json.expires_in > 0
+        ? new Date(Date.now() + json.expires_in * 1000).toISOString()
+        : undefined,
+    scope: json.scope || '',
+    tokenType: json.token_type,
+  };
+}
+
+export async function refreshYouTubeAccessToken(
+  refreshToken: string,
+  fetchFn: typeof fetch = fetch
+): Promise<YouTubeTokenResult> {
+  const cfg = getYouTubeConfig();
+  if (!cfg.clientId || !cfg.clientSecret) {
+    throw new Error('YOUTUBE_CLIENT_ID and YOUTUBE_CLIENT_SECRET are required.');
+  }
+
+  const body = new URLSearchParams();
+  body.set('client_id', cfg.clientId);
+  body.set('client_secret', cfg.clientSecret);
+  body.set('refresh_token', refreshToken);
+  body.set('grant_type', 'refresh_token');
+
+  const res = await fetchFn(YOUTUBE_TOKEN_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: body.toString(),
+  });
+  const json = (await res.json().catch(() => ({}))) as {
+    access_token?: string;
+    refresh_token?: string;
+    expires_in?: number;
+    scope?: string;
+    token_type?: string;
+    error?: string;
+    error_description?: string;
+  };
+  if (!res.ok || !json.access_token) {
+    throw new Error(
+      json.error_description || json.error || `YouTube access token refresh failed (HTTP ${res.status}).`
+    );
+  }
+  return {
+    accessToken: json.access_token,
+    refreshToken: json.refresh_token || refreshToken,
+    expiresAt:
+      typeof json.expires_in === 'number' && json.expires_in > 0
+        ? new Date(Date.now() + json.expires_in * 1000).toISOString()
+        : undefined,
+    scope: json.scope || '',
+    tokenType: json.token_type,
+  };
+}
+
+/**
+ * Revokes an access or refresh token with Google's official OAuth revocation endpoint.
+ * Best-effort: returns `{ revoked: true }` on 200 and `{ revoked: false, error }` otherwise.
+ */
+export async function revokeYouTubeToken(
+  token: string,
+  fetchFn: typeof fetch = fetch
+): Promise<{ revoked: boolean; error?: string }> {
+  try {
+    const body = new URLSearchParams();
+    body.set('token', token);
+    const res = await fetchFn(YOUTUBE_REVOKE_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+    });
+    if (res.ok) return { revoked: true };
+    const text = await res.text().catch(() => '');
+    return { revoked: false, error: text || `HTTP ${res.status}` };
+  } catch (err) {
+    return { revoked: false, error: err instanceof Error ? err.message : 'Revocation network error' };
+  }
 }
 
 export function renderSocialOAuthCallbackHtml(payload: {

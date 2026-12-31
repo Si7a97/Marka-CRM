@@ -37,12 +37,13 @@ interface SocialMediaSettingsPanelProps {
   onOpenSocialWorkspace?: () => void;
 }
 
-const PLATFORM_ORDER: SocialPlatform[] = ['facebook', 'instagram', 'tiktok'];
+const PLATFORM_ORDER: SocialPlatform[] = ['facebook', 'instagram', 'tiktok', 'youtube'];
 
 const PLATFORM_ACCENT: Record<SocialPlatform, string> = {
   facebook: '#1877F2',
   instagram: '#E1306C',
   tiktok: '#111111',
+  youtube: '#FF0000',
 };
 
 function formatDate(iso: string | undefined, isAr: boolean): string {
@@ -1229,16 +1230,30 @@ export function SocialMediaSettingsPanel({
                                         : 'Login Kit v2'}
                                 </span>
                               )}
+                              {acc.platform === 'youtube' && (
+                                <span
+                                  className="px-1.5 py-0.5 rounded text-[10px] font-medium"
+                                  style={{ backgroundColor: 'rgba(255,0,0,0.12)', color: '#FF0000' }}
+                                >
+                                  {isAr ? 'قناة YouTube' : 'YouTube Channel'}
+                                </span>
+                              )}
                             </div>
                             <div className="text-[11px] font-mono truncate mt-0.5" style={{ color: 'var(--ar-text-muted)' }}>
-                              {acc.username ? `@${acc.username} · ` : ''}ID: {acc.providerAccountId}
+                              {acc.username ? `${acc.username.startsWith('@') ? acc.username : `@${acc.username}`} · ` : ''}ID: {acc.providerAccountId}
                               {acc.providerIdentifiers?.linkedPageName
                                 ? ` · Page: ${acc.providerIdentifiers.linkedPageName}`
+                                : ''}
+                              {acc.platform === 'youtube' && acc.providerIdentifiers?.subscriberCount
+                                ? ` · ${Number(acc.providerIdentifiers.subscriberCount).toLocaleString()} ${isAr ? 'مشترك' : 'subs'}`
+                                : ''}
+                              {acc.platform === 'youtube' && acc.providerIdentifiers?.videoCount
+                                ? ` · ${Number(acc.providerIdentifiers.videoCount).toLocaleString()} ${isAr ? 'فيديو' : 'videos'}`
                                 : ''}
                               {acc.lastSyncAt ? ` · ${formatDate(acc.lastSyncAt, isAr)}` : ''}
                             </div>
                             <div className="flex flex-wrap items-center gap-1.5 mt-1.5 text-[10px]">
-                              {acc.platform !== 'tiktok' && (
+                              {acc.platform !== 'tiktok' && acc.platform !== 'youtube' && (
                                 <span
                                   className="px-1.5 py-0.5 rounded font-medium"
                                   style={{
@@ -1340,7 +1355,7 @@ export function SocialMediaSettingsPanel({
                               </label>
                             )}
 
-                            {acc.platform !== 'tiktok' && acc.status === 'connected' && (
+                            {acc.platform !== 'tiktok' && acc.platform !== 'youtube' && acc.status === 'connected' && (
                               <button
                                 type="button"
                                 disabled={isBusy}
