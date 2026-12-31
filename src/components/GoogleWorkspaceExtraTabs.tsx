@@ -52,23 +52,17 @@ export function GoogleSheetsWorkspaceTab({
   lang,
   searchQuery,
   fetchWithToken,
-  onToast,
-  onRequestConfirm,
-  setBusyAction,
-  closeConfirm,
 }: ExtraTabProps) {
   const isAr = lang === 'ar';
   const [spreadsheets, setSpreadsheets] = useState<SpreadsheetListItem[]>([]);
   const [loadingList, setLoadingList] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const [newTitle, setNewTitle] = useState('');
   const [selected, setSelected] = useState<SpreadsheetListItem | null>(null);
   const [tabs, setTabs] = useState<SheetTabInfo[]>([]);
   const [activeSheet, setActiveSheet] = useState<string>('');
   const [rows, setRows] = useState<string[][]>([]);
   const [loadingSheet, setLoadingSheet] = useState(false);
-  const [appendValues, setAppendValues] = useState('');
 
   const loadSpreadsheets = useCallback(async () => {
     setLoadingList(true);
@@ -157,106 +151,21 @@ export function GoogleSheetsWorkspaceTab({
     }
   };
 
-  const requestCreateSpreadsheet = () => {
-    const title = newTitle.trim();
-    if (!title) {
-      onToast(isAr ? 'أدخل عنوان جدول البيانات أولاً.' : 'Enter a spreadsheet title first.', 'err');
-      return;
-    }
-    onRequestConfirm({
-      title: isAr ? 'إنشاء جدول بيانات جديد؟' : 'Create new Google Sheet?',
-      message: isAr
-        ? `سيتم إنشاء جدول بيانات جديد في Google Sheets باسم "${title}".`
-        : `A new Google Sheet titled "${title}" will be created in your Google account.`,
-      confirmLabel: isAr ? 'إنشاء الجدول' : 'Create Sheet',
-      onConfirm: async () => {
-        setBusyAction(true);
-        try {
-          const res = await fetchWithToken('https://sheets.googleapis.com/v4/spreadsheets', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ properties: { title } }),
-          });
-          const created = await res.json();
-          setNewTitle('');
-          closeConfirm();
-          onToast(isAr ? 'تم إنشاء جدول البيانات بنجاح.' : 'Google Sheet created.');
-          await loadSpreadsheets();
-          if (created?.spreadsheetId) {
-            await openSpreadsheet({
-              id: String(created.spreadsheetId),
-              name: title,
-              webViewLink: typeof created.spreadsheetUrl === 'string' ? created.spreadsheetUrl : undefined,
-            });
-          }
-        } catch (err) {
-          onToast(err instanceof Error ? err.message : 'Failed to create Google Sheet.', 'err');
-        } finally {
-          setBusyAction(false);
-        }
-      },
-    });
-  };
-
-  const requestAppendRow = () => {
-    if (!selected || !activeSheet) return;
-    const cells = appendValues
-      .split(',')
-      .map((c) => c.trim())
-      .filter((c, i, arr) => !(i === arr.length - 1 && c === ''));
-    if (cells.length === 0) {
-      onToast(isAr ? 'أدخل قيماً مفصولة بفاصلة لإضافتها.' : 'Enter comma-separated values to append.', 'err');
-      return;
-    }
-    onRequestConfirm({
-      title: isAr ? 'إضافة صف إلى الجدول؟' : 'Append row to sheet?',
-      message: isAr
-        ? `سيتم إضافة الصف التالي إلى "${selected.name}" (${activeSheet}): ${cells.join(' | ')}`
-        : `This row will be appended to "${selected.name}" (${activeSheet}): ${cells.join(' | ')}`,
-      confirmLabel: isAr ? 'إضافة الصف' : 'Append Row',
-      onConfirm: async () => {
-        setBusyAction(true);
-        try {
-          const safeRange = `'${activeSheet.replace(/'/g, "''")}'!A1`;
-          await fetchWithToken(
-            `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(
-              selected.id
-            )}/values/${encodeURIComponent(safeRange)}:append?valueInputOption=USER_ENTERED`,
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ values: [cells] }),
-            }
-          );
-          setAppendValues('');
-          closeConfirm();
-          onToast(isAr ? 'تم إضافة الصف بنجاح.' : 'Row appended successfully.');
-          await loadSheetValues(selected.id, activeSheet);
-        } catch (err) {
-          onToast(err instanceof Error ? err.message : 'Failed to append row.', 'err');
-        } finally {
-          setBusyAction(false);
-        }
-      },
-    });
-  };
-
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center gap-2">
-        <input
-          value={newTitle}
-          onChange={(e) => setNewTitle(e.target.value)}
-          placeholder={isAr ? 'اسم جدول بيانات جديد...' : 'New spreadsheet title...'}
-          className="ar-input flex-1 min-w-[200px] px-3 py-1.5 rounded-lg text-xs"
-        />
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="text-xs" style={{ color: 'var(--ar-text-muted)' }}>
+          {isAr
+            ? 'عرض واستيراد جداول Google Sheets الحالية (وضع القراءة فقط).'
+            : 'Browse and read existing Google Sheets (read-only access).'}
+        </p>
         <button
           type="button"
-          onClick={requestCreateSpreadsheet}
-          className="ar-btn-primary px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+          onClick={() => void loadSpreadsheets()}
+          className="ar-btn-secondary px-2.5 py-1.5 rounded-lg text-xs inline-flex items-center gap-1 cursor-pointer"
         >
-          <Plus className="w-3.5 h-3.5" />
-          <span>{isAr ? 'إنشاء جدول' : 'New Sheet'}</span>
+          <RefreshCw className="w-3.5 h-3.5" />
+          <span>{isAr ? 'تحديث' : 'Refresh'}</span>
         </button>
       </div>
 
@@ -392,29 +301,6 @@ export function GoogleSheetsWorkspaceTab({
                         ))}
                       </tbody>
                     </table>
-                  </div>
-                )}
-
-                {activeSheet && (
-                  <div className="flex flex-wrap items-center gap-2 pt-2 border-t" style={{ borderColor: 'var(--ar-border)' }}>
-                    <input
-                      value={appendValues}
-                      onChange={(e) => setAppendValues(e.target.value)}
-                      placeholder={
-                        isAr
-                          ? 'إضافة صف (قيم مفصولة بفاصلة مثل: أحمد, 100, نشط)'
-                          : 'Append row (comma-separated, e.g. Alice, 100, Active)'
-                      }
-                      className="ar-input flex-1 min-w-[220px] px-3 py-1.5 rounded-lg text-xs"
-                    />
-                    <button
-                      type="button"
-                      onClick={requestAppendRow}
-                      className="ar-btn-secondary px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      <span>{isAr ? 'إضافة صف' : 'Append Row'}</span>
-                    </button>
                   </div>
                 )}
               </>
