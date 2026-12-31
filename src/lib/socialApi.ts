@@ -19,7 +19,11 @@ import type {
   SocialWebhookEventRecord,
 } from '../types.ts';
 
-export type SocialOAuthFlow = SocialPlatform | 'instagram_login';
+export type SocialOAuthFlow =
+  | SocialPlatform
+  | 'instagram_login'
+  | 'tiktok_advertiser'
+  | 'tiktok_account_holder';
 
 async function socialRequest<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers: Record<string, string> = {
@@ -56,6 +60,14 @@ export interface ExtendedSocialOverview extends SocialOverviewPayload {
   instagramLoginScopes?: SocialPlatformScopeInfo[];
   instagramLoginCapabilities?: SocialPlatformCapabilities;
   instagramLoginWebhookConfigured?: boolean;
+  tiktokBusinessConfigured?: boolean;
+  tiktokBusinessMissingConfig?: string[];
+  tiktokAdvertiserCallbackPath?: string;
+  tiktokAdvertiserRedirectUri?: string;
+  tiktokAccountHolderCallbackPath?: string;
+  tiktokAccountHolderRedirectUri?: string;
+  tiktokAdvertiserScopes?: SocialPlatformScopeInfo[];
+  tiktokAccountHolderScopes?: SocialPlatformScopeInfo[];
 }
 
 export interface SocialOAuthCandidate {

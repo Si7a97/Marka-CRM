@@ -40,6 +40,8 @@ import {
   PLATFORM_LABELS,
   SOCIAL_CAPABILITIES,
   SOCIAL_SCOPES,
+  TIKTOK_ACCOUNT_HOLDER_SCOPES,
+  TIKTOK_ADVERTISER_SCOPES,
 } from './socialCatalog.ts';
 import {
   buildSocialWebhookBaseUrl,
@@ -47,16 +49,21 @@ import {
   getMetaConfig,
   getMissingConfig,
   getMissingInstagramLoginConfig,
+  getMissingTikTokBusinessConfig,
+  getTikTokBusinessConfig,
   getTikTokConfig,
   isInstagramLoginConfigured,
   isMetaConfigured,
   isSocialEncryptionConfigured,
   isSocialPlatformConfigured,
+  isTikTokBusinessConfigured,
   isTikTokConfigured,
 } from './socialConfig.ts';
 import {
   buildInstagramLoginAuthorizeUrl,
   buildMetaAuthorizeUrl,
+  buildTikTokAccountHolderAuthorizeUrl,
+  buildTikTokAdvertiserAuthorizeUrl,
   buildTikTokAuthorizeUrl,
   consumeSocialOAuthState,
   createPendingSocialSelection,
@@ -64,11 +71,14 @@ import {
   deletePendingSocialSelection,
   exchangeInstagramLoginCodeForLongLivedToken,
   exchangeMetaCodeForLongLivedToken,
+  exchangeTikTokAccountHolderCodeForTokens,
+  exchangeTikTokAdvertiserCodeForToken,
   exchangeTikTokCodeForTokens,
   getPendingSocialSelection,
   parseCookieHeader,
   refreshInstagramLoginLongLivedToken,
   refreshTikTokAccessToken,
+  refreshTikTokAccountHolderAccessToken,
   renderSocialOAuthCallbackHtml,
   SOCIAL_OAUTH_NONCE_COOKIE,
   type PendingSocialSelectionCandidate,
@@ -117,6 +127,8 @@ import {
 } from './metaAdapter.ts';
 import {
   formatTikTokError,
+  getTikTokBusinessAccountProfile,
+  getTikTokBusinessAdvertisers,
   getTikTokPublishStatus,
   getTikTokUserInfo,
   initTikTokPhotoPublish,
@@ -196,6 +208,8 @@ const VALID_OAUTH_FLOWS: ReadonlySet<string> = new Set<SocialOAuthFlow>([
   'instagram',
   'instagram_login',
   'tiktok',
+  'tiktok_advertiser',
+  'tiktok_account_holder',
 ]);
 const VALID_COMM_PLATFORMS: ReadonlySet<string> = new Set<CommunicationPlatform>([
   'whatsapp',
@@ -212,8 +226,22 @@ function isSocialOAuthFlow(val: string): val is SocialOAuthFlow {
   return VALID_OAUTH_FLOWS.has(val);
 }
 
+function resolvePlatformForOAuthFlow(flow: SocialOAuthFlow): SocialPlatform {
+  if (flow === 'instagram_login') return 'instagram';
+  if (flow === 'tiktok_advertiser' || flow === 'tiktok_account_holder') return 'tiktok';
+  return flow;
+}
+
 function isInstagramLoginAccount(account: SocialAccountRecord): boolean {
   return account.accountType === 'instagram_login';
+}
+
+function isTikTokAdvertiserAccount(account: SocialAccountRecord): boolean {
+  return account.accountType === 'tiktok_advertiser';
+}
+
+function isTikTokBusinessAccount(account: SocialAccountRecord): boolean {
+  return account.accountType === 'tiktok_business_account';
 }
 
 function isCommunicationPlatform(val: string): val is CommunicationPlatform {
@@ -281,6 +309,33 @@ function buildInstagramLoginPermissionGrants(grantedScopes: string[]): SocialPer
     granted: grantedSet.has(def.scope),
     ...(grantedSet.has(def.scope) ? { grantedAt: now } : {}),
   }));
+}
+
+function buildTikTokBusinessPermissionGrants(
+  flow: 'tiktok_advertiser' | 'tiktok_account_holder',
+  grantedScopes: string[]
+): SocialPermissionGrant[] {
+  const defs = flow === 'tiktok_advertiser' ? TIKTOK_ADVERTISER_SCOPES : TIKTOK_ACCOUNT_HOLDER_SCOPES;
+  const grantedSet = new Set(grantedScopes.map((s) => s.trim()).filter(Boolean));
+  const now = new Date().toISOString();
+  const baseGrants: SocialPermissionGrant[] = defs.map((def) => ({
+    scope: def.scope,
+    label: def.label,
+    granted: grantedSet.has(def.scope),
+    ...(grantedSet.has(def.scope) ? { grantedAt: now } : {}),
+  }));
+  // Preserve any TikTok Business numeric or custom scope identifiers returned by TikTok
+  for (const scope of grantedSet) {
+    if (!baseGrants.some((g) => g.scope === scope)) {
+      baseGrants.push({
+        scope,
+        label: flow === 'tiktok_advertiser' ? `TikTok Advertiser Scope ${scope}` : scope,
+        granted: true,
+        grantedAt: now,
+      });
+    }
+  }
+  return baseGrants;
 }
 
 function hasGrantedScope(account: SocialAccountRecord, scope: string): boolean {
@@ -435,6 +490,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     const metaCfg = getMetaConfig();
     const igLoginCfg = getInstagramLoginConfig();
     const tiktokCfg = getTikTokConfig();
+    const tiktokBusinessCfg = getTikTokBusinessConfig();
     const payload: SocialOverviewPayload & {
       callbackPaths: Record<SocialPlatform, string>;
       redirectUris: Record<SocialPlatform, string>;
@@ -446,6 +502,14 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       instagramLoginScopes: typeof INSTAGRAM_LOGIN_SCOPES;
       instagramLoginCapabilities: typeof INSTAGRAM_LOGIN_CAPABILITIES;
       instagramLoginWebhookConfigured: boolean;
+      tiktokBusinessConfigured: boolean;
+      tiktokBusinessMissingConfig: string[];
+      tiktokAdvertiserCallbackPath: string;
+      tiktokAdvertiserRedirectUri: string;
+      tiktokAccountHolderCallbackPath: string;
+      tiktokAccountHolderRedirectUri: string;
+      tiktokAdvertiserScopes: typeof TIKTOK_ADVERTISER_SCOPES;
+      tiktokAccountHolderScopes: typeof TIKTOK_ACCOUNT_HOLDER_SCOPES;
       scopeConfigs: typeof OAUTH_SCOPE_CONFIGS;
     } = {
       platforms: getPlatformInfoList(),
@@ -477,6 +541,14 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       instagramLoginWebhookConfigured: Boolean(
         (igLoginCfg.appSecret || metaCfg.appSecret) && igLoginCfg.webhookVerifyToken
       ),
+      tiktokBusinessConfigured: isTikTokBusinessConfigured(),
+      tiktokBusinessMissingConfig: getMissingTikTokBusinessConfig(),
+      tiktokAdvertiserCallbackPath: '/api/v1/social/oauth/callback/tiktok_advertiser',
+      tiktokAdvertiserRedirectUri: tiktokBusinessCfg.advertiserRedirectUri,
+      tiktokAccountHolderCallbackPath: '/api/v1/social/oauth/callback/tiktok_account_holder',
+      tiktokAccountHolderRedirectUri: tiktokBusinessCfg.accountHolderRedirectUri,
+      tiktokAdvertiserScopes: TIKTOK_ADVERTISER_SCOPES,
+      tiktokAccountHolderScopes: TIKTOK_ACCOUNT_HOLDER_SCOPES,
       scopeConfigs: OAUTH_SCOPE_CONFIGS,
     };
     res.json(payload);
@@ -488,7 +560,8 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     const flow = String(req.params.platform || '').toLowerCase();
     if (!isSocialOAuthFlow(flow)) {
       return res.status(400).json({
-        error: 'Unsupported social platform. Use facebook, instagram, instagram_login, or tiktok.',
+        error:
+          'Unsupported social platform. Use facebook, instagram, instagram_login, tiktok, tiktok_advertiser, or tiktok_account_holder.',
       });
     }
     if (!isSocialEncryptionConfigured()) {
@@ -503,6 +576,16 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         const missing = getMissingInstagramLoginConfig();
         return res.status(400).json({
           error: `Instagram Login OAuth is not configured on this server. Missing: ${missing.join(', ')}.`,
+          missingConfig: missing,
+        });
+      }
+    } else if (flow === 'tiktok_advertiser' || flow === 'tiktok_account_holder') {
+      if (!isTikTokBusinessConfigured()) {
+        const missing = getMissingTikTokBusinessConfig(flow);
+        const label =
+          flow === 'tiktok_advertiser' ? 'TikTok Advertiser OAuth' : 'TikTok Account Holder OAuth';
+        return res.status(400).json({
+          error: `${label} is not configured on this server. Missing: ${missing.join(', ')}.`,
           missingConfig: missing,
         });
       }
@@ -531,7 +614,11 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         ? buildInstagramLoginAuthorizeUrl(state, includeOptional)
         : flow === 'tiktok'
           ? buildTikTokAuthorizeUrl(state, codeChallenge!, includeOptional)
-          : buildMetaAuthorizeUrl(flow, state, includeOptional);
+          : flow === 'tiktok_advertiser'
+            ? buildTikTokAdvertiserAuthorizeUrl(state)
+            : flow === 'tiktok_account_holder'
+              ? buildTikTokAccountHolderAuthorizeUrl(state, includeOptional)
+              : buildMetaAuthorizeUrl(flow, state, includeOptional);
 
     if (!built.ok) {
       return res.status(400).json({ error: built.error });
@@ -554,7 +641,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
 
     setNonceCookie(res, nonce);
     res.json({
-      platform: flow === 'instagram_login' ? 'instagram' : flow,
+      platform: resolvePlatformForOAuthFlow(flow),
       flow,
       url: built.url,
       redirectUri: built.redirectUri,
@@ -577,14 +664,21 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         })
       );
     }
-    const platform: SocialPlatform = flow === 'instagram_login' ? 'instagram' : flow;
+    const platform: SocialPlatform = resolvePlatformForOAuthFlow(flow);
 
     const cookieNonce = parseCookieHeader(req.headers.cookie, SOCIAL_OAUTH_NONCE_COOKIE);
     clearNonceCookie(res);
 
     const providerError = String(req.query.error_description || req.query.error || '').trim();
     const stateParam = typeof req.query.state === 'string' ? req.query.state : undefined;
-    const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
+    // TikTok for Business Advertiser flow returns `auth_code`; Account Holder & standard OAuth return `code` (or `auth_code`).
+    const rawAuthCode =
+      typeof req.query.auth_code === 'string' && req.query.auth_code.trim()
+        ? req.query.auth_code.trim()
+        : typeof req.query.code === 'string'
+          ? req.query.code.trim()
+          : '';
+    const code = rawAuthCode;
 
     const verified = consumeSocialOAuthState(stateParam, flow, cookieNonce);
 
@@ -594,7 +688,11 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       if (
         verified.ok &&
         verified.payload.scopeTier !== 'required_only' &&
-        (flow === 'facebook' || flow === 'instagram' || flow === 'instagram_login' || flow === 'tiktok')
+        (flow === 'facebook' ||
+          flow === 'instagram' ||
+          flow === 'instagram_login' ||
+          flow === 'tiktok' ||
+          flow === 'tiktok_account_holder')
       ) {
         const fallback = evaluateOptionalScopeFallback(flow, providerError);
         if (fallback.shouldFallback) {
@@ -611,7 +709,9 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
               ? buildInstagramLoginAuthorizeUrl(retryState.state, false)
               : flow === 'tiktok'
                 ? buildTikTokAuthorizeUrl(retryState.state, retryState.codeChallenge!, false)
-                : buildMetaAuthorizeUrl(flow, retryState.state, false);
+                : flow === 'tiktok_account_holder'
+                  ? buildTikTokAccountHolderAuthorizeUrl(retryState.state, false)
+                  : buildMetaAuthorizeUrl(flow, retryState.state, false);
           if (retryBuilt.ok) {
             setNonceCookie(res, retryState.nonce);
             pushSyncLog({
@@ -911,7 +1011,257 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         );
       }
 
-      // TikTok Login Kit v2
+      if (flow === 'tiktok_advertiser') {
+        const bizCfg = getTikTokBusinessConfig();
+        const tok = await exchangeTikTokAdvertiserCodeForToken(code, fetchFn);
+        const discovered = await getTikTokBusinessAdvertisers(
+          tok.accessToken,
+          bizCfg.appId,
+          bizCfg.appSecret,
+          fetchFn
+        ).catch(() => [] as Array<{ advertiserId: string; advertiserName: string }>);
+
+        const advertiserMap = new Map<string, string>();
+        for (const item of discovered) {
+          advertiserMap.set(item.advertiserId, item.advertiserName);
+        }
+        for (const advId of tok.advertiserIds) {
+          if (!advertiserMap.has(advId)) {
+            advertiserMap.set(advId, `TikTok Advertiser ${advId}`);
+          }
+        }
+        if (advertiserMap.size === 0) {
+          const fallbackId = `adv_${crypto.createHash('sha256').update(`${tenantId}:${bizCfg.appId}`).digest('hex').slice(0, 12)}`;
+          advertiserMap.set(fallbackId, 'TikTok Advertiser Account');
+        }
+
+        const allAdvertiserIds = Array.from(advertiserMap.keys());
+        const accessTokenEnc = encryptSocialToken(tok.accessToken);
+        const permissions = buildTikTokBusinessPermissionGrants('tiktok_advertiser', tok.scopes);
+
+        if (advertiserMap.size > 1) {
+          const candidates: PendingSocialSelectionCandidate[] = Array.from(advertiserMap.entries()).map(
+            ([advId, advName]) => {
+              const existing = findSocialAccountByProviderAndType(tenantId, 'tiktok', advId, 'tiktok_advertiser');
+              return {
+                candidateId: advId,
+                providerAccountId: advId,
+                accountName: advName,
+                accountType: 'tiktok_advertiser',
+                accessTokenEnc,
+                scope: tok.scopes.join(','),
+                permissions,
+                providerIdentifiers: {
+                  authMode: 'tiktok_advertiser',
+                  tokenEndpoint: '/open_api/v1.3/oauth2/access_token/',
+                  advertiserId: advId,
+                  advertiserIds: allAdvertiserIds.join(','),
+                  businessAppId: bizCfg.appId,
+                },
+                alreadyConnected: Boolean(existing && existing.status !== 'disconnected'),
+                existingEnabled: existing ? existing.enabled !== false : false,
+              };
+            }
+          );
+          const selection = createPendingSocialSelection({
+            tenantId,
+            userId,
+            userName,
+            platform: 'tiktok',
+            flow: 'tiktok_advertiser',
+            candidates,
+          });
+          pushSyncLog({
+            tenantId,
+            platform: 'tiktok',
+            action: 'oauth_discover_tiktok_advertiser',
+            status: 'ok',
+            message: `Discovered ${candidates.length} TikTok Advertiser account(s) awaiting Business Admin selection.`,
+          });
+          return res.status(200).type('html').send(
+            renderSocialOAuthCallbackHtml({
+              ok: true,
+              platform: 'tiktok',
+              pendingSelectionId: selection.id,
+              pendingCount: candidates.length,
+            })
+          );
+        }
+
+        const [[advertiserId, advertiserName]] = Array.from(advertiserMap.entries());
+        const existing = findSocialAccountByProviderAndType(
+          tenantId,
+          'tiktok',
+          advertiserId,
+          'tiktok_advertiser'
+        );
+        const alreadyActive = Boolean(existing && existing.status !== 'disconnected' && existing.enabled !== false);
+        if (!alreadyActive) {
+          const check = canConsumeResource(currentStore, tenantId, 'connectedSocialAccounts');
+          if (!check.allowed) {
+            return res.status(check.statusCode).type('html').send(
+              renderSocialOAuthCallbackHtml({
+                ok: false,
+                platform: 'tiktok',
+                error: check.message || 'Social account limit reached.',
+              })
+            );
+          }
+        }
+        const id = existing
+          ? existing.id
+          : `soc_ttadv_${crypto
+              .createHash('sha256')
+              .update(`${tenantId}:tiktok_advertiser:${advertiserId}`)
+              .digest('hex')
+              .slice(0, 12)}`;
+        const now = new Date().toISOString();
+        saveSocialAccount({
+          id,
+          tenantId,
+          platform: 'tiktok',
+          providerAccountId: advertiserId,
+          accountName: advertiserName,
+          accountType: 'tiktok_advertiser',
+          status: 'connected',
+          enabled: true,
+          permissions,
+          accessTokenEnc,
+          refreshSupported: false,
+          scope: tok.scopes.join(','),
+          providerIdentifiers: {
+            authMode: 'tiktok_advertiser',
+            tokenEndpoint: '/open_api/v1.3/oauth2/access_token/',
+            advertiserId,
+            advertiserIds: allAdvertiserIds.join(','),
+            businessAppId: bizCfg.appId,
+          },
+          connectedAt: existing?.connectedAt || now,
+          connectedBy: userName,
+          lastSyncAt: now,
+          lastError: undefined,
+        });
+
+        pushSyncLog({
+          tenantId,
+          accountId: id,
+          platform: 'tiktok',
+          action: 'oauth_connect_tiktok_advertiser',
+          status: 'ok',
+          message: `Connected TikTok Advertiser account ${advertiserName} (${advertiserId}).`,
+        });
+        auditLogger(
+          tenantId,
+          userName,
+          `Connected TikTok Advertiser account ${advertiserName}`,
+          'social_account',
+          id
+        );
+        return res.status(200).type('html').send(
+          renderSocialOAuthCallbackHtml({ ok: true, platform: 'tiktok', connectedCount: 1 })
+        );
+      }
+
+      if (flow === 'tiktok_account_holder') {
+        const bizCfg = getTikTokBusinessConfig();
+        const tok = await exchangeTikTokAccountHolderCodeForTokens(
+          code,
+          bizCfg.accountHolderRedirectUri,
+          fetchFn
+        );
+        const openId =
+          tok.openId ||
+          `ttb_${crypto.createHash('sha256').update(`${tenantId}:${tok.accessToken.slice(0, 24)}`).digest('hex').slice(0, 16)}`;
+        const profile = await getTikTokBusinessAccountProfile(tok.accessToken, openId, fetchFn).catch(() => ({
+          openId,
+          displayName: `TikTok Account ${openId.slice(0, 8)}`,
+          username: undefined,
+          avatarUrl: undefined,
+          followerCount: undefined,
+          likesCount: undefined,
+          videoCount: undefined,
+        }));
+        const existing = findSocialAccountByProviderAndType(
+          tenantId,
+          'tiktok',
+          profile.openId,
+          'tiktok_business_account'
+        );
+        const alreadyActive = Boolean(existing && existing.status !== 'disconnected' && existing.enabled !== false);
+        if (!alreadyActive) {
+          const check = canConsumeResource(currentStore, tenantId, 'connectedSocialAccounts');
+          if (!check.allowed) {
+            return res.status(check.statusCode).type('html').send(
+              renderSocialOAuthCallbackHtml({
+                ok: false,
+                platform: 'tiktok',
+                error: check.message || 'Social account limit reached.',
+              })
+            );
+          }
+        }
+        const id = existing
+          ? existing.id
+          : `soc_ttb_${crypto
+              .createHash('sha256')
+              .update(`${tenantId}:tiktok_business_account:${profile.openId}`)
+              .digest('hex')
+              .slice(0, 12)}`;
+        const now = new Date().toISOString();
+        saveSocialAccount({
+          id,
+          tenantId,
+          platform: 'tiktok',
+          providerAccountId: profile.openId,
+          accountName: profile.displayName,
+          username: profile.username,
+          accountType: 'tiktok_business_account',
+          avatarUrl: profile.avatarUrl,
+          status: 'connected',
+          enabled: true,
+          permissions: buildTikTokBusinessPermissionGrants('tiktok_account_holder', tok.scopes),
+          accessTokenEnc: encryptSocialToken(tok.accessToken),
+          refreshTokenEnc: tok.refreshToken ? encryptSocialToken(tok.refreshToken) : undefined,
+          tokenExpiresAt: tok.expiresAt,
+          refreshSupported: Boolean(tok.refreshToken),
+          scope: tok.scopes.join(','),
+          providerIdentifiers: {
+            authMode: 'tiktok_account_holder',
+            tokenEndpoint: '/open_api/v1.3/tt_user/oauth2/token/',
+            openId: profile.openId,
+            businessAppId: bizCfg.appId,
+            ...(tok.refreshExpiresAt ? { refreshTokenExpiresAt: tok.refreshExpiresAt } : {}),
+            ...(typeof profile.followerCount === 'number' ? { followerCount: String(profile.followerCount) } : {}),
+            ...(typeof profile.likesCount === 'number' ? { likesCount: String(profile.likesCount) } : {}),
+            ...(typeof profile.videoCount === 'number' ? { videoCount: String(profile.videoCount) } : {}),
+          },
+          connectedAt: existing?.connectedAt || now,
+          connectedBy: userName,
+          lastSyncAt: now,
+          lastError: undefined,
+        });
+
+        pushSyncLog({
+          tenantId,
+          accountId: id,
+          platform: 'tiktok',
+          action: 'oauth_connect_tiktok_account_holder',
+          status: 'ok',
+          message: `Connected TikTok Account Holder @${profile.username || profile.displayName}.`,
+        });
+        auditLogger(
+          tenantId,
+          userName,
+          `Connected TikTok Account Holder ${profile.displayName}`,
+          'social_account',
+          id
+        );
+        return res.status(200).type('html').send(
+          renderSocialOAuthCallbackHtml({ ok: true, platform: 'tiktok', connectedCount: 1 })
+        );
+      }
+
+      // Existing TikTok Login Kit v2 flow (preserved intact, scoped strictly to accountType='tiktok_user')
       const cfg = getTikTokConfig();
       const tok = await exchangeTikTokCodeForTokens(code, cfg.redirectUri, verified.codeVerifier, fetchFn);
       const grantedScopes = tok.scope
@@ -919,8 +1269,12 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         .map((s) => s.trim())
         .filter(Boolean);
       const profile = await getTikTokUserInfo(tok.accessToken, fetchFn, grantedScopes);
-      const existing = findSocialAccountByProvider('tiktok', profile.openId);
-      const sameTenantExisting = existing && existing.tenantId === tenantId ? existing : undefined;
+      const sameTenantExisting = findSocialAccountByProviderAndType(
+        tenantId,
+        'tiktok',
+        profile.openId,
+        'tiktok_user'
+      );
       const alreadyActive = Boolean(sameTenantExisting && sameTenantExisting.status !== 'disconnected' && sameTenantExisting.enabled !== false);
       if (!alreadyActive) {
         const check = canConsumeResource(currentStore, tenantId, 'connectedSocialAccounts');
@@ -953,6 +1307,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         refreshSupported: Boolean(tok.refreshToken),
         scope: grantedScopes.join(','),
         providerIdentifiers: {
+          authMode: 'tiktok_login_kit',
           openId: profile.openId,
           ...(profile.unionId ? { unionId: profile.unionId } : {}),
           ...(tok.refreshExpiresAt ? { refreshTokenExpiresAt: tok.refreshExpiresAt } : {}),
@@ -960,7 +1315,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
           ...(typeof profile.likesCount === 'number' ? { likesCount: String(profile.likesCount) } : {}),
           ...(typeof profile.videoCount === 'number' ? { videoCount: String(profile.videoCount) } : {}),
         },
-        connectedAt: existing?.connectedAt || now,
+        connectedAt: sameTenantExisting?.connectedAt || now,
         connectedBy: userName,
         lastSyncAt: now,
         lastError: undefined,
@@ -1046,7 +1401,9 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       const existing =
         cand.accountType === 'facebook_page'
           ? findSocialAccountByProvider('facebook', cand.providerAccountId)
-          : findSocialAccountByProviderAndType(selection.tenantId, 'instagram', cand.providerAccountId, 'instagram_business');
+          : cand.accountType === 'tiktok_advertiser'
+            ? findSocialAccountByProviderAndType(selection.tenantId, 'tiktok', cand.providerAccountId, 'tiktok_advertiser')
+            : findSocialAccountByProviderAndType(selection.tenantId, 'instagram', cand.providerAccountId, 'instagram_business');
       const isAlreadyActiveForTenant = Boolean(
         existing &&
           existing.tenantId === selection.tenantId &&
@@ -1144,6 +1501,48 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         } catch {
           // Keep connected even if webhook subscribe cannot be confirmed
         }
+        savedAccounts.push(findSocialAccountById(id) || record);
+      } else if (cand.accountType === 'tiktok_advertiser') {
+        const existing = findSocialAccountByProviderAndType(
+          selection.tenantId,
+          'tiktok',
+          cand.providerAccountId,
+          'tiktok_advertiser'
+        );
+        const id = existing
+          ? existing.id
+          : `soc_ttadv_${crypto
+              .createHash('sha256')
+              .update(`${selection.tenantId}:advertiser:${cand.providerAccountId}`)
+              .digest('hex')
+              .slice(0, 12)}`;
+        const record: SocialAccountRecord = {
+          id,
+          tenantId: selection.tenantId,
+          platform: 'tiktok',
+          providerAccountId: cand.providerAccountId,
+          accountName: cand.accountName,
+          username: cand.username,
+          accountType: 'tiktok_advertiser',
+          avatarUrl: cand.avatarUrl,
+          status: 'connected',
+          enabled: true,
+          permissions: cand.permissions,
+          accessTokenEnc: cand.accessTokenEnc,
+          tokenExpiresAt: cand.tokenExpiresAt,
+          refreshSupported: false,
+          scope: cand.scope,
+          providerIdentifiers: {
+            ...cand.providerIdentifiers,
+            authMode: 'tiktok_advertiser',
+            advertiserId: cand.providerAccountId,
+          },
+          connectedAt: existing?.connectedAt || now,
+          connectedBy: req.auth!.name,
+          lastSyncAt: now,
+          lastError: undefined,
+        };
+        saveSocialAccount(record);
         savedAccounts.push(findSocialAccountById(id) || record);
       } else {
         const existing = findSocialAccountByProviderAndType(
@@ -1268,6 +1667,11 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     if (!account.accessTokenEnc) {
       throw new TikTokApiError('TikTok account is disconnected. Reconnect via OAuth.', 401, 'access_token_invalid');
     }
+    // TikTok for Business Advertiser tokens are long-lived Marketing API tokens (no refresh_token).
+    if (isTikTokAdvertiserAccount(account)) {
+      return decryptSocialToken(account.accessTokenEnc);
+    }
+
     const expiresMs = account.tokenExpiresAt ? new Date(account.tokenExpiresAt).getTime() : NaN;
     const isNearExpiry = Number.isFinite(expiresMs) && expiresMs - Date.now() <= 5 * 60 * 1000;
 
@@ -1277,7 +1681,10 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
 
     try {
       const refreshTok = decryptSocialToken(account.refreshTokenEnc);
-      const refreshed = await refreshTikTokAccessToken(refreshTok, fetchFn);
+      const isBusinessHolder = isTikTokBusinessAccount(account);
+      const refreshed = isBusinessHolder
+        ? await refreshTikTokAccountHolderAccessToken(refreshTok, fetchFn)
+        : await refreshTikTokAccessToken(refreshTok, fetchFn);
       const granted = refreshed.scope
         .split(/[,\s]+/)
         .map((s) => s.trim())
@@ -1291,7 +1698,11 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         lastError: undefined,
         status: 'connected',
         scope: granted.length ? granted.join(',') : account.scope,
-        permissions: granted.length ? buildPermissionGrants('tiktok', granted) : account.permissions,
+        permissions: granted.length
+          ? isBusinessHolder
+            ? buildTikTokBusinessPermissionGrants('tiktok_account_holder', granted)
+            : buildPermissionGrants('tiktok', granted)
+          : account.permissions,
         providerIdentifiers: {
           ...account.providerIdentifiers,
           ...(refreshed.refreshExpiresAt ? { refreshTokenExpiresAt: refreshed.refreshExpiresAt } : {}),
@@ -1301,9 +1712,11 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         tenantId: account.tenantId,
         accountId: account.id,
         platform: 'tiktok',
-        action: 'token_auto_refresh',
+        action: isBusinessHolder ? 'token_auto_refresh_tiktok_account_holder' : 'token_auto_refresh',
         status: 'ok',
-        message: 'TikTok access token refreshed automatically before expiry.',
+        message: isBusinessHolder
+          ? 'TikTok Business Account Holder access token refreshed automatically before expiry.'
+          : 'TikTok access token refreshed automatically before expiry.',
       });
       return refreshed.accessToken;
     } catch (err) {
@@ -1328,11 +1741,44 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
 
     try {
       if (account.platform === 'tiktok') {
+        if (isTikTokAdvertiserAccount(account)) {
+          if (!account.accessTokenEnc) {
+            return res.status(400).json({ error: 'Account is disconnected. Reconnect via TikTok Advertiser OAuth.' });
+          }
+          const accessToken = decryptSocialToken(account.accessTokenEnc);
+          const ttBizCfg = getTikTokBusinessConfig();
+          const advertisers = await getTikTokBusinessAdvertisers(
+            accessToken,
+            ttBizCfg.appId,
+            ttBizCfg.appSecret,
+            fetchFn
+          );
+          const matched = advertisers.find((a) => a.advertiserId === account.providerAccountId);
+          const updated = updateSocialAccountTokens(account.id, {
+            accountName: matched?.advertiserName || account.accountName,
+            lastRefreshAt: now,
+            lastError: undefined,
+            status: 'connected',
+          });
+          pushSyncLog({
+            tenantId: account.tenantId,
+            accountId: account.id,
+            platform: 'tiktok',
+            action: 'token_verify_tiktok_advertiser',
+            status: 'ok',
+            message: 'TikTok Advertiser Marketing API token verified.',
+          });
+          return res.json({ account: toFreshPublicAccount(updated!) });
+        }
+
         if (!account.refreshTokenEnc) {
           return res.status(400).json({ error: 'No refresh token stored. Please reconnect this TikTok account.' });
         }
         const refreshTok = decryptSocialToken(account.refreshTokenEnc);
-        const refreshed = await refreshTikTokAccessToken(refreshTok, fetchFn);
+        const isBusinessHolder = isTikTokBusinessAccount(account);
+        const refreshed = isBusinessHolder
+          ? await refreshTikTokAccountHolderAccessToken(refreshTok, fetchFn)
+          : await refreshTikTokAccessToken(refreshTok, fetchFn);
         const granted = refreshed.scope
           .split(/[,\s]+/)
           .map((s) => s.trim())
@@ -1345,7 +1791,11 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
           lastError: undefined,
           status: 'connected',
           scope: granted.length ? granted.join(',') : account.scope,
-          permissions: granted.length ? buildPermissionGrants('tiktok', granted) : account.permissions,
+          permissions: granted.length
+            ? isBusinessHolder
+              ? buildTikTokBusinessPermissionGrants('tiktok_account_holder', granted)
+              : buildPermissionGrants('tiktok', granted)
+            : account.permissions,
           providerIdentifiers: {
             ...account.providerIdentifiers,
             ...(refreshed.refreshExpiresAt ? { refreshTokenExpiresAt: refreshed.refreshExpiresAt } : {}),
@@ -1355,11 +1805,13 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
           tenantId: account.tenantId,
           accountId: account.id,
           platform: 'tiktok',
-          action: 'token_refresh',
+          action: isBusinessHolder ? 'token_refresh_tiktok_account_holder' : 'token_refresh',
           status: 'ok',
-          message: 'TikTok access token refreshed.',
+          message: isBusinessHolder
+            ? 'TikTok Account Holder access token refreshed.'
+            : 'TikTok access token refreshed.',
         });
-        return res.json({ account: toPublicSocialAccount(updated!) });
+        return res.json({ account: toFreshPublicAccount(updated!) });
       }
 
       if (!account.accessTokenEnc) {
@@ -1438,7 +1890,65 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     try {
       const token = decryptSocialToken(account.accessTokenEnc);
       if (account.platform === 'tiktok') {
+        if (isTikTokAdvertiserAccount(account)) {
+          const ttBizCfg = getTikTokBusinessConfig();
+          const advertisers = await getTikTokBusinessAdvertisers(
+            token,
+            ttBizCfg.appId,
+            ttBizCfg.appSecret,
+            fetchFn
+          );
+          const matched = advertisers.find((a) => a.advertiserId === account.providerAccountId);
+          const updated = updateSocialAccountTokens(account.id, {
+            accountName: matched?.advertiserName || account.accountName,
+            status: 'connected',
+            lastSyncAt: new Date().toISOString(),
+            lastError: undefined,
+          });
+          pushSyncLog({
+            tenantId: account.tenantId,
+            accountId: account.id,
+            platform: 'tiktok',
+            action: 'sync_tiktok_advertiser',
+            status: 'ok',
+            message: `Synced TikTok Advertiser account ${matched?.advertiserName || account.providerAccountId}.`,
+          });
+          return res.json({ account: toFreshPublicAccount(updated!) });
+        }
+
         const freshTok = await ensureFreshTikTokToken(account);
+        if (isTikTokBusinessAccount(account)) {
+          const profile = await getTikTokBusinessAccountProfile(freshTok, account.providerAccountId, fetchFn);
+          const updated = updateSocialAccountTokens(account.id, {
+            accountName: profile.displayName || account.accountName,
+            username: profile.username || account.username,
+            avatarUrl: profile.avatarUrl || account.avatarUrl,
+            status: 'connected',
+            lastSyncAt: new Date().toISOString(),
+            lastError: undefined,
+            providerIdentifiers: {
+              ...account.providerIdentifiers,
+              ...(typeof profile.followerCount === 'number'
+                ? { followerCount: String(profile.followerCount) }
+                : {}),
+              ...(typeof profile.followingCount === 'number'
+                ? { followingCount: String(profile.followingCount) }
+                : {}),
+              ...(typeof profile.likesCount === 'number' ? { likesCount: String(profile.likesCount) } : {}),
+              ...(typeof profile.videoCount === 'number' ? { videoCount: String(profile.videoCount) } : {}),
+            },
+          });
+          pushSyncLog({
+            tenantId: account.tenantId,
+            accountId: account.id,
+            platform: 'tiktok',
+            action: 'sync_tiktok_account_holder',
+            status: 'ok',
+            message: `Synced TikTok Account Holder profile (${profile.videoCount ?? 0} videos, ${profile.followerCount ?? 0} followers).`,
+          });
+          return res.json({ account: toFreshPublicAccount(updated!) });
+        }
+
         const scopes = (account.scope || '')
           .split(/[,\s]+/)
           .map((s) => s.trim())
@@ -1966,6 +2476,12 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
           : await listInstagramMedia(account.providerAccountId, token, limit, fetchFn);
         return res.json({ platform: 'instagram', posts });
       }
+      if (isTikTokAdvertiserAccount(account)) {
+        return res.status(400).json({
+          error:
+            'TikTok Advertiser Marketing API accounts do not support creator video listing. Connect an organic TikTok account (Login Kit or Account Holder) to list videos.',
+        });
+      }
       const posts = await listTikTokVideos(await ensureFreshTikTokToken(account), limit, fetchFn);
       return res.json({ platform: 'tiktok', posts });
     } catch (err) {
@@ -2208,6 +2724,11 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         }
 
         // TikTok (Content Posting API v2 — video + JPEG/WebP photo carousels)
+        if (isTikTokAdvertiserAccount(target)) {
+          throw new Error(
+            'TikTok Advertiser Marketing API accounts cannot publish organic TikTok posts via Content Posting API. Connect an organic TikTok account instead.'
+          );
+        }
         const ttToken = await ensureFreshTikTokToken(target);
         if (input.videoUrl) {
           const created = await initTikTokVideoPublish(
@@ -2467,6 +2988,11 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
           );
           extId = created.id;
         } else {
+          if (isTikTokAdvertiserAccount(target)) {
+            throw new Error(
+              'TikTok Advertiser Marketing API accounts cannot publish organic TikTok posts via Content Posting API.'
+            );
+          }
           const ttToken = await ensureFreshTikTokToken(target);
           if (videoUrl) {
             const created = await initTikTokVideoPublish(
@@ -2769,6 +3295,11 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     }
 
     // TikTok Content Posting API v2
+    if (isTikTokAdvertiserAccount(account)) {
+      throw new Error(
+        'TikTok Advertiser Marketing API accounts cannot publish organic TikTok posts via Content Posting API.'
+      );
+    }
     const ttToken = await ensureFreshTikTokToken(account);
     const ttMode = target.tiktokMode || item.tiktokMode || 'direct';
     const ttPrivacy = target.tiktokPrivacyLevel || item.tiktokPrivacyLevel;
@@ -3262,7 +3793,26 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     try {
       const token = decryptSocialToken(account.accessTokenEnc);
       if (account.platform === 'tiktok') {
+        if (isTikTokAdvertiserAccount(account)) {
+          return res.status(400).json({
+            error:
+              'TikTok Advertiser accounts use TikTok Marketing API ad reporting rather than organic creator Display API totals.',
+          });
+        }
         const freshTok = await ensureFreshTikTokToken(account);
+        if (isTikTokBusinessAccount(account)) {
+          const profile = await getTikTokBusinessAccountProfile(freshTok, account.providerAccountId, fetchFn);
+          return res.json({
+            platform: 'tiktok',
+            note: 'TikTok Business Account Holder organic totals via TikTok Business API v1.3.',
+            metrics: [
+              { name: 'follower_count', title: 'Followers', period: 'lifetime', value: profile.followerCount ?? null },
+              { name: 'following_count', title: 'Following', period: 'lifetime', value: profile.followingCount ?? null },
+              { name: 'likes_count', title: 'Total Likes', period: 'lifetime', value: profile.likesCount ?? null },
+              { name: 'video_count', title: 'Videos', period: 'lifetime', value: profile.videoCount ?? null },
+            ],
+          });
+        }
         const scopes = (account.scope || '')
           .split(/[,\s]+/)
           .map((s) => s.trim())
@@ -3317,6 +3867,11 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     if (account.platform !== 'tiktok') {
       return res.status(400).json({ error: 'Creator info query is only available for TikTok accounts.' });
     }
+    if (isTikTokAdvertiserAccount(account)) {
+      return res.status(400).json({
+        error: 'Creator info query is not supported for TikTok Advertiser Marketing API accounts.',
+      });
+    }
     try {
       const token = await ensureFreshTikTokToken(account);
       const info = await queryTikTokCreatorInfo(token, fetchFn);
@@ -3331,6 +3886,11 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     if (!account) return;
     if (account.platform !== 'tiktok') {
       return res.status(400).json({ error: 'Publish status check is only available for TikTok accounts.' });
+    }
+    if (isTikTokAdvertiserAccount(account)) {
+      return res.status(400).json({
+        error: 'Publish status check is not supported for TikTok Advertiser Marketing API accounts.',
+      });
     }
     const publishId = String(req.query.publishId || '').trim();
     if (!publishId) {

@@ -21,6 +21,8 @@ export const INSTAGRAM_API_BASE = 'https://api.instagram.com';
 export const INSTAGRAM_GRAPH_BASE = 'https://graph.instagram.com';
 export const TIKTOK_AUTH_BASE = 'https://www.tiktok.com';
 export const TIKTOK_API_BASE = 'https://open.tiktokapis.com';
+export const TIKTOK_BUSINESS_AUTH_BASE = 'https://business-api.tiktok.com';
+export const TIKTOK_BUSINESS_API_BASE = 'https://business-api.tiktok.com';
 
 function env(name: string): string {
   return (process.env[name] || '').trim();
@@ -104,6 +106,37 @@ export function getTikTokConfig(): TikTokConfig {
   };
 }
 
+/**
+ * TikTok for Business Developer App configuration (Business API v1.3).
+ * Supports two separate OAuth authorization flows with dedicated callback routes:
+ *  1) Advertiser Authorization        -> /api/v1/social/oauth/callback/tiktok_advertiser
+ *     Token exchange: POST https://business-api.tiktok.com/open_api/v1.3/oauth2/access_token/
+ *  2) TikTok Account Holder (Organic) -> /api/v1/social/oauth/callback/tiktok_account_holder
+ *     Token exchange: POST https://business-api.tiktok.com/open_api/v1.3/tt_user/oauth2/token/
+ */
+export interface TikTokBusinessConfig {
+  appId: string;
+  appSecret: string;
+  advertiserRedirectUri: string;
+  accountHolderRedirectUri: string;
+  stateSecret: string;
+}
+
+export function getTikTokBusinessConfig(): TikTokBusinessConfig {
+  const base = appBaseUrl();
+  return {
+    appId: env('TIKTOK_BUSINESS_APP_ID'),
+    appSecret: env('TIKTOK_BUSINESS_APP_SECRET'),
+    advertiserRedirectUri:
+      env('TIKTOK_ADVERTISER_REDIRECT_URI') ||
+      (base ? `${base}/api/v1/social/oauth/callback/tiktok_advertiser` : ''),
+    accountHolderRedirectUri:
+      env('TIKTOK_ACCOUNT_HOLDER_REDIRECT_URI') ||
+      (base ? `${base}/api/v1/social/oauth/callback/tiktok_account_holder` : ''),
+    stateSecret: env('SOCIAL_STATE_SECRET') || env('GHL_STATE_SECRET') || env('AUTH_SESSION_SECRET'),
+  };
+}
+
 export function isMetaConfigured(): boolean {
   const cfg = getMetaConfig();
   return Boolean(cfg.appId && cfg.appSecret);
@@ -117,6 +150,11 @@ export function isInstagramLoginConfigured(): boolean {
 export function isTikTokConfigured(): boolean {
   const cfg = getTikTokConfig();
   return Boolean(cfg.clientKey && cfg.clientSecret);
+}
+
+export function isTikTokBusinessConfigured(): boolean {
+  const cfg = getTikTokBusinessConfig();
+  return Boolean(cfg.appId && cfg.appSecret);
 }
 
 export function isSocialPlatformConfigured(platform: SocialPlatform): boolean {
@@ -150,6 +188,20 @@ export function getMissingInstagramLoginConfig(): string[] {
   if (!cfg.appId) missing.push('INSTAGRAM_APP_ID');
   if (!cfg.appSecret) missing.push('INSTAGRAM_APP_SECRET');
   if (!cfg.redirectUri) missing.push('INSTAGRAM_REDIRECT_URI');
+  return missing;
+}
+
+export function getMissingTikTokBusinessConfig(flow?: 'tiktok_advertiser' | 'tiktok_account_holder'): string[] {
+  const cfg = getTikTokBusinessConfig();
+  const missing: string[] = [];
+  if (!cfg.appId) missing.push('TIKTOK_BUSINESS_APP_ID');
+  if (!cfg.appSecret) missing.push('TIKTOK_BUSINESS_APP_SECRET');
+  if ((!flow || flow === 'tiktok_advertiser') && !cfg.advertiserRedirectUri) {
+    missing.push('TIKTOK_ADVERTISER_REDIRECT_URI');
+  }
+  if ((!flow || flow === 'tiktok_account_holder') && !cfg.accountHolderRedirectUri) {
+    missing.push('TIKTOK_ACCOUNT_HOLDER_REDIRECT_URI');
+  }
   return missing;
 }
 

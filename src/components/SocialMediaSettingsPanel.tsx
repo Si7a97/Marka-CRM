@@ -200,6 +200,32 @@ export function SocialMediaSettingsPanel({
               : 'Blocked unexpected OAuth redirect: Instagram Login must use www.instagram.com/oauth/authorize with /callback/instagram_login.'
           );
         }
+      } else if (platform === 'tiktok_advertiser') {
+        const parsed = new URL(res.url);
+        const cb = (parsed.searchParams.get('redirect_uri') || '').trim().replace(/\/+$/, '');
+        if (
+          parsed.host !== 'business-api.tiktok.com' ||
+          !cb.endsWith('/api/v1/social/oauth/callback/tiktok_advertiser')
+        ) {
+          throw new Error(
+            isAr
+              ? 'تم إيقاف الربط لأن رابط التفويض لا يطابق مسار TikTok Advertiser.'
+              : 'Blocked unexpected OAuth redirect: TikTok Advertiser must use business-api.tiktok.com with /callback/tiktok_advertiser.'
+          );
+        }
+      } else if (platform === 'tiktok_account_holder') {
+        const parsed = new URL(res.url);
+        const cb = (parsed.searchParams.get('redirect_uri') || '').trim().replace(/\/+$/, '');
+        if (
+          parsed.host !== 'www.tiktok.com' ||
+          !cb.endsWith('/api/v1/social/oauth/callback/tiktok_account_holder')
+        ) {
+          throw new Error(
+            isAr
+              ? 'تم إيقاف الربط لأن رابط التفويض لا يطابق مسار TikTok Account Holder.'
+              : 'Blocked unexpected OAuth redirect: TikTok Account Holder must use www.tiktok.com with /callback/tiktok_account_holder.'
+          );
+        }
       }
       const popup = window.open(res.url, `marka_oauth_${platform}`, 'width=640,height=720');
       if (!popup) {
@@ -362,6 +388,8 @@ export function SocialMediaSettingsPanel({
     activePlatform === 'instagram'
       ? `${window.location.origin}${overview.instagramLoginCallbackPath || '/api/v1/social/oauth/callback/instagram_login'}`
       : `${window.location.origin}${overview.callbackPaths[activePlatform]}`;
+  const displayTikTokAdvertiserCallbackUrl = `${window.location.origin}${overview.tiktokAdvertiserCallbackPath || '/api/v1/social/oauth/callback/tiktok_advertiser'}`;
+  const displayTikTokAccountHolderCallbackUrl = `${window.location.origin}${overview.tiktokAccountHolderCallbackPath || '/api/v1/social/oauth/callback/tiktok_account_holder'}`;
   const displayWebhookUrl =
     activePlatform === 'tiktok'
       ? `${window.location.origin}/api/v1/webhooks/social/tiktok`
@@ -916,6 +944,46 @@ export function SocialMediaSettingsPanel({
                     <span>{isAr ? 'عبر Facebook (القديم)' : 'Via Facebook (Legacy)'}</span>
                   </button>
                 )}
+                {activePlatform === 'tiktok' && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={
+                        !canManageConnections ||
+                        !overview.tiktokBusinessConfigured ||
+                        !overview.encryptionConfigured ||
+                        connecting !== null
+                      }
+                      onClick={() => void handleConnect('tiktok_advertiser')}
+                      className="ar-btn-secondary px-3 py-2 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
+                    >
+                      {connecting === 'tiktok_advertiser' ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <ExternalLink className="w-3 h-3" />
+                      )}
+                      <span>{isAr ? 'ربط مُعلن TikTok Business' : 'Connect Advertiser'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={
+                        !canManageConnections ||
+                        !overview.tiktokBusinessConfigured ||
+                        !overview.encryptionConfigured ||
+                        connecting !== null
+                      }
+                      onClick={() => void handleConnect('tiktok_account_holder')}
+                      className="ar-btn-secondary px-3 py-2 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-50"
+                    >
+                      {connecting === 'tiktok_account_holder' ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <ExternalLink className="w-3 h-3" />
+                      )}
+                      <span>{isAr ? 'ربط حساب TikTok Business العضوي' : 'Connect Account Holder'}</span>
+                    </button>
+                  </>
+                )}
               </div>
             </div>
 
@@ -963,7 +1031,36 @@ export function SocialMediaSettingsPanel({
             {/* Official Callback & Webhook URLs */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
               {[
-                { key: 'cb', label: isAr ? 'رابط OAuth Callback' : 'OAuth Redirect URI', value: displayCallbackUrl },
+                {
+                  key: 'cb',
+                  label:
+                    activePlatform === 'tiktok'
+                      ? isAr
+                        ? 'رابط OAuth Callback (Login Kit v2)'
+                        : 'OAuth Redirect URI (Login Kit v2)'
+                      : isAr
+                        ? 'رابط OAuth Callback'
+                        : 'OAuth Redirect URI',
+                  value: displayCallbackUrl,
+                },
+                ...(activePlatform === 'tiktok'
+                  ? [
+                      {
+                        key: 'tt_adv_cb',
+                        label: isAr
+                          ? 'رابط TikTok Advertiser Redirect URL (v1.3)'
+                          : 'TikTok Advertiser Redirect URL (v1.3)',
+                        value: displayTikTokAdvertiserCallbackUrl,
+                      },
+                      {
+                        key: 'tt_holder_cb',
+                        label: isAr
+                          ? 'رابط TikTok Account Holder Redirect URL (v1.3)'
+                          : 'TikTok Account Holder Redirect URL (v1.3)',
+                        value: displayTikTokAccountHolderCallbackUrl,
+                      },
+                    ]
+                  : []),
                 { key: 'wh', label: isAr ? 'رابط Webhook الموقّع' : 'Signed Webhook URL', value: displayWebhookUrl },
               ].map((item) => (
                 <div
@@ -997,6 +1094,35 @@ export function SocialMediaSettingsPanel({
                 </div>
               ))}
             </div>
+            {activePlatform === 'tiktok' && (overview.tiktokBusinessMissingConfig || []).length > 0 && (
+              <div
+                className="rounded-lg p-3 border text-xs space-y-1.5"
+                style={{
+                  backgroundColor: 'var(--ar-surface-muted)',
+                  borderColor: 'var(--ar-border-subtle)',
+                  color: 'var(--ar-text)',
+                }}
+              >
+                <div className="font-semibold flex items-center gap-1.5" style={{ color: 'var(--ar-text-secondary)' }}>
+                  <ShieldAlert className="w-3.5 h-3.5" style={{ color: 'var(--ar-warning)' }} />
+                  <span>
+                    {isAr
+                      ? 'لتفعيل مساري TikTok for Business (Advertiser & Account Holder)، أضف المتغيرات التالية على الخادم:'
+                      : 'To enable TikTok for Business (Advertiser & Account Holder) flows, configure on the server:'}
+                  </span>
+                </div>
+                <div className="font-mono text-[11px] flex flex-wrap gap-1.5" dir="ltr">
+                  {(overview.tiktokBusinessMissingConfig || []).map((key) => (
+                    <span
+                      key={key}
+                      className="px-1.5 py-0.5 rounded bg-[var(--ar-surface)] border border-[var(--ar-border)] break-all"
+                    >
+                      {key}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Connected & Discovered Accounts with CRM Enable/Disable Toggle */}
@@ -1083,6 +1209,24 @@ export function SocialMediaSettingsPanel({
                                     : isAr
                                       ? 'عبر Facebook'
                                       : 'via Facebook'}
+                                </span>
+                              )}
+                              {acc.platform === 'tiktok' && (
+                                <span
+                                  className="px-1.5 py-0.5 rounded text-[10px] font-medium"
+                                  style={{ backgroundColor: 'var(--ar-primary-soft)', color: 'var(--ar-primary-ink)' }}
+                                >
+                                  {acc.accountType === 'tiktok_advertiser'
+                                    ? isAr
+                                      ? 'Advertiser API (v1.3)'
+                                      : 'Advertiser API'
+                                    : acc.accountType === 'tiktok_business_account'
+                                      ? isAr
+                                        ? 'TikTok Account Holder (v1.3)'
+                                        : 'Account Holder (v1.3)'
+                                      : isAr
+                                        ? 'Login Kit v2'
+                                        : 'Login Kit v2'}
                                 </span>
                               )}
                             </div>
@@ -1212,7 +1356,13 @@ export function SocialMediaSettingsPanel({
                                 disabled={connecting !== null}
                                 onClick={() =>
                                   void handleConnect(
-                                    acc.accountType === 'instagram_login' ? 'instagram_login' : acc.platform
+                                    acc.accountType === 'instagram_login'
+                                      ? 'instagram_login'
+                                      : acc.accountType === 'tiktok_advertiser'
+                                        ? 'tiktok_advertiser'
+                                        : acc.accountType === 'tiktok_business_account'
+                                          ? 'tiktok_account_holder'
+                                          : acc.platform
                                   )
                                 }
                                 className="ar-btn-primary px-2.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"

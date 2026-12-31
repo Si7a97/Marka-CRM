@@ -33,7 +33,13 @@ const MAX_PUBLISHED_POSTS = 500;
 const MAX_CONTENT_ITEMS = 500;
 const WEBHOOK_DEDUPE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
-export type SocialAccountType = 'facebook_page' | 'instagram_business' | 'instagram_login' | 'tiktok_user';
+export type SocialAccountType =
+  | 'facebook_page'
+  | 'instagram_business'
+  | 'instagram_login'
+  | 'tiktok_user'
+  | 'tiktok_advertiser'
+  | 'tiktok_business_account';
 
 export interface SocialAccountRecord {
   id: string;

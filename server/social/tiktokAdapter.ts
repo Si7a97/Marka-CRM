@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { TIKTOK_API_BASE } from './socialConfig.ts';
+import { TIKTOK_API_BASE, TIKTOK_BUSINESS_API_BASE } from './socialConfig.ts';
 
 /**
  * Official TikTok API v2 adapter (Login Kit + Display API + Content Posting API).
@@ -500,4 +500,117 @@ export function verifyTikTokWebhookSignature(
   const expectedBuf = crypto.createHmac('sha256', clientSecret).update(signedPayload, 'utf8').digest();
   const providedBuf = Buffer.from(signature, 'hex');
   return expectedBuf.length === providedBuf.length && crypto.timingSafeEqual(expectedBuf, providedBuf);
+}
+
+export interface TikTokBusinessAdvertiserInfo {
+  advertiserId: string;
+  advertiserName: string;
+}
+
+/**
+ * Queries authorized advertisers for a TikTok for Business Advertiser access token.
+ * GET https://business-api.tiktok.com/open_api/v1.3/oauth2/advertiser/get/
+ */
+export async function getTikTokBusinessAdvertisers(
+  accessToken: string,
+  appId: string,
+  appSecret: string,
+  fetchFn: typeof fetch = fetch
+): Promise<TikTokBusinessAdvertiserInfo[]> {
+  const url = new URL(`${TIKTOK_BUSINESS_API_BASE}/open_api/v1.3/oauth2/advertiser/get/`);
+  url.searchParams.set('app_id', appId);
+  url.searchParams.set('secret', appSecret);
+  const res = await fetchFn(url.toString(), {
+    method: 'GET',
+    headers: { 'Access-Token': accessToken },
+  });
+  const json = (await res.json().catch(() => ({}))) as {
+    code?: number;
+    message?: string;
+    data?: {
+      list?: Array<{ advertiser_id?: string | number; advertiser_name?: string }>;
+    };
+  };
+  if (!res.ok || (typeof json.code === 'number' && json.code !== 0)) {
+    throw new TikTokApiError(
+      json.message || `TikTok Business advertiser lookup failed (HTTP ${res.status}).`,
+      res.status,
+      typeof json.code === 'number' ? String(json.code) : undefined
+    );
+  }
+  return (json.data?.list || [])
+    .filter((item) => item.advertiser_id !== undefined && String(item.advertiser_id).trim() !== '')
+    .map((item) => {
+      const id = String(item.advertiser_id).trim();
+      return {
+        advertiserId: id,
+        advertiserName: String(item.advertiser_name || '').trim() || `TikTok Advertiser ${id}`,
+      };
+    });
+}
+
+/**
+ * Fetches organic TikTok Account Holder profile via TikTok Business API v1.3.
+ * GET https://business-api.tiktok.com/open_api/v1.3/business/get/
+ */
+export async function getTikTokBusinessAccountProfile(
+  accessToken: string,
+  businessId: string,
+  fetchFn: typeof fetch = fetch
+): Promise<TikTokUserProfile> {
+  const fields = JSON.stringify([
+    'username',
+    'display_name',
+    'profile_image',
+    'followers_count',
+    'following_count',
+    'total_likes',
+    'videos_count',
+    'bio_description',
+    'profile_deep_link',
+    'is_business_account',
+  ]);
+  const url = new URL(`${TIKTOK_BUSINESS_API_BASE}/open_api/v1.3/business/get/`);
+  url.searchParams.set('business_id', businessId);
+  url.searchParams.set('fields', fields);
+
+  const res = await fetchFn(url.toString(), {
+    method: 'GET',
+    headers: { 'Access-Token': accessToken },
+  });
+  const json = (await res.json().catch(() => ({}))) as {
+    code?: number;
+    message?: string;
+    data?: {
+      username?: string;
+      display_name?: string;
+      profile_image?: string;
+      followers_count?: number;
+      following_count?: number;
+      total_likes?: number;
+      videos_count?: number;
+      bio_description?: string;
+      profile_deep_link?: string;
+    };
+  };
+  if (!res.ok || (typeof json.code === 'number' && json.code !== 0)) {
+    throw new TikTokApiError(
+      json.message || `TikTok Business Account profile lookup failed (HTTP ${res.status}).`,
+      res.status,
+      typeof json.code === 'number' ? String(json.code) : undefined
+    );
+  }
+  const d = json.data || {};
+  return {
+    openId: businessId,
+    displayName: d.display_name || d.username || `TikTok Account ${businessId.slice(0, 8)}`,
+    username: d.username,
+    avatarUrl: d.profile_image,
+    bioDescription: d.bio_description,
+    profileDeepLink: d.profile_deep_link,
+    followerCount: typeof d.followers_count === 'number' ? d.followers_count : undefined,
+    followingCount: typeof d.following_count === 'number' ? d.following_count : undefined,
+    likesCount: typeof d.total_likes === 'number' ? d.total_likes : undefined,
+    videoCount: typeof d.videos_count === 'number' ? d.videos_count : undefined,
+  };
 }

@@ -1,7 +1,11 @@
 import type { SocialPlatform } from '../../src/types.ts';
 
 export type ScopeRequirement = 'standard' | 'app_review' | 'business_verification';
-export type SocialOAuthMode = SocialPlatform | 'instagram_login';
+export type SocialOAuthMode =
+  | SocialPlatform
+  | 'instagram_login'
+  | 'tiktok_advertiser'
+  | 'tiktok_account_holder';
 
 export interface SocialScopeDefinition {
   scope: string;
@@ -156,6 +160,38 @@ export const OAUTH_SCOPE_CONFIGS: Record<SocialOAuthMode, OAuthScopeConfig> = {
     ],
     unsupported: [],
   },
+
+  tiktok_advertiser: {
+    mode: 'tiktok_advertiser',
+    required: [
+      {
+        scope: 'advertiser.management',
+        label: 'Advertiser account access (configured in TikTok for Business App)',
+        required: true,
+        requirement: 'app_review',
+      },
+    ],
+    optional: [
+      { scope: 'ad.reporting', label: 'Campaign reporting & insights', required: false, requirement: 'app_review' },
+      { scope: 'lead.management', label: 'Lead generation & CRM sync', required: false, requirement: 'app_review' },
+    ],
+    unsupported: [],
+  },
+
+  tiktok_account_holder: {
+    mode: 'tiktok_account_holder',
+    required: [
+      { scope: 'user.info.basic', label: 'Basic TikTok account profile', required: true, requirement: 'standard' },
+    ],
+    optional: [
+      { scope: 'user.info.username', label: 'Account username & handle', required: false, requirement: 'standard' },
+      { scope: 'user.info.stats', label: 'Follower, following & video stats', required: false, requirement: 'standard' },
+      { scope: 'user.account.type', label: 'Business/Personal account type', required: false, requirement: 'standard' },
+      { scope: 'video.list', label: 'List organic videos', required: false, requirement: 'standard' },
+      { scope: 'video.publish', label: 'Publish organic videos', required: false, requirement: 'app_review' },
+    ],
+    unsupported: [],
+  },
 };
 
 /**
@@ -170,6 +206,16 @@ export const SOCIAL_SCOPES: Record<SocialPlatform, SocialScopeDefinition[]> = {
 export const INSTAGRAM_LOGIN_SCOPES: SocialScopeDefinition[] = [
   ...OAUTH_SCOPE_CONFIGS.instagram_login.required,
   ...OAUTH_SCOPE_CONFIGS.instagram_login.optional,
+];
+
+export const TIKTOK_ADVERTISER_SCOPES: SocialScopeDefinition[] = [
+  ...OAUTH_SCOPE_CONFIGS.tiktok_advertiser.required,
+  ...OAUTH_SCOPE_CONFIGS.tiktok_advertiser.optional,
+];
+
+export const TIKTOK_ACCOUNT_HOLDER_SCOPES: SocialScopeDefinition[] = [
+  ...OAUTH_SCOPE_CONFIGS.tiktok_account_holder.required,
+  ...OAUTH_SCOPE_CONFIGS.tiktok_account_holder.optional,
 ];
 
 /**
@@ -225,7 +271,8 @@ export function evaluateOptionalScopeFallback(
 ): { shouldFallback: boolean; offendingScopes: string[]; requiredConflicts: string[] } {
   const isInvalidScopeError =
     /invalid\s+scopes?/i.test(errorText) ||
-    (mode === 'tiktok' && /invalid_scope|scope_not_authorized|scope_permission_missed/i.test(errorText));
+    ((mode === 'tiktok' || mode === 'tiktok_account_holder') &&
+      /invalid_scope|scope_not_authorized|scope_permission_missed/i.test(errorText));
   if (!isInvalidScopeError) {
     return { shouldFallback: false, offendingScopes: [], requiredConflicts: [] };
   }

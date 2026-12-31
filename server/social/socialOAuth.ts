@@ -3,6 +3,7 @@ import { getScopesForOAuthFlow } from './socialCatalog.ts';
 import {
   getInstagramLoginConfig,
   getMetaConfig,
+  getTikTokBusinessConfig,
   getTikTokConfig,
   INSTAGRAM_API_BASE,
   INSTAGRAM_GRAPH_BASE,
@@ -11,11 +12,17 @@ import {
   META_OAUTH_DIALOG_BASE,
   TIKTOK_API_BASE,
   TIKTOK_AUTH_BASE,
+  TIKTOK_BUSINESS_API_BASE,
+  TIKTOK_BUSINESS_AUTH_BASE,
 } from './socialConfig.ts';
 import type { SocialAccountType } from './socialStore.ts';
 import type { SocialPermissionGrant, SocialPlatform } from '../../src/types.ts';
 
-export type SocialOAuthFlow = SocialPlatform | 'instagram_login';
+export type SocialOAuthFlow =
+  | SocialPlatform
+  | 'instagram_login'
+  | 'tiktok_advertiser'
+  | 'tiktok_account_holder';
 export type SocialOAuthScopeTier = 'full' | 'required_only';
 
 /**
@@ -156,9 +163,11 @@ function resolveStateSecret(platform: SocialOAuthFlow, override?: string): strin
     (override || '').trim() ||
     (platform === 'tiktok'
       ? getTikTokConfig().stateSecret
-      : platform === 'instagram_login'
-        ? getInstagramLoginConfig().stateSecret
-        : getMetaConfig().stateSecret);
+      : platform === 'tiktok_advertiser' || platform === 'tiktok_account_holder'
+        ? getTikTokBusinessConfig().stateSecret
+        : platform === 'instagram_login'
+          ? getInstagramLoginConfig().stateSecret
+          : getMetaConfig().stateSecret);
   if (configured) return configured;
   if (process.env['NODE_ENV'] === 'production') {
     throw new Error(
@@ -473,6 +482,122 @@ export function buildTikTokAuthorizeUrl(
   };
 }
 
+/**
+ * TikTok for Business — Flow 1: Advertiser Authorization URL.
+ * Uses dedicated callback `/api/v1/social/oauth/callback/tiktok_advertiser` and
+ * exchanges `auth_code` via `POST /open_api/v1.3/oauth2/access_token/`.
+ */
+export function buildTikTokAdvertiserAuthorizeUrl(
+  state: string
+): { ok: true; url: string; redirectUri: string; scopes: string[]; scopeTier: SocialOAuthScopeTier } | { ok: false; error: string } {
+  const cfg = getTikTokBusinessConfig();
+  const missing: string[] = [];
+  if (!cfg.appId) missing.push('TIKTOK_BUSINESS_APP_ID');
+  if (!cfg.appSecret) missing.push('TIKTOK_BUSINESS_APP_SECRET');
+  if (!cfg.advertiserRedirectUri) missing.push('TIKTOK_ADVERTISER_REDIRECT_URI');
+  if (missing.length > 0) {
+    return {
+      ok: false,
+      error: `TikTok Advertiser OAuth is not configured. Missing: ${missing.join(', ')}.`,
+    };
+  }
+  if (cfg.advertiserRedirectUri.includes('?') || cfg.advertiserRedirectUri.includes('#')) {
+    return {
+      ok: false,
+      error: 'TIKTOK_ADVERTISER_REDIRECT_URI must be an absolute static URL with no query parameters or fragments.',
+    };
+  }
+  if (process.env['NODE_ENV'] === 'production' && !cfg.advertiserRedirectUri.startsWith('https://')) {
+    return {
+      ok: false,
+      error: 'TIKTOK_ADVERTISER_REDIRECT_URI must use https:// in production.',
+    };
+  }
+  const normalizedRedirect = cfg.advertiserRedirectUri.trim().replace(/\/+$/, '');
+  if (
+    normalizedRedirect.endsWith('/api/v1/social/oauth/callback/tiktok') ||
+    normalizedRedirect.endsWith('/api/v1/social/oauth/callback/tiktok_account_holder')
+  ) {
+    return {
+      ok: false,
+      error:
+        'TIKTOK_ADVERTISER_REDIRECT_URI must point to /api/v1/social/oauth/callback/tiktok_advertiser, separate from Login Kit (/callback/tiktok) and Account Holder (/callback/tiktok_account_holder).',
+    };
+  }
+
+  const url = new URL(`${TIKTOK_BUSINESS_AUTH_BASE}/portal/auth`);
+  url.searchParams.set('app_id', cfg.appId);
+  url.searchParams.set('state', state);
+  url.searchParams.set('redirect_uri', cfg.advertiserRedirectUri);
+  return {
+    ok: true,
+    url: url.toString(),
+    redirectUri: cfg.advertiserRedirectUri,
+    scopes: getScopesForOAuthFlow('tiktok_advertiser', true),
+    scopeTier: 'full',
+  };
+}
+
+/**
+ * TikTok for Business — Flow 2: TikTok Account Holder (Organic Account) Authorization URL.
+ * Uses dedicated callback `/api/v1/social/oauth/callback/tiktok_account_holder` and
+ * exchanges `auth_code` via `POST /open_api/v1.3/tt_user/oauth2/token/`.
+ */
+export function buildTikTokAccountHolderAuthorizeUrl(
+  state: string,
+  includeOptionalScopes = true
+): { ok: true; url: string; redirectUri: string; scopes: string[]; scopeTier: SocialOAuthScopeTier } | { ok: false; error: string } {
+  const cfg = getTikTokBusinessConfig();
+  const missing: string[] = [];
+  if (!cfg.appId) missing.push('TIKTOK_BUSINESS_APP_ID');
+  if (!cfg.appSecret) missing.push('TIKTOK_BUSINESS_APP_SECRET');
+  if (!cfg.accountHolderRedirectUri) missing.push('TIKTOK_ACCOUNT_HOLDER_REDIRECT_URI');
+  if (missing.length > 0) {
+    return {
+      ok: false,
+      error: `TikTok Account Holder OAuth is not configured. Missing: ${missing.join(', ')}.`,
+    };
+  }
+  if (cfg.accountHolderRedirectUri.includes('?') || cfg.accountHolderRedirectUri.includes('#')) {
+    return {
+      ok: false,
+      error: 'TIKTOK_ACCOUNT_HOLDER_REDIRECT_URI must be an absolute static URL with no query parameters or fragments.',
+    };
+  }
+  if (process.env['NODE_ENV'] === 'production' && !cfg.accountHolderRedirectUri.startsWith('https://')) {
+    return {
+      ok: false,
+      error: 'TIKTOK_ACCOUNT_HOLDER_REDIRECT_URI must use https:// in production.',
+    };
+  }
+  const normalizedRedirect = cfg.accountHolderRedirectUri.trim().replace(/\/+$/, '');
+  if (
+    normalizedRedirect.endsWith('/api/v1/social/oauth/callback/tiktok') ||
+    normalizedRedirect.endsWith('/api/v1/social/oauth/callback/tiktok_advertiser')
+  ) {
+    return {
+      ok: false,
+      error:
+        'TIKTOK_ACCOUNT_HOLDER_REDIRECT_URI must point to /api/v1/social/oauth/callback/tiktok_account_holder, separate from Login Kit (/callback/tiktok) and Advertiser (/callback/tiktok_advertiser).',
+    };
+  }
+
+  const scopeList = getScopesForOAuthFlow('tiktok_account_holder', includeOptionalScopes);
+  const url = new URL(`${TIKTOK_AUTH_BASE}/v2/auth/authorize/`);
+  url.searchParams.set('client_key', cfg.appId);
+  url.searchParams.set('redirect_uri', cfg.accountHolderRedirectUri);
+  url.searchParams.set('response_type', 'code');
+  url.searchParams.set('scope', scopeList.join(','));
+  url.searchParams.set('state', state);
+  return {
+    ok: true,
+    url: url.toString(),
+    redirectUri: cfg.accountHolderRedirectUri,
+    scopes: scopeList,
+    scopeTier: includeOptionalScopes ? 'full' : 'required_only',
+  };
+}
+
 export interface MetaTokenResult {
   accessToken: string;
   tokenType?: string;
@@ -764,6 +889,246 @@ export async function refreshTikTokAccessToken(
     );
   }
   const parsed = parseTikTokTokenResponse(json, res.status, 'TikTok token refresh failed');
+  return {
+    ...parsed,
+    refreshToken: parsed.refreshToken || refreshToken,
+  };
+}
+
+export interface TikTokAdvertiserTokenResult {
+  accessToken: string;
+  advertiserIds: string[];
+  scopes: string[];
+  tokenType?: string;
+}
+
+interface TikTokBusinessAdvertiserTokenRaw {
+  code?: number;
+  message?: string;
+  request_id?: string;
+  data?: {
+    access_token?: string;
+    advertiser_ids?: Array<string | number>;
+    advertiser_id?: string | number;
+    scope?: Array<string | number> | string;
+    token_type?: string;
+  };
+}
+
+function normalizeTikTokBusinessScopes(raw: Array<string | number> | string | undefined): string[] {
+  if (Array.isArray(raw)) {
+    return raw.map((s) => String(s).trim()).filter(Boolean);
+  }
+  if (typeof raw === 'string') {
+    return raw
+      .split(/[,\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+/**
+ * TikTok for Business — Flow 1: Advertiser Authorization token exchange.
+ * POST https://business-api.tiktok.com/open_api/v1.3/oauth2/access_token/
+ */
+export async function exchangeTikTokAdvertiserCodeForToken(
+  authCode: string,
+  fetchFn: typeof fetch = fetch
+): Promise<TikTokAdvertiserTokenResult> {
+  const cfg = getTikTokBusinessConfig();
+  if (!cfg.appId || !cfg.appSecret) {
+    throw new Error('TIKTOK_BUSINESS_APP_ID and TIKTOK_BUSINESS_APP_SECRET are required.');
+  }
+
+  const res = await fetchFn(`${TIKTOK_BUSINESS_API_BASE}/open_api/v1.3/oauth2/access_token/`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      app_id: cfg.appId,
+      secret: cfg.appSecret,
+      auth_code: authCode,
+    }),
+  });
+  const json = (await res.json().catch(() => ({}))) as TikTokBusinessAdvertiserTokenRaw;
+  if (!res.ok || (typeof json.code === 'number' && json.code !== 0) || !json.data?.access_token) {
+    throw new Error(
+      json.message || `TikTok Advertiser token exchange failed (HTTP ${res.status}).`
+    );
+  }
+
+  const advertiserIds = Array.isArray(json.data.advertiser_ids)
+    ? json.data.advertiser_ids.map((id) => String(id).trim()).filter(Boolean)
+    : json.data.advertiser_id !== undefined
+      ? [String(json.data.advertiser_id).trim()].filter(Boolean)
+      : [];
+
+  return {
+    accessToken: json.data.access_token,
+    advertiserIds,
+    scopes: normalizeTikTokBusinessScopes(json.data.scope),
+    tokenType: json.data.token_type || 'Bearer',
+  };
+}
+
+export interface TikTokAccountHolderTokenResult {
+  accessToken: string;
+  refreshToken?: string;
+  openId?: string;
+  scope: string;
+  scopes: string[];
+  expiresIn?: number;
+  expiresAt?: string;
+  refreshExpiresIn?: number;
+  refreshExpiresAt?: string;
+  tokenType?: string;
+}
+
+interface TikTokBusinessUserTokenRaw {
+  code?: number;
+  message?: string;
+  request_id?: string;
+  error?: string | { code?: string; message?: string };
+  error_description?: string;
+  access_token?: string;
+  refresh_token?: string;
+  open_id?: string;
+  creator_id?: string;
+  scope?: string | Array<string | number>;
+  expires_in?: number;
+  refresh_token_expires_in?: number;
+  refresh_expires_in?: number;
+  token_type?: string;
+  data?: {
+    access_token?: string;
+    refresh_token?: string;
+    open_id?: string;
+    creator_id?: string;
+    scope?: string | Array<string | number>;
+    expires_in?: number;
+    refresh_token_expires_in?: number;
+    refresh_expires_in?: number;
+    token_type?: string;
+  };
+}
+
+function parseTikTokAccountHolderTokenResponse(
+  json: TikTokBusinessUserTokenRaw,
+  status: number,
+  fallbackLabel: string
+): TikTokAccountHolderTokenResult {
+  if (typeof json.code === 'number' && json.code !== 0) {
+    throw new Error(json.message || `${fallbackLabel} (code ${json.code}).`);
+  }
+  const payload = json.data?.access_token ? json.data : json.access_token ? json : undefined;
+  if (!payload?.access_token) {
+    const errMsg =
+      json.message ||
+      json.error_description ||
+      (typeof json.error === 'string' ? json.error : json.error?.message) ||
+      `${fallbackLabel} (HTTP ${status}).`;
+    throw new Error(errMsg);
+  }
+  const expiresIn = typeof payload.expires_in === 'number' ? payload.expires_in : undefined;
+  const refreshExpiresIn =
+    typeof payload.refresh_token_expires_in === 'number'
+      ? payload.refresh_token_expires_in
+      : typeof payload.refresh_expires_in === 'number'
+        ? payload.refresh_expires_in
+        : undefined;
+  const scopes = normalizeTikTokBusinessScopes(payload.scope);
+  return {
+    accessToken: payload.access_token,
+    refreshToken: payload.refresh_token,
+    openId: payload.open_id || payload.creator_id,
+    scope: scopes.join(','),
+    scopes,
+    expiresIn,
+    expiresAt: expiresIn ? new Date(Date.now() + expiresIn * 1000).toISOString() : undefined,
+    refreshExpiresIn,
+    refreshExpiresAt: refreshExpiresIn ? new Date(Date.now() + refreshExpiresIn * 1000).toISOString() : undefined,
+    tokenType: payload.token_type || 'Bearer',
+  };
+}
+
+/**
+ * TikTok for Business — Flow 2: TikTok Account Holder (Organic Account) token exchange.
+ * POST https://business-api.tiktok.com/open_api/v1.3/tt_user/oauth2/token/
+ */
+export async function exchangeTikTokAccountHolderCodeForTokens(
+  authCode: string,
+  redirectUri: string,
+  fetchFn: typeof fetch = fetch
+): Promise<TikTokAccountHolderTokenResult> {
+  const cfg = getTikTokBusinessConfig();
+  if (!cfg.appId || !cfg.appSecret) {
+    throw new Error('TIKTOK_BUSINESS_APP_ID and TIKTOK_BUSINESS_APP_SECRET are required.');
+  }
+
+  const res = await fetchFn(`${TIKTOK_BUSINESS_API_BASE}/open_api/v1.3/tt_user/oauth2/token/`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      client_id: cfg.appId,
+      client_secret: cfg.appSecret,
+      grant_type: 'authorization_code',
+      auth_code: authCode,
+      redirect_uri: redirectUri,
+    }),
+  });
+  const json = (await res.json().catch(() => ({}))) as TikTokBusinessUserTokenRaw;
+  if (!res.ok) {
+    throw new Error(
+      json.message ||
+        json.error_description ||
+        (typeof json.error === 'string' ? json.error : json.error?.message) ||
+        `TikTok Account Holder token exchange failed (HTTP ${res.status}).`
+    );
+  }
+  return parseTikTokAccountHolderTokenResponse(
+    json,
+    res.status,
+    'TikTok Account Holder token exchange failed'
+  );
+}
+
+/**
+ * TikTok for Business — Flow 2: Refresh an organic TikTok Account Holder token.
+ * POST https://business-api.tiktok.com/open_api/v1.3/tt_user/oauth2/refresh_token/
+ */
+export async function refreshTikTokAccountHolderAccessToken(
+  refreshToken: string,
+  fetchFn: typeof fetch = fetch
+): Promise<TikTokAccountHolderTokenResult> {
+  const cfg = getTikTokBusinessConfig();
+  if (!cfg.appId || !cfg.appSecret) {
+    throw new Error('TIKTOK_BUSINESS_APP_ID and TIKTOK_BUSINESS_APP_SECRET are required.');
+  }
+
+  const res = await fetchFn(`${TIKTOK_BUSINESS_API_BASE}/open_api/v1.3/tt_user/oauth2/refresh_token/`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      client_id: cfg.appId,
+      client_secret: cfg.appSecret,
+      grant_type: 'refresh_token',
+      refresh_token: refreshToken,
+    }),
+  });
+  const json = (await res.json().catch(() => ({}))) as TikTokBusinessUserTokenRaw;
+  if (!res.ok) {
+    throw new Error(
+      json.message ||
+        json.error_description ||
+        (typeof json.error === 'string' ? json.error : json.error?.message) ||
+        `TikTok Account Holder token refresh failed (HTTP ${res.status}).`
+    );
+  }
+  const parsed = parseTikTokAccountHolderTokenResponse(
+    json,
+    res.status,
+    'TikTok Account Holder token refresh failed'
+  );
   return {
     ...parsed,
     refreshToken: parsed.refreshToken || refreshToken,
