@@ -186,7 +186,7 @@ export function Sidebar({
       items: [
         { id: 'whatsapp', tab: 'whatsapp', label: isAr ? 'جلسة واتساب' : 'WhatsApp Session', icon: Smartphone, visible: isPlatformScope },
         { id: 'social', tab: 'social', label: isAr ? 'التواصل الاجتماعي' : 'Social Media', icon: Share2, visible: isPlatformScope || isBusinessAdmin },
-        { id: 'integrations', tab: 'integrations', label: isAr ? 'التكاملات (Google & GHL)' : 'Integrations', icon: Plug, visible: isPlatformScope },
+        { id: 'integrations', tab: 'integrations', label: isAr ? 'التكاملات' : 'Integrations', icon: Plug, visible: true },
       ],
     },
     {

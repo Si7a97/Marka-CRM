@@ -227,7 +227,7 @@ export function SettingsPage({
     (isOwnerTier && Boolean(tenant.isOwnerCompany));
   const isRestrictedEditor = isBusinessUser || (!isPlatformScope && !isBusinessAdmin);
   const [internalTab, setInternalTab] = useState<SettingsTab>(initialTab || (isRestrictedEditor ? 'profile' : 'company'));
-  const [internalIntegrationsSubTab, setInternalIntegrationsSubTab] = useState<'ghl' | 'social' | 'google'>('ghl');
+  const [internalIntegrationsSubTab, setInternalIntegrationsSubTab] = useState<'ghl' | 'social' | 'google'>('google');
 
   const tab = activeTab ?? internalTab;
   const setTab = (next: SettingsTab) => {
@@ -580,7 +580,7 @@ export function SettingsPage({
     ['snippets', isAr ? 'القوالب السريعة' : 'Snippets', true],
     ['whatsapp', isAr ? 'جلسة واتساب' : 'WhatsApp Session', isPlatformScope],
     ['social', isAr ? 'التواصل الاجتماعي' : 'Social Media', canSeeBusinessMgmt],
-    ['integrations', isAr ? 'التكاملات' : 'Integrations', isPlatformScope],
+    ['integrations', isAr ? 'التكاملات' : 'Integrations', true],
     ['ai', isAr ? 'إعدادات الذكاء الاصطناعي' : 'AI Settings', isPlatformScope],
     ['platform', isAr ? 'حسابات الشركات' : 'Tenants & Usage', isPlatformScope],
     ['audit', isAr ? 'سجل التدقيق' : 'Audit Logs', isPlatformScope],
@@ -1908,72 +1908,83 @@ export function SettingsPage({
         />
       )}
 
-      {tab === 'integrations' && (
-        <div className="space-y-4">
-          {!onIntegrationsSubTabChange && (
+      {tab === 'integrations' && (() => {
+        const effectiveIntegrationsSubTab: 'ghl' | 'social' | 'google' =
+          integrationsSubTab === 'ghl' && !isPlatformScope
+            ? 'google'
+            : integrationsSubTab === 'social' && !canSeeBusinessMgmt
+              ? 'google'
+              : integrationsSubTab;
+        return (
+          <div className="space-y-4">
             <div className="flex flex-wrap items-center gap-1 p-1 rounded-lg w-fit" style={{ backgroundColor: 'var(--ar-surface-muted)' }}>
-              <button
-                type="button"
-                onClick={() => setIntegrationsSubTab('ghl')}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer"
-                style={{
-                  backgroundColor: integrationsSubTab === 'ghl' ? 'var(--ar-surface)' : 'transparent',
-                  color: integrationsSubTab === 'ghl' ? 'var(--ar-text)' : 'var(--ar-text-secondary)',
-                }}
-              >
-                <Plug className="w-3.5 h-3.5" style={{ color: integrationsSubTab === 'ghl' ? 'var(--ar-primary)' : 'var(--ar-text-muted)' }} />
-                <span>GoHighLevel</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setIntegrationsSubTab('social')}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer"
-                style={{
-                  backgroundColor: integrationsSubTab === 'social' ? 'var(--ar-surface)' : 'transparent',
-                  color: integrationsSubTab === 'social' ? 'var(--ar-text)' : 'var(--ar-text-secondary)',
-                }}
-              >
-                <Globe className="w-3.5 h-3.5" style={{ color: integrationsSubTab === 'social' ? 'var(--ar-primary)' : 'var(--ar-text-muted)' }} />
-                <span>{isAr ? 'التواصل الاجتماعي' : 'Social Media'}</span>
-              </button>
               <button
                 type="button"
                 onClick={() => setIntegrationsSubTab('google')}
                 className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer"
                 style={{
-                  backgroundColor: integrationsSubTab === 'google' ? 'var(--ar-surface)' : 'transparent',
-                  color: integrationsSubTab === 'google' ? 'var(--ar-text)' : 'var(--ar-text-secondary)',
+                  backgroundColor: effectiveIntegrationsSubTab === 'google' ? 'var(--ar-surface)' : 'transparent',
+                  color: effectiveIntegrationsSubTab === 'google' ? 'var(--ar-text)' : 'var(--ar-text-secondary)',
                 }}
               >
-                <Mail className="w-3.5 h-3.5" style={{ color: integrationsSubTab === 'google' ? 'var(--ar-primary)' : 'var(--ar-text-muted)' }} />
-                <span>{isAr ? 'مساحة عمل Google' : 'Google Workspace'}</span>
+                <Mail className="w-3.5 h-3.5" style={{ color: effectiveIntegrationsSubTab === 'google' ? 'var(--ar-primary)' : 'var(--ar-text-muted)' }} />
+                <span>{isAr ? 'حساب Google الموحّد' : 'Google Account'}</span>
               </button>
+              {canSeeBusinessMgmt && (
+                <button
+                  type="button"
+                  onClick={() => setIntegrationsSubTab('social')}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer"
+                  style={{
+                    backgroundColor: effectiveIntegrationsSubTab === 'social' ? 'var(--ar-surface)' : 'transparent',
+                    color: effectiveIntegrationsSubTab === 'social' ? 'var(--ar-text)' : 'var(--ar-text-secondary)',
+                  }}
+                >
+                  <Globe className="w-3.5 h-3.5" style={{ color: effectiveIntegrationsSubTab === 'social' ? 'var(--ar-primary)' : 'var(--ar-text-muted)' }} />
+                  <span>{isAr ? 'السوشيال ميديا وYouTube' : 'Social Media & YouTube'}</span>
+                </button>
+              )}
+              {isPlatformScope && (
+                <button
+                  type="button"
+                  onClick={() => setIntegrationsSubTab('ghl')}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium whitespace-nowrap cursor-pointer"
+                  style={{
+                    backgroundColor: effectiveIntegrationsSubTab === 'ghl' ? 'var(--ar-surface)' : 'transparent',
+                    color: effectiveIntegrationsSubTab === 'ghl' ? 'var(--ar-text)' : 'var(--ar-text-secondary)',
+                  }}
+                >
+                  <Plug className="w-3.5 h-3.5" style={{ color: effectiveIntegrationsSubTab === 'ghl' ? 'var(--ar-primary)' : 'var(--ar-text-muted)' }} />
+                  <span>GoHighLevel</span>
+                </button>
+              )}
             </div>
-          )}
-          {integrationsSubTab === 'ghl' ? (
-            <GoHighLevelSettingsPanel
-              tenantId={tenant.id}
-              lang={lang}
-              initialLocationId={initialGhlLocationId}
-              onToast={onToast}
-            />
-          ) : integrationsSubTab === 'social' ? (
-            <SocialMediaSettingsPanel
-              tenantId={tenant.id}
-              lang={lang}
-              onToast={onToast}
-              onOpenSocialWorkspace={onOpenSocialWorkspace}
-            />
-          ) : (
-            <GoogleWorkspaceSettingsPanel
-              tenantId={tenant.id}
-              lang={lang}
-              onToast={onToast}
-              onContactsImported={onReloadWorkspace}
-            />
-          )}
-        </div>
-      )}
+            {effectiveIntegrationsSubTab === 'ghl' ? (
+              <GoHighLevelSettingsPanel
+                tenantId={tenant.id}
+                lang={lang}
+                initialLocationId={initialGhlLocationId}
+                onToast={onToast}
+              />
+            ) : effectiveIntegrationsSubTab === 'social' ? (
+              <SocialMediaSettingsPanel
+                tenantId={tenant.id}
+                lang={lang}
+                onToast={onToast}
+                onOpenSocialWorkspace={onOpenSocialWorkspace}
+              />
+            ) : (
+              <GoogleWorkspaceSettingsPanel
+                tenantId={tenant.id}
+                lang={lang}
+                onToast={onToast}
+                onContactsImported={onReloadWorkspace}
+                onOpenYouTubeSettings={canSeeBusinessMgmt ? () => setIntegrationsSubTab('social') : undefined}
+              />
+            )}
+          </div>
+        );
+      })()}
 
       {tab === 'ai' && (
         <AISettingsPanel

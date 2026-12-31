@@ -365,8 +365,8 @@ export function YouTubeUploadModal({
                 <Cloud className="w-4 h-4 shrink-0 text-amber-600" />
                 <span>
                   {isAr
-                    ? 'اربط Google Drive لرفع الفيديوهات مباشرة إلى مجلد content وبثها إلى YouTube.'
-                    : 'Connect Google Drive to store videos in your Drive content folder and stream to YouTube.'}
+                    ? 'اربط حساب Google لتفعيل Google Drive (مجلد content) لرفع الفيديوهات وبثها إلى قناة YouTube المستقلة.'
+                    : 'Connect your Google Account to activate Google Drive (content folder) for storing videos and streaming to your independent YouTube channel.'}
                 </span>
               </div>
               <button
@@ -375,7 +375,7 @@ export function YouTubeUploadModal({
                 onClick={() => void handleConnectDrive()}
                 className="ar-btn-primary px-3 py-1.5 rounded-lg text-[11px] font-semibold shrink-0 cursor-pointer"
               >
-                {connectingDrive ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : isAr ? 'ربط Drive' : 'Connect Drive'}
+                {connectingDrive ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : isAr ? 'ربط حساب Google' : 'Connect Google Account'}
               </button>
             </div>
           )}

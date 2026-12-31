@@ -144,6 +144,8 @@ export function CalendarSettingsTab({
     }
   }
 
+  const activeGoogleConn = googleStatus?.effectiveConnection || googleStatus?.connection || null;
+
   return (
     <div className="space-y-6">
       {/* Google Connection & Webhook Overview */}
@@ -153,15 +155,15 @@ export function CalendarSettingsTab({
             {isAr ? 'ربط Google Calendar والمزامنة الثنائية' : 'Google Calendar Bidirectional Sync'}
           </h3>
           <p className="text-xs" style={{ color: 'var(--ar-text-secondary)' }}>
-            {googleStatus?.connection?.status === 'connected'
-              ? `${googleStatus.connection.email || 'Google'} · ${
-                  googleStatus.connection.authMode === 'offline_oauth'
-                    ? isAr ? 'اتصال خلفي دائم (Offline OAuth)' : 'Offline background sync enabled'
-                    : isAr ? 'جلسة متصفح تفاعلية' : 'Interactive browser session'
+            {activeGoogleConn?.status === 'connected'
+              ? `${activeGoogleConn.email || 'Google'} · ${
+                  activeGoogleConn.authMode === 'offline_oauth'
+                    ? isAr ? 'اتصال موحّد بمزامنة خلفية دائمة (Offline OAuth)' : 'Unified account · offline background sync enabled'
+                    : isAr ? 'اتصال موحّد (جلسة متصفح تفاعلية)' : 'Unified account · interactive browser session'
                 }`
               : isAr
-                ? 'لم يتم ربط حساب Google بعد. افتح الإعدادات ← التكاملات ← Google.'
-                : 'Google is not connected yet. Connect under Settings → Integrations → Google.'}
+                ? 'لم يتم ربط حساب Google بعد. افتح الإعدادات ← التكاملات ← حساب Google الموحّد.'
+                : 'Google Account is not connected yet. Connect once under Settings → Integrations → Google Account.'}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -185,7 +187,7 @@ export function CalendarSettingsTab({
               className="ar-btn-primary rounded-lg px-3.5 py-1.5 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
             >
               <ExternalLink className="w-3.5 h-3.5" />
-              <span>{isAr ? 'إعدادات Google' : 'Google Settings'}</span>
+              <span>{isAr ? 'حساب Google الموحّد' : 'Google Account Settings'}</span>
             </button>
           )}
         </div>

@@ -116,8 +116,8 @@ const BUSINESS_ADMIN_ALLOWED_PAGES: PageKey[] = [
   'ux_settings',
 ];
 
-const BUSINESS_USER_SETTINGS_TABS: SettingsTab[] = ['profile', 'snippets', 'subscription'];
-const BUSINESS_ADMIN_SETTINGS_TABS: SettingsTab[] = ['company', 'team', 'subscription', 'social', 'profile', 'snippets'];
+const BUSINESS_USER_SETTINGS_TABS: SettingsTab[] = ['profile', 'snippets', 'subscription', 'integrations'];
+const BUSINESS_ADMIN_SETTINGS_TABS: SettingsTab[] = ['company', 'team', 'subscription', 'social', 'integrations', 'profile', 'snippets'];
 
 const DEFAULT_UX_PREFS: UserUXPreferences = {
   displayName: 'Business User',
@@ -159,7 +159,7 @@ export default function App() {
   const [notificationUnread, setNotificationUnread] = useState<number>(0);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>('company');
   const [hierarchyInitialTab, setHierarchyInitialTab] = useState<'owner' | 'businesses' | 'subscriptions'>('owner');
-  const [settingsIntegrationsSubTab, setSettingsIntegrationsSubTab] = useState<'ghl' | 'social' | 'google'>('ghl');
+  const [settingsIntegrationsSubTab, setSettingsIntegrationsSubTab] = useState<'ghl' | 'social' | 'google'>('google');
   const [settingsGhlLocationId, setSettingsGhlLocationId] = useState<string | undefined>(undefined);
   const [uxPrefs, setUxPrefs] = useState<UserUXPreferences>(() => {
     try {
@@ -224,14 +224,18 @@ export default function App() {
     const googleStatus = params.get('googleStatus');
     const googleError = params.get('googleError');
     if (googleStatus || googleError) {
-      setSettingsInitialTab('integrations');
-      setSettingsIntegrationsSubTab('google');
-      setActivePage('settings');
+      if (window.location.pathname.startsWith('/app/storage') && requestedTab !== 'integrations') {
+        setActivePage('storage');
+      } else {
+        setSettingsInitialTab('integrations');
+        setSettingsIntegrationsSubTab('google');
+        setActivePage('settings');
+      }
       if (googleStatus === 'connected') {
         showToast(
           lang === 'ar'
-            ? 'تم ربط حساب Google بنجاح (مع دعم المزامنة الخلفية).'
-            : 'Google connected successfully with offline background sync.'
+            ? 'تم ربط حساب Google بنجاح وتفعيل خدمات Google المتاحة في MARKA.'
+            : 'Google Account connected successfully across supported MARKA services.'
         );
       } else if (googleError) {
         showToast(googleError, 'err');
@@ -251,6 +255,9 @@ export default function App() {
       window.history.replaceState({}, '', nextUrl);
     } else if (requestedTab === 'integrations') {
       setSettingsInitialTab('integrations');
+      if (ghlLocation || ghlStatus) {
+        setSettingsIntegrationsSubTab('ghl');
+      }
       setSettingsGhlLocationId(ghlLocation);
       setActivePage('settings');
       if (ghlStatus === 'connected') {

@@ -9,8 +9,7 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
-import { calendarApi } from '../lib/calendarApi.ts';
-import { connectGoogleWorkspace } from '../lib/firebase.ts';
+import { calendarApi, connectUnifiedGoogleAccount } from '../lib/calendarApi.ts';
 import type { Lang } from '../lib/i18n.ts';
 import type { GoogleContactEntry } from '../types.ts';
 
@@ -57,15 +56,11 @@ export function GoogleContactsModal({
 
   async function handleConnect() {
     try {
-      const res = await connectGoogleWorkspace();
-      await calendarApi.syncGoogleSession({
-        email: res.user.email || undefined,
-        displayName: res.user.displayName || undefined,
-        photoUrl: res.user.photoURL || undefined,
-      });
+      const result = await connectUnifiedGoogleAccount('/app?settingsTab=integrations&googleStatus=connected');
+      if (result.mode === 'redirect') return;
       await load(search);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Google connection failed.', 'err');
+      onToast(err instanceof Error ? err.message : 'Google Account connection failed.', 'err');
     }
   }
 
@@ -143,15 +138,15 @@ export function GoogleContactsModal({
             <div className="p-10 text-center space-y-3">
               <p className="text-xs" style={{ color: 'var(--ar-text-secondary)' }}>
                 {isAr
-                  ? 'اربط حساب Google لعرض ومزامنة جهات الاتصال.'
-                  : 'Connect your Google account to browse and sync contacts.'}
+                  ? 'اربط حساب Google مرة واحدة لعرض ومزامنة جهات الاتصال مع بقية خدمات Google.'
+                  : 'Connect your Google Account once to browse and sync contacts alongside your other Google services.'}
               </p>
               <button
                 type="button"
                 onClick={() => void handleConnect()}
                 className="ar-btn-primary rounded-lg px-4 py-2 text-xs font-semibold cursor-pointer"
               >
-                {isAr ? 'ربط Google' : 'Connect Google'}
+                {isAr ? 'ربط حساب Google' : 'Connect Google Account'}
               </button>
             </div>
           ) : loading && contacts.length === 0 ? (

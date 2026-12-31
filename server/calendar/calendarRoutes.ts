@@ -99,6 +99,7 @@ import {
   modifyGmailThreadLabels,
   pushAppointmentToGoogleCalendar,
   resolveTenantGoogleAccessToken,
+  resolveUserGoogleAccessToken,
   sendGmailEmail,
   syncGoogleCalendarIncremental,
 } from './googleWorkspaceService.ts';
@@ -305,6 +306,29 @@ export function registerCalendarRoutes(app: Express, deps: CalendarRouteDeps): v
     }
     next();
   };
+  const computeGoogleServicesAvailability = (conn: { status?: string; grantedScopes?: string[] } | null | undefined) => {
+    const isConnected = conn?.status === 'connected';
+    const scopes = Array.isArray(conn?.grantedScopes) ? conn!.grantedScopes : [];
+    const hasScope = (patterns: string[]) =>
+      isConnected && scopes.some((s) => patterns.some((p) => s.includes(p)));
+    return {
+      gmail: hasScope(['gmail.modify', 'mail.google.com', 'gmail.readonly']),
+      drive: hasScope(['/auth/drive']),
+      calendar: hasScope(['/auth/calendar']),
+      contacts: hasScope(['/auth/contacts']),
+      sheets: hasScope(['/auth/spreadsheets']),
+      tasks: hasScope(['/auth/tasks']),
+      meet: hasScope(['/auth/meetings.space']),
+    };
+  };
+  const resolveUnifiedRequestGoogleToken = (req: Request) =>
+    resolveUserGoogleAccessToken({
+      tenantId: req.auth!.tenantId,
+      userId: req.auth!.id,
+      headerAccessToken: getHeaderGoogleToken(req),
+      allowTenantFallback: true,
+      fetchImpl,
+    });
   const getMemberAvailabilityMap = (tenantId: string, calendarId: string) => {
     const map: Record<string, CalendarAvailability | undefined> = {};
     for (const m of listTeamMembers(tenantId, calendarId)) {
@@ -401,15 +425,24 @@ export function registerCalendarRoutes(app: Express, deps: CalendarRouteDeps): v
 
   // ==================== GOOGLE OAUTH & CONNECTION STATUS ====================
 
-  app.get('/api/v1/google/status', requireAuth, requirePerm('settings:view'), (req: Request, res: Response) => {
+  app.get('/api/v1/google/status', requireAuth, (req: Request, res: Response) => {
     const tenantId = req.auth!.tenantId;
     const userId = req.auth!.id;
-    const conn = toPublicConnection(getGoogleConnection(tenantId), 'tenant');
-    const userConn = toPublicConnection(getUserGoogleConnection(tenantId, userId), 'user');
+    const canManageSettings = hasPermission(req.auth!, 'settings:manage');
+    const tenantConnRaw = getGoogleConnection(tenantId);
+    const userConnRaw = getUserGoogleConnection(tenantId, userId);
+    const { connection: effectiveRaw, scope: connectionScope } = getEffectiveGoogleConnection(tenantId, userId);
+    const conn = toPublicConnection(tenantConnRaw, 'tenant');
+    const userConn = toPublicConnection(userConnRaw, 'user');
+    const effectiveConnection = toPublicConnection(effectiveRaw, connectionScope === 'none' ? undefined : connectionScope);
     const offlineConfigured = isOfflineGoogleOAuthConfigured();
     res.json({
       connection: conn,
       userConnection: userConn,
+      effectiveConnection,
+      connectionScope,
+      canManageWorkspaceConnection: canManageSettings,
+      services: computeGoogleServicesAvailability(effectiveConnection),
       offlineOAuthConfigured: offlineConfigured,
       requiredScopes: GOOGLE_REQUIRED_OAUTH_SCOPES,
       webhookUrl: `${getBasePublicUrl(req)}/api/v1/webhooks/google/calendar`,
@@ -477,31 +510,66 @@ export function registerCalendarRoutes(app: Express, deps: CalendarRouteDeps): v
       });
     }
 
+    const { connection: effectiveRaw, scope: connectionScope } = getEffectiveGoogleConnection(tenantId, userId);
+    const effectiveConnection = toPublicConnection(effectiveRaw, connectionScope === 'none' ? undefined : connectionScope);
     res.json({
       connection: toPublicConnection(updatedTenant, 'tenant'),
       userConnection: toPublicConnection(updatedUser, 'user'),
+      effectiveConnection,
+      connectionScope,
+      services: computeGoogleServicesAvailability(effectiveConnection),
     });
   });
 
-  app.post('/api/v1/google/disconnect', requireAuth, requirePerm('settings:manage'), (req: Request, res: Response) => {
+  app.post('/api/v1/google/disconnect', requireAuth, (req: Request, res: Response) => {
     const tenantId = req.auth!.tenantId;
-    clearEphemeralUserGoogleToken(tenantId, req.auth!.id);
-    disconnectGoogleConnection(tenantId);
-    auditLogger(tenantId, req.auth!.name, 'Disconnected Google Workspace', 'integration', 'google');
+    const userId = req.auth!.id;
+    const requestedScope = typeof req.body?.scope === 'string' ? req.body.scope.toLowerCase() : 'all';
+    clearEphemeralUserGoogleToken(tenantId, userId);
+    disconnectUserGoogleConnection(tenantId, userId);
+    const shouldDisconnectTenant = hasPermission(req.auth!, 'settings:manage') && requestedScope !== 'user';
+    if (shouldDisconnectTenant) {
+      disconnectGoogleConnection(tenantId);
+    }
+    auditLogger(
+      tenantId,
+      req.auth!.name,
+      shouldDisconnectTenant ? 'Disconnected unified Google Account (workspace & personal)' : 'Disconnected personal Google Account',
+      'integration',
+      'google'
+    );
     recordCalendarLog({
       tenantId,
       category: 'oauth',
       status: 'ok',
-      message: `Google connection disconnected by ${req.auth!.name}.`,
+      message: `Google account disconnected by ${req.auth!.name} (${shouldDisconnectTenant ? 'workspace & personal' : 'personal'}).`,
     });
-    res.json({ ok: true, connection: toPublicConnection(getGoogleConnection(tenantId), 'tenant') });
+    const { connection: effectiveRaw, scope: connectionScope } = getEffectiveGoogleConnection(tenantId, userId);
+    const effectiveConnection = toPublicConnection(effectiveRaw, connectionScope === 'none' ? undefined : connectionScope);
+    res.json({
+      ok: true,
+      connection: toPublicConnection(getGoogleConnection(tenantId), 'tenant'),
+      userConnection: toPublicConnection(getUserGoogleConnection(tenantId, userId), 'user'),
+      effectiveConnection,
+      connectionScope,
+      services: computeGoogleServicesAvailability(effectiveConnection),
+    });
   });
 
   // Server-Side Google OAuth (for full offline refresh token + Drive-first background scheduling & sync)
   app.get('/api/v1/google/oauth/start', requireAuth, (req: Request, res: Response) => {
-    const requestedScope = String(req.query.scope || '').toLowerCase() === 'user' ? 'user' : 'tenant';
-    if (requestedScope === 'tenant' && !hasPermission(req.auth!, 'settings:manage')) {
-      return res.status(403).json({ error: 'Insufficient permissions for workspace-level Google OAuth.' });
+    const rawScope = String(req.query.scope || '').toLowerCase();
+    const canManageSettings = hasPermission(req.auth!, 'settings:manage');
+    let requestedScope: 'user' | 'tenant';
+    if (rawScope === 'user') {
+      requestedScope = 'user';
+    } else if (rawScope === 'tenant') {
+      if (!canManageSettings) {
+        return res.status(403).json({ error: 'Insufficient permissions for workspace-level Google OAuth.' });
+      }
+      requestedScope = 'tenant';
+    } else {
+      requestedScope = canManageSettings ? 'tenant' : 'user';
     }
     if (!isOfflineGoogleOAuthConfigured()) {
       return res.status(400).json({
@@ -694,6 +762,7 @@ export function registerCalendarRoutes(app: Express, deps: CalendarRouteDeps): v
     const pages = listBookingPages(tenantId);
     const services = listBookingServices(tenantId);
     const reminders = listReminders(tenantId);
+    const { connection: effectiveConn, scope: effectiveScope } = getEffectiveGoogleConnection(tenantId, req.auth!.id);
 
     const overview: CalendarEcosystemOverview = {
       todayCount: appointments.filter((a) => a.startTime.slice(0, 10) === todayKey && a.status !== 'cancelled').length,
@@ -708,7 +777,7 @@ export function registerCalendarRoutes(app: Express, deps: CalendarRouteDeps): v
       conflictCount: appointments.filter((a) => a.syncStatus === 'conflict').length,
       pendingRemindersCount: reminders.filter((r) => r.status === 'pending').length,
       failedRemindersCount: reminders.filter((r) => r.status === 'failed').length,
-      connection: toPublicConnection(getGoogleConnection(tenantId)),
+      connection: toPublicConnection(effectiveConn, effectiveScope === 'none' ? undefined : effectiveScope),
       upcomingAppointments: appointments
         .filter((a) => Date.parse(a.endTime) >= nowMs && a.status !== 'cancelled')
         .slice(0, 8),
@@ -791,8 +860,7 @@ export function registerCalendarRoutes(app: Express, deps: CalendarRouteDeps): v
 
   app.get('/api/v1/calendar/google/calendars', requireAuth, async (req: Request, res: Response) => {
     try {
-      const tenantId = req.auth!.tenantId;
-      const tok = await resolveTenantGoogleAccessToken(tenantId, getHeaderGoogleToken(req), fetchImpl);
+      const tok = await resolveUnifiedRequestGoogleToken(req);
       if (!tok.token) return res.status(401).json({ error: tok.error || 'Google authorization required.' });
       const items = await listGoogleCalendars(tok.token, fetchImpl);
       res.json({ calendars: items, authMode: tok.authMode });
@@ -807,7 +875,7 @@ export function registerCalendarRoutes(app: Express, deps: CalendarRouteDeps): v
       const cal = getCalendar(tenantId, req.params.id);
       if (!cal) return res.status(404).json({ error: 'Calendar not found.' });
       if (!cal.googleCalendarId) return res.status(400).json({ error: 'Link a Google Calendar first.' });
-      const tok = await resolveTenantGoogleAccessToken(tenantId, getHeaderGoogleToken(req), fetchImpl);
+      const tok = await resolveUnifiedRequestGoogleToken(req);
       if (!tok.token) return res.status(401).json({ error: tok.error || 'Google authorization required.' });
 
       let pulled = { syncedCount: 0, deletedCount: 0, conflictsCount: 0, usedFullSync: false };
@@ -890,7 +958,7 @@ export function registerCalendarRoutes(app: Express, deps: CalendarRouteDeps): v
       const tenantId = req.auth!.tenantId;
       const cal = getCalendar(tenantId, req.params.id);
       if (!cal || !cal.googleCalendarId) return res.status(400).json({ error: 'Calendar must be linked to Google Calendar.' });
-      const tok = await resolveTenantGoogleAccessToken(tenantId, getHeaderGoogleToken(req), fetchImpl);
+      const tok = await resolveUnifiedRequestGoogleToken(req);
       if (!tok.token) return res.status(401).json({ error: tok.error || 'Google authorization required.' });
       const address = `${getBasePublicUrl(req)}/api/v1/webhooks/google/calendar`;
       if (!address.startsWith('https://')) {
@@ -1397,7 +1465,7 @@ export function registerCalendarRoutes(app: Express, deps: CalendarRouteDeps): v
     if (result.shouldSyncGoogle && cal.googleCalendarId) {
       let queuedRetry = false;
       try {
-        const tok = await resolveTenantGoogleAccessToken(tenantId, getHeaderGoogleToken(req), fetchImpl);
+        const tok = await resolveUnifiedRequestGoogleToken(req);
         if (tok.token) {
           const pushed = await pushAppointmentToGoogleCalendar({
             tenantId,
@@ -1569,7 +1637,7 @@ export function registerCalendarRoutes(app: Express, deps: CalendarRouteDeps): v
     if (shouldSyncGoogle && cal?.googleCalendarId) {
       let queuedRetry = false;
       try {
-        const tok = await resolveTenantGoogleAccessToken(tenantId, getHeaderGoogleToken(req), fetchImpl);
+        const tok = await resolveUnifiedRequestGoogleToken(req);
         if (tok.token) {
           if (apt.status === 'cancelled' && apt.externalGoogleEventId) {
             await deleteGoogleCalendarEvent({
@@ -1679,7 +1747,7 @@ export function registerCalendarRoutes(app: Express, deps: CalendarRouteDeps): v
       const targetGoogleCalId = apt.externalGoogleCalendarId || cal!.googleCalendarId!;
       let queuedRetry = false;
       try {
-        const tok = await resolveTenantGoogleAccessToken(tenantId, getHeaderGoogleToken(req), fetchImpl);
+        const tok = await resolveUnifiedRequestGoogleToken(req);
         if (tok.token) {
           await deleteGoogleCalendarEvent({
             googleCalendarId: targetGoogleCalId,
@@ -2188,7 +2256,7 @@ export function registerCalendarRoutes(app: Express, deps: CalendarRouteDeps): v
   app.get('/api/v1/gmail/threads', requireAuth, requirePerm('conversations:private_read'), async (req: Request, res: Response) => {
     try {
       const tenantId = req.auth!.tenantId;
-      const tok = await resolveTenantGoogleAccessToken(tenantId, getHeaderGoogleToken(req), fetchImpl);
+      const tok = await resolveUnifiedRequestGoogleToken(req);
       if (!tok.token) return res.status(401).json({ error: tok.error || 'Google authorization required.' });
       const threads = await listGmailThreads({
         accessToken: tok.token,
@@ -2216,7 +2284,7 @@ export function registerCalendarRoutes(app: Express, deps: CalendarRouteDeps): v
   app.get('/api/v1/gmail/threads/:threadId', requireAuth, requirePerm('conversations:private_read'), async (req: Request, res: Response) => {
     try {
       const tenantId = req.auth!.tenantId;
-      const tok = await resolveTenantGoogleAccessToken(tenantId, getHeaderGoogleToken(req), fetchImpl);
+      const tok = await resolveUnifiedRequestGoogleToken(req);
       if (!tok.token) return res.status(401).json({ error: tok.error || 'Google authorization required.' });
       const messages = await getGmailThreadDetail({
         accessToken: tok.token,
@@ -2236,8 +2304,7 @@ export function registerCalendarRoutes(app: Express, deps: CalendarRouteDeps): v
 
   app.get('/api/v1/gmail/messages/:messageId/attachments/:attachmentId', requireAuth, requirePerm('conversations:private_read'), async (req: Request, res: Response) => {
     try {
-      const tenantId = req.auth!.tenantId;
-      const tok = await resolveTenantGoogleAccessToken(tenantId, getHeaderGoogleToken(req), fetchImpl);
+      const tok = await resolveUnifiedRequestGoogleToken(req);
       if (!tok.token) return res.status(401).json({ error: tok.error || 'Google authorization required.' });
       const rawFilename = String(req.query.filename || 'attachment')
         .replace(/[\r\n"\\/:*?<>|]+/g, '_')
@@ -2266,7 +2333,7 @@ export function registerCalendarRoutes(app: Express, deps: CalendarRouteDeps): v
   app.post('/api/v1/gmail/sync', requireAuth, requirePerm('conversations:private_read'), async (req: Request, res: Response) => {
     try {
       const tenantId = req.auth!.tenantId;
-      const tok = await resolveTenantGoogleAccessToken(tenantId, getHeaderGoogleToken(req), fetchImpl);
+      const tok = await resolveUnifiedRequestGoogleToken(req);
       if (!tok.token) return res.status(401).json({ error: tok.error || 'Google authorization required.' });
       const state = getSyncState(tenantId, 'gmail', 'me');
       if (state?.historyId) {
@@ -2313,7 +2380,7 @@ export function registerCalendarRoutes(app: Express, deps: CalendarRouteDeps): v
       const subject = String(b.subject || '').trim();
       const bodyText = String(b.bodyText || '');
       if (!to || !subject) return res.status(400).json({ error: 'Recipient (to) and subject are required.' });
-      const tok = await resolveTenantGoogleAccessToken(tenantId, getHeaderGoogleToken(req), fetchImpl);
+      const tok = await resolveUnifiedRequestGoogleToken(req);
       if (!tok.token) return res.status(401).json({ error: tok.error || 'Google authorization required.' });
 
       const attachments: GmailAttachmentInput[] = Array.isArray(b.attachments)
@@ -2356,8 +2423,7 @@ export function registerCalendarRoutes(app: Express, deps: CalendarRouteDeps): v
 
   app.post('/api/v1/gmail/threads/:threadId/read-state', requireAuth, requirePerm('conversations:private_read'), async (req: Request, res: Response) => {
     try {
-      const tenantId = req.auth!.tenantId;
-      const tok = await resolveTenantGoogleAccessToken(tenantId, getHeaderGoogleToken(req), fetchImpl);
+      const tok = await resolveUnifiedRequestGoogleToken(req);
       if (!tok.token) return res.status(401).json({ error: tok.error || 'Google authorization required.' });
       const unread = Boolean(req.body?.unread);
       await modifyGmailThreadLabels({
@@ -2378,7 +2444,7 @@ export function registerCalendarRoutes(app: Express, deps: CalendarRouteDeps): v
   app.get('/api/v1/google-contacts', requireAuth, requirePerm('contacts:read'), async (req: Request, res: Response) => {
     try {
       const tenantId = req.auth!.tenantId;
-      const tok = await resolveTenantGoogleAccessToken(tenantId, getHeaderGoogleToken(req), fetchImpl);
+      const tok = await resolveUnifiedRequestGoogleToken(req);
       if (!tok.token) return res.status(401).json({ error: tok.error || 'Google authorization required.' });
       const query = typeof req.query.q === 'string' ? req.query.q : '';
       const syncState = getSyncState(tenantId, 'google_contacts', 'default');
@@ -2554,7 +2620,7 @@ export function registerCalendarRoutes(app: Express, deps: CalendarRouteDeps): v
       const tenantId = req.auth!.tenantId;
       const contact = storeGetter().contacts.find((c) => c.tenantId === tenantId && c.id === req.params.contactId);
       if (!contact) return res.status(404).json({ error: 'Contact not found.' });
-      const tok = await resolveTenantGoogleAccessToken(tenantId, getHeaderGoogleToken(req), fetchImpl);
+      const tok = await resolveUnifiedRequestGoogleToken(req);
       if (!tok.token) return res.status(401).json({ error: tok.error || 'Google authorization required.' });
 
       const existingLink = findGoogleContactLinkByContactId(tenantId, contact.id);

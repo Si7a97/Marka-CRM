@@ -16,8 +16,7 @@ import type {
   StorageDriveSyncJob,
 } from '../../types.ts';
 import type { Lang } from '../../lib/i18n.ts';
-import { calendarApi } from '../../lib/calendarApi.ts';
-import { connectGoogleWorkspace } from '../../lib/firebase.ts';
+import { connectUnifiedGoogleAccount } from '../../lib/calendarApi.ts';
 import { storageApi, type DriveBrowseItem } from '../../lib/storageApi.ts';
 
 interface DriveSyncModalProps {
@@ -112,23 +111,19 @@ export const DriveSyncModal: React.FC<DriveSyncModalProps> = ({ open, onClose, l
     setError(null);
     setNotice(null);
     try {
-      const res = await connectGoogleWorkspace();
-      await calendarApi.syncGoogleSession({
-        email: res.user.email || undefined,
-        displayName: res.user.displayName || undefined,
-        photoUrl: res.user.photoURL || undefined,
-      });
+      const result = await connectUnifiedGoogleAccount('/app/storage?googleStatus=connected');
+      if (result.mode === 'redirect') return;
       setNeedsReauth(false);
       setGoogleConnected(true);
-      setGoogleEmail(res.user.email || undefined);
+      setGoogleEmail(result.email || undefined);
       setNotice(
         isAr
-          ? 'تم إعادة ربط حساب Google Workspace بنجاح. يمكنك الآن الضغط على "مزامنة الآن".'
-          : 'Google Workspace reconnected. You can now click "Sync Now".'
+          ? 'تم إعادة ربط حساب Google بنجاح. يمكنك الآن الضغط على "مزامنة الآن".'
+          : 'Google Account reconnected. You can now click "Sync Now".'
       );
       await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to reconnect Google Workspace.');
+      setError(err instanceof Error ? err.message : 'Failed to reconnect Google Account.');
     } finally {
       setReconnecting(false);
     }

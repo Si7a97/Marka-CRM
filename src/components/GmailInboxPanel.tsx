@@ -19,9 +19,9 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
-import { calendarApi } from '../lib/calendarApi.ts';
+import { calendarApi, connectUnifiedGoogleAccount } from '../lib/calendarApi.ts';
 import { storageApi } from '../lib/storageApi.ts';
-import { connectGoogleWorkspace, getWorkspaceAccessTokenSync } from '../lib/firebase.ts';
+import { getWorkspaceAccessTokenSync } from '../lib/firebase.ts';
 import type { Lang } from '../lib/i18n.ts';
 import type { Contact, GmailAttachmentInput, GmailMessageDetail, GmailThreadSummary, StorageFileRecord } from '../types.ts';
 import { MarkaFilePickerModal } from './storage/MarkaFilePickerModal.tsx';
@@ -125,16 +125,17 @@ export function GmailInboxPanel({
 
   async function handleConnectGoogle() {
     try {
-      const res = await connectGoogleWorkspace();
-      await calendarApi.syncGoogleSession({
-        email: res.user.email || undefined,
-        displayName: res.user.displayName || undefined,
-        photoUrl: res.user.photoURL || undefined,
-      });
-      onToast(isAr ? 'تم الاتصال بحساب Google بنجاح.' : 'Connected Google Workspace.', 'ok');
+      const result = await connectUnifiedGoogleAccount('/app?settingsTab=integrations&googleStatus=connected');
+      if (result.mode === 'redirect') return;
+      onToast(
+        isAr
+          ? 'تم ربط حساب Google بنجاح وتفعيل Gmail وبقية خدمات Google.'
+          : 'Google Account connected across Gmail and supported Google services.',
+        'ok'
+      );
       await loadThreads(search);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Could not connect Google.', 'err');
+      onToast(err instanceof Error ? err.message : 'Could not connect Google Account.', 'err');
     }
   }
 
@@ -345,18 +346,18 @@ export function GmailInboxPanel({
               <p className="text-xs" style={{ color: 'var(--ar-text-secondary)' }}>
                 {getWorkspaceAccessTokenSync()
                   ? isAr
-                    ? 'انتهت صلاحية جلسة Google. أعد الاتصال.'
-                    : 'Your Google session expired. Reconnect to view Gmail.'
+                    ? 'انتهت صلاحية جلسة حساب Google. أعد الربط لمتابعة استخدام Gmail.'
+                    : 'Your Google Account session expired. Reconnect to view Gmail.'
                   : isAr
-                    ? 'اربط حساب Google لقراءة وإرسال رسائل البريد داخل المحادثات.'
-                    : 'Connect your Google account to read and send Gmail threads here.'}
+                    ? 'اربط حساب Google مرة واحدة لتفعيل Gmail هنا تلقائيًا مع Google Drive وCalendar وContacts.'
+                    : 'Connect your Google Account once to activate Gmail here alongside Google Drive, Calendar, and Contacts.'}
               </p>
               <button
                 type="button"
                 onClick={() => void handleConnectGoogle()}
                 className="ar-btn-primary rounded-lg px-4 py-2 text-xs font-semibold cursor-pointer"
               >
-                {isAr ? 'ربط Google' : 'Connect Google'}
+                {isAr ? 'ربط حساب Google' : 'Connect Google Account'}
               </button>
             </div>
           ) : errorMsg ? (

@@ -245,10 +245,10 @@ export const GoogleDriveWorkspace: React.FC<GoogleDriveWorkspaceProps> = ({
     setConnecting(true);
     setError(null);
     try {
-      const res = await driveApi.getPersonalOAuthUrl('/app/storage');
+      const res = await driveApi.getPersonalOAuthUrl('/app/storage?googleStatus=connected');
       window.location.href = res.authUrl;
     } catch (err) {
-      setError(err instanceof Error ? err.message : isAr ? 'تعذر بدء ربط Google Drive.' : 'Failed to start Google Drive OAuth.');
+      setError(err instanceof Error ? err.message : isAr ? 'تعذر بدء ربط حساب Google.' : 'Failed to start Google Account OAuth.');
       setConnecting(false);
     }
   };
@@ -664,7 +664,7 @@ export const GoogleDriveWorkspace: React.FC<GoogleDriveWorkspaceProps> = ({
               className="w-full h-9 rounded-lg bg-[var(--ar-primary)] text-white text-xs font-medium flex items-center justify-center gap-1.5 hover:opacity-90"
             >
               {connecting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Cloud className="w-3.5 h-3.5" />}
-              {isAr ? 'ربط Google Drive' : 'Connect Google Drive'}
+              {isAr ? 'ربط حساب Google' : 'Connect Google Account'}
             </button>
           )}
 
@@ -854,12 +854,12 @@ export const GoogleDriveWorkspace: React.FC<GoogleDriveWorkspaceProps> = ({
               </div>
               <div className="space-y-1.5">
                 <h3 className="text-base font-bold text-[var(--ar-text)]">
-                  {isAr ? 'اربط Google Drive لتخزين ملفات المحتوى' : 'Connect Google Drive for Content Media'}
+                  {isAr ? 'اربط حساب Google لتفعيل Google Drive وتخزين ملفات المحتوى' : 'Connect Google Account for Content Media Storage'}
                 </h3>
                 <p className="text-xs text-[var(--ar-text-muted)] leading-relaxed">
                   {isAr
-                    ? 'يستخدم MARKA حساب Google Drive الخاص بك كمصدر التخزين الأساسي لملفات المحتوى. يتم حفظ الملفات الجديدة تلقائيًا في مجلد content دون تخزينها على سيرفر MARKA.'
-                    : 'MARKA uses your connected Google Drive as your primary content media storage. New uploads go directly into your Drive content folder with zero permanent copies on MARKA servers.'}
+                    ? 'ربط حساب Google مرة واحدة يفعّل Google Drive هنا (مجلد content) كمصدر التخزين الأساسي لملفات المحتوى، إلى جانب Gmail وCalendar وContacts تلقائيًا.'
+                    : 'Connecting your Google Account once activates Google Drive (content folder) as your primary content media storage alongside Gmail, Calendar, and Contacts.'}
                 </p>
               </div>
               <div className="flex flex-wrap items-center justify-center gap-2">
@@ -870,7 +870,7 @@ export const GoogleDriveWorkspace: React.FC<GoogleDriveWorkspaceProps> = ({
                   className="h-10 px-5 rounded-xl bg-[var(--ar-primary)] text-white text-xs font-semibold flex items-center gap-2 hover:opacity-90 disabled:opacity-60"
                 >
                   {connecting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Cloud className="w-4 h-4" />}
-                  {isAr ? 'ربط حساب Google Drive الخاص بي' : 'Connect My Google Drive'}
+                  {isAr ? 'ربط حساب Google' : 'Connect Google Account'}
                 </button>
                 {onSwitchToLegacy && (
                   <button

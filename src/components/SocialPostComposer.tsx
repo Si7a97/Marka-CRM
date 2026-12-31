@@ -765,11 +765,11 @@ export function SocialPostComposer({
                 <span>
                   {driveStatus.needsReauth
                     ? isAr
-                      ? 'انتهت صلاحية اتصال Google Drive. أعد الربط لرفع الوسائط وجدولتها.'
-                      : 'Google Drive authorization expired. Reconnect to upload and schedule media.'
+                      ? 'انتهت صلاحية اتصال حساب Google. أعد الربط لرفع الوسائط وجدولتها عبر Google Drive.'
+                      : 'Google Account authorization expired. Reconnect to upload and schedule media via Google Drive.'
                     : isAr
-                      ? 'اربط Google Drive لرفع الصور والفيديوهات مباشرة إلى مجلد content بدون استهلاك مساحة السيرفر.'
-                      : 'Connect Google Drive to upload photos & videos directly into your Drive content folder.'}
+                      ? 'اربط حساب Google لتفعيل Google Drive ورفع الصور والفيديوهات مباشرة إلى مجلد content بدون استهلاك مساحة السيرفر.'
+                      : 'Connect your Google Account to activate Google Drive and upload media directly into your content folder.'}
                 </span>
               </span>
               <button
@@ -778,7 +778,7 @@ export function SocialPostComposer({
                 onClick={() => void handleConnectDrive()}
                 className="ar-btn-primary px-2.5 py-1 rounded-md text-[11px] font-semibold shrink-0 cursor-pointer"
               >
-                {connectingDrive ? <Loader2 className="w-3 h-3 animate-spin" /> : isAr ? 'ربط Drive' : 'Connect Drive'}
+                {connectingDrive ? <Loader2 className="w-3 h-3 animate-spin" /> : isAr ? 'ربط حساب Google' : 'Connect Google Account'}
               </button>
             </div>
           )}

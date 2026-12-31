@@ -1,5 +1,5 @@
 import { getAuthToken } from './api.ts';
-import { getWorkspaceAccessTokenSync } from './firebase.ts';
+import { connectGoogleWorkspace, getWorkspaceAccessTokenSync } from './firebase.ts';
 import type {
   Appointment,
   AppointmentReminder,
@@ -65,8 +65,23 @@ async function calRequest<T>(
   return data as T;
 }
 
+export interface GoogleServicesAvailability {
+  gmail: boolean;
+  drive: boolean;
+  calendar: boolean;
+  contacts: boolean;
+  sheets: boolean;
+  tasks: boolean;
+  meet: boolean;
+}
+
 export interface GoogleStatusPayload {
   connection: CalendarConnectionPublic | null;
+  userConnection?: CalendarConnectionPublic | null;
+  effectiveConnection?: CalendarConnectionPublic | null;
+  connectionScope?: 'user' | 'tenant' | 'none';
+  canManageWorkspaceConnection?: boolean;
+  services?: GoogleServicesAvailability;
   offlineOAuthConfigured: boolean;
   requiredScopes: string[];
   webhookUrl: string;
@@ -82,15 +97,32 @@ export const calendarApi = {
     photoUrl?: string;
     grantedScopes?: string[];
   }) =>
-    calRequest<{ connection: CalendarConnectionPublic | null }>('/google/connection/sync-session', {
+    calRequest<{
+      connection: CalendarConnectionPublic | null;
+      userConnection?: CalendarConnectionPublic | null;
+      effectiveConnection?: CalendarConnectionPublic | null;
+      connectionScope?: 'user' | 'tenant' | 'none';
+      services?: GoogleServicesAvailability;
+    }>('/google/connection/sync-session', {
       method: 'POST',
       body: JSON.stringify(body),
     }),
-  disconnectGoogle: () =>
-    calRequest<{ ok: boolean; connection: CalendarConnectionPublic | null }>('/google/disconnect', {
+  disconnectGoogle: (scope?: 'all' | 'user') =>
+    calRequest<{
+      ok: boolean;
+      connection: CalendarConnectionPublic | null;
+      userConnection?: CalendarConnectionPublic | null;
+      effectiveConnection?: CalendarConnectionPublic | null;
+      connectionScope?: 'user' | 'tenant' | 'none';
+      services?: GoogleServicesAvailability;
+    }>('/google/disconnect', {
       method: 'POST',
+      body: JSON.stringify(scope ? { scope } : {}),
     }),
-  startGoogleOfflineOAuth: () => calRequest<{ authUrl?: string; url?: string }>('/google/oauth/start'),
+  startGoogleOfflineOAuth: (returnTo?: string) =>
+    calRequest<{ authUrl?: string; url?: string }>(
+      `/google/oauth/start${returnTo ? `?returnTo=${encodeURIComponent(returnTo)}` : ''}`
+    ),
 
   // ---- Calendar Ecosystem Overview ----
   getOverview: () => calRequest<CalendarEcosystemOverview>('/calendar/overview'),
@@ -400,5 +432,30 @@ export const calendarApi = {
       { method: 'POST' }
     ),
 };
+
+export async function connectUnifiedGoogleAccount(
+  returnTo = '/app?settingsTab=integrations&googleStatus=connected'
+): Promise<{ mode: 'redirect' } | { mode: 'browser_session'; email?: string; displayName?: string }> {
+  const status = await calendarApi.getGoogleStatus().catch(() => null);
+  if (status?.offlineOAuthConfigured) {
+    const res = await calendarApi.startGoogleOfflineOAuth(returnTo);
+    const targetUrl = res.authUrl || res.url;
+    if (targetUrl) {
+      window.location.href = targetUrl;
+      return { mode: 'redirect' };
+    }
+  }
+  const res = await connectGoogleWorkspace();
+  await calendarApi.syncGoogleSession({
+    email: res.user.email || undefined,
+    displayName: res.user.displayName || undefined,
+    photoUrl: res.user.photoURL || undefined,
+  });
+  return {
+    mode: 'browser_session',
+    email: res.user.email || undefined,
+    displayName: res.user.displayName || undefined,
+  };
+}
 
 export type { CalendarSyncLog };

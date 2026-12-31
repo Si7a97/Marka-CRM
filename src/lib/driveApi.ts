@@ -99,9 +99,9 @@ export const driveApi = {
       ownerUserId?: string;
     }>('/drive/content-folder/ensure', { method: 'POST' }),
 
-  getPersonalOAuthUrl: (returnTo = '/app/storage') =>
+  getPersonalOAuthUrl: (returnTo = '/app/storage?googleStatus=connected') =>
     driveRequest<{ authUrl: string; url?: string }>(
-      `/google/oauth/start?scope=user&returnTo=${encodeURIComponent(returnTo)}`
+      `/google/oauth/start?returnTo=${encodeURIComponent(returnTo)}`
     ),
 
   disconnectPersonalDrive: () =>

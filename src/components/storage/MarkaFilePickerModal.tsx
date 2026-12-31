@@ -834,16 +834,16 @@ export const MarkaFilePickerModal: React.FC<MarkaFilePickerModalProps> = ({
                 <div className="text-sm font-semibold text-[var(--ar-text)]">
                   {driveStatus?.needsReauth
                     ? isAr
-                      ? 'انتهت صلاحية ربط Google Drive'
-                      : 'Google Drive Authorization Expired'
+                      ? 'انتهت صلاحية ربط حساب Google'
+                      : 'Google Account Authorization Expired'
                     : isAr
-                      ? 'اربط حساب Google Drive الخاص بك'
-                      : 'Connect Your Google Drive'}
+                      ? 'اربط حساب Google الخاص بك'
+                      : 'Connect Your Google Account'}
                 </div>
                 <p className="text-xs text-[var(--ar-text-muted)] leading-relaxed">
                   {isAr
-                    ? 'يتم حفظ جميع ملفات المحتوى داخل مجلد content في Google Drive الخاص بك، مع إمكانية اختيار أي ملف موجود لديك.'
-                    : 'All content media uploads directly into a dedicated content folder in your Google Drive, and you can pick any accessible file from your Drive.'}
+                    ? 'ربط حساب Google مرة واحدة يفعّل Google Drive (مجلد content) لرفع واختيار ملفات المحتوى، إلى جانب Gmail وCalendar وContacts.'
+                    : 'Connecting your Google Account once activates Google Drive (content folder) for media uploads and file picking, alongside Gmail, Calendar, and Contacts.'}
                 </p>
                 <button
                   type="button"
@@ -855,11 +855,11 @@ export const MarkaFilePickerModal: React.FC<MarkaFilePickerModalProps> = ({
                   <span>
                     {driveStatus?.needsReauth
                       ? isAr
-                        ? 'إعادة ربط Google Drive'
-                        : 'Reconnect Google Drive'
+                        ? 'إعادة ربط حساب Google'
+                        : 'Reconnect Google Account'
                       : isAr
-                        ? 'ربط Google Drive الآن'
-                        : 'Connect Google Drive'}
+                        ? 'ربط حساب Google'
+                        : 'Connect Google Account'}
                   </span>
                 </button>
               </div>

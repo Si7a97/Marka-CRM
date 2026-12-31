@@ -44,6 +44,7 @@ interface GoogleWorkspaceSettingsPanelProps {
   lang: Lang;
   onToast: (msg: string, tone?: 'ok' | 'err') => void;
   onContactsImported?: () => Promise<void>;
+  onOpenYouTubeSettings?: () => void;
 }
 
 type WorkspaceTab = 'contacts' | 'gmail' | 'drive' | 'sheets' | 'tasks' | 'meet';
@@ -109,12 +110,15 @@ export function GoogleWorkspaceSettingsPanel({
   lang,
   onToast,
   onContactsImported,
+  onOpenYouTubeSettings,
 }: GoogleWorkspaceSettingsPanelProps) {
   const isAr = lang === 'ar';
 
   const [isCheckingAuth, setIsCheckingAuth] = useState(true);
+  const [isCheckingStatus, setIsCheckingStatus] = useState(true);
   const [needsAuth, setNeedsAuth] = useState(true);
   const [isConnecting, setIsConnecting] = useState(false);
+  const [isDisconnecting, setIsDisconnecting] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [token, setToken] = useState<string | null>(null);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
@@ -139,12 +143,21 @@ export function GoogleWorkspaceSettingsPanel({
   const [composeSubject, setComposeSubject] = useState('');
   const [composeBody, setComposeBody] = useState('');
 
+  const refreshGoogleStatus = useCallback(async () => {
+    setIsCheckingStatus(true);
+    try {
+      const res = await calendarApi.getGoogleStatus();
+      setGoogleStatus(res);
+    } catch {
+      // Keep prior status on transient fetch error
+    } finally {
+      setIsCheckingStatus(false);
+    }
+  }, []);
+
   useEffect(() => {
-    calendarApi
-      .getGoogleStatus()
-      .then((res) => setGoogleStatus(res))
-      .catch(() => undefined);
-  }, [tenantId]);
+    void refreshGoogleStatus();
+  }, [tenantId, refreshGoogleStatus]);
 
   useEffect(() => {
     const unsubscribe = subscribeWorkspaceAuth(
@@ -286,11 +299,20 @@ export function GoogleWorkspaceSettingsPanel({
     }
   }, [token, needsAuth, activeTab, loadTabData]);
 
-  const handleConnect = async () => {
+  const handleUnifiedConnect = async () => {
     setIsConnecting(true);
     setAuthNotice(null);
     setErrorMsg(null);
     try {
+      const status = googleStatus || (await calendarApi.getGoogleStatus().catch(() => null));
+      if (status?.offlineOAuthConfigured) {
+        const res = await calendarApi.startGoogleOfflineOAuth('/app?settingsTab=integrations&googleStatus=connected');
+        const targetUrl = res.authUrl || res.url;
+        if (targetUrl) {
+          window.location.href = targetUrl;
+          return;
+        }
+      }
       const res = await connectGoogleWorkspace();
       setUser(res.user);
       setToken(res.accessToken);
@@ -303,14 +325,19 @@ export function GoogleWorkspaceSettingsPanel({
         })
         .then(() => calendarApi.getGoogleStatus().then(setGoogleStatus))
         .catch(() => undefined);
-      onToast(isAr ? 'تم الاتصال بمساحة عمل Google بنجاح' : 'Connected to Google Workspace', 'ok');
+      onToast(
+        isAr
+          ? 'تم ربط حساب Google بنجاح وتفعيل الخدمات المتاحة.'
+          : 'Google Account connected successfully across supported services.',
+        'ok'
+      );
     } catch (err) {
       const msg =
         err instanceof Error
           ? err.message
           : isAr
-            ? 'تم إلغاء تسجيل الدخول أو حظره. يرجى السماح بالنوافذ المنبثقة والمحاولة مرة أخرى.'
-            : 'Sign-in was cancelled or blocked. Please allow pop-ups and try again.';
+            ? 'تعذّر إتمام ربط حساب Google. يرجى المحاولة مرة أخرى.'
+            : 'Unable to complete Google Account connection. Please try again.';
       setAuthNotice(msg);
     } finally {
       setIsConnecting(false);
@@ -318,9 +345,16 @@ export function GoogleWorkspaceSettingsPanel({
   };
 
   const handleDisconnect = async () => {
+    setIsDisconnecting(true);
     try {
       await calendarApi.disconnectGoogle().catch(() => undefined);
-      await logOut();
+      await logOut().catch(() => undefined);
+      onToast(
+        isAr
+          ? 'تم فصل حساب Google (دون التأثير على اتصال YouTube المستقل).'
+          : 'Google Account disconnected (YouTube connection remains unaffected).',
+        'ok'
+      );
     } finally {
       clearWorkspaceAccessToken();
       setToken(null);
@@ -330,19 +364,8 @@ export function GoogleWorkspaceSettingsPanel({
       setMessages([]);
       setFiles([]);
       setErrorMsg(null);
-      calendarApi.getGoogleStatus().then(setGoogleStatus).catch(() => undefined);
-    }
-  };
-
-  const handleStartOfflineOAuth = async () => {
-    try {
-      const res = await calendarApi.startGoogleOfflineOAuth();
-      const targetUrl = res.authUrl || res.url;
-      if (targetUrl) {
-        window.location.href = targetUrl;
-      }
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Offline OAuth is not configured.', 'err');
+      setIsDisconnecting(false);
+      void refreshGoogleStatus();
     }
   };
 
@@ -502,182 +525,370 @@ export function GoogleWorkspaceSettingsPanel({
     });
   };
 
-  if (isCheckingAuth) {
+  const effectiveConn =
+    googleStatus?.effectiveConnection ||
+    (googleStatus?.userConnection?.status === 'connected' ? googleStatus.userConnection : null) ||
+    (googleStatus?.connection?.status === 'connected' ? googleStatus.connection : null) ||
+    null;
+  const isServerConnected = effectiveConn?.status === 'connected';
+  const needsReauth = effectiveConn?.status === 'needs_reauth' || effectiveConn?.status === 'error';
+  const isBrowserConnected = Boolean(!needsAuth && token);
+  const isConnected = isServerConnected || isBrowserConnected;
+  const hasOfflineRefresh = effectiveConn?.authMode === 'offline_oauth' && Boolean(effectiveConn?.hasRefreshToken);
+  const connectedEmail = effectiveConn?.email || user?.email || '';
+  const connectedName = effectiveConn?.displayName || user?.displayName || (isAr ? 'حساب Google متصل' : 'Google Account');
+  const connectedPhoto = effectiveConn?.photoUrl || user?.photoURL || '';
+  const connectionScopeLabel =
+    googleStatus?.connectionScope === 'tenant'
+      ? isAr
+        ? 'مساحة العمل + الحساب الشخصي'
+        : 'Workspace & Personal'
+      : googleStatus?.connectionScope === 'user'
+        ? isAr
+          ? 'حساب المستخدم'
+          : 'Personal Account'
+        : isAr
+          ? 'جلسة المتصفح'
+          : 'Browser Session';
+
+  const serviceCards = [
+    {
+      id: 'gmail',
+      icon: Mail,
+      title: 'Gmail',
+      location: isAr ? 'مفعّل داخل Chatbox (البريد الإلكتروني)' : 'Active inside Chatbox (Email)',
+      enabled: Boolean(googleStatus?.services?.gmail ?? effectiveConn?.gmailAccessGranted ?? isBrowserConnected),
+    },
+    {
+      id: 'drive',
+      icon: HardDrive,
+      title: 'Google Drive',
+      location: isAr ? 'مفعّل داخل Storage ووسائط المحتوى (مجلد content)' : 'Active inside Storage & Content Media (content/)',
+      enabled: Boolean(googleStatus?.services?.drive ?? effectiveConn?.driveAccessGranted ?? isBrowserConnected),
+    },
+    {
+      id: 'calendar',
+      icon: CalendarDays,
+      title: 'Google Calendar',
+      location: isAr ? 'مفعّل داخل Calendar والحجوزات والجدولة' : 'Active inside Calendar & Booking/Scheduling',
+      enabled: Boolean(googleStatus?.services?.calendar ?? effectiveConn?.calendarAccessGranted ?? isBrowserConnected),
+    },
+    {
+      id: 'contacts',
+      icon: Users,
+      title: 'Google Contacts',
+      location: isAr ? 'مفعّل داخل إدارة جهات الاتصال (Contacts)' : 'Active inside Contacts management',
+      enabled: Boolean(googleStatus?.services?.contacts ?? effectiveConn?.contactsAccessGranted ?? isBrowserConnected),
+    },
+  ];
+
+  const youtubeIndependentCard = (
+    <div
+      className="ar-card p-4 flex flex-wrap items-center justify-between gap-3 border"
+      style={{ borderColor: 'var(--ar-border-subtle)' }}
+    >
+      <div className="flex items-start gap-3 min-w-0">
+        <div
+          className="w-9 h-9 rounded-lg flex items-center justify-center shrink-0"
+          style={{ backgroundColor: 'rgba(239, 68, 68, 0.12)', color: '#dc2626' }}
+        >
+          <Video className="w-4 h-4" />
+        </div>
+        <div className="min-w-0 space-y-0.5">
+          <div className="text-xs font-semibold flex flex-wrap items-center gap-2" style={{ color: 'var(--ar-text)' }}>
+            <span>{isAr ? 'YouTube — اتصال مستقل تمامًا' : 'YouTube — Independent Connection'}</span>
+            <span
+              className="px-2 py-0.5 rounded-full text-[10px] font-medium"
+              style={{ backgroundColor: 'var(--ar-surface-muted)', color: 'var(--ar-text-secondary)' }}
+            >
+              {isAr ? 'OAuth منفصل' : 'Separate OAuth'}
+            </span>
+          </div>
+          <p className="text-[11px] leading-relaxed" style={{ color: 'var(--ar-text-muted)' }}>
+            {isAr
+              ? 'يستخدم YouTube إعدادات OAuth مستقلة داخل قسم التواصل الاجتماعي (Connect YouTube). ربط أو فصل حساب Google الموحّد لا يؤثر على قناة YouTube والعكس صحيح.'
+              : 'YouTube uses its own dedicated OAuth flow under Social Media (Connect YouTube). Connecting or disconnecting your Google Account never affects YouTube, and vice versa.'}
+          </p>
+        </div>
+      </div>
+      {onOpenYouTubeSettings && (
+        <button
+          type="button"
+          onClick={onOpenYouTubeSettings}
+          className="ar-btn-secondary px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+        >
+          <span>{isAr ? 'إدارة Connect YouTube' : 'Manage Connect YouTube'}</span>
+          <ExternalLink className="w-3.5 h-3.5" />
+        </button>
+      )}
+    </div>
+  );
+
+  if (isCheckingAuth && isCheckingStatus) {
     return (
       <div className="ar-card p-8 flex items-center justify-center gap-2 text-sm" style={{ color: 'var(--ar-text-muted)' }}>
         <Loader2 className="w-4 h-4 animate-spin" />
-        <span>{isAr ? 'جاري التحقق من اتصال Google...' : 'Checking Google Workspace connection...'}</span>
+        <span>{isAr ? 'جاري التحقق من اتصال حساب Google...' : 'Checking Google Account connection...'}</span>
       </div>
     );
   }
 
-  if (needsAuth || !token) {
+  if (!isConnected) {
     return (
-      <div className="ar-card p-6 sm:p-8 max-w-2xl space-y-5">
-        <div className="space-y-2">
-          <h3 className="text-lg font-bold" style={{ color: 'var(--ar-text)' }}>
-            {isAr ? 'ربط Google Contacts و Gmail و Google Drive' : 'Connect Google Contacts, Gmail & Google Drive'}
-          </h3>
-          <p className="text-sm leading-relaxed" style={{ color: 'var(--ar-text-secondary)' }}>
-            {isAr
-              ? 'اتصل بحساب Google الخاص بك لاستعراض جهات الاتصال واستيرادها إلى CRM، وقراءة رسائل Gmail وإرسالها، وتصفح ملفات Google Drive ورفعها بإذنك المباشر.'
-              : 'Sign in with Google to browse and import Contacts into the CRM, read and send Gmail messages, and browse or upload Google Drive files with your permission.'}
-          </p>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-          {[
-            { icon: Users, label: isAr ? 'جهات اتصال Google' : 'Google Contacts', desc: isAr ? 'تصفح واستيراد إلى CRM' : 'Browse & import to CRM' },
-            { icon: Mail, label: 'Gmail', desc: isAr ? 'عرض الرسائل وإرسالها' : 'Read, send & manage mail' },
-            { icon: HardDrive, label: 'Google Drive', desc: isAr ? 'تصفح ورفع الملفات' : 'Browse, upload & manage' },
-          ].map((item) => {
-            const Icon = item.icon;
-            return (
-              <div
-                key={item.label}
-                className="rounded-lg border p-3.5 space-y-1.5"
-                style={{ borderColor: 'var(--ar-border-subtle)', backgroundColor: 'var(--ar-surface-muted)' }}
-              >
-                <Icon className="w-4 h-4" style={{ color: 'var(--ar-primary)' }} />
-                <div className="text-xs font-semibold" style={{ color: 'var(--ar-text)' }}>{item.label}</div>
-                <div className="text-[11px]" style={{ color: 'var(--ar-text-muted)' }}>{item.desc}</div>
-              </div>
-            );
-          })}
-        </div>
-
-        {authNotice && (
-          <div
-            className="flex items-start gap-2 rounded-lg border px-3 py-2.5 text-xs"
-            style={{
-              borderColor: 'var(--ar-danger)',
-              backgroundColor: 'var(--ar-danger-soft)',
-              color: 'var(--ar-danger)',
-            }}
-          >
-            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-            <span>{authNotice}</span>
+      <div className="space-y-4 max-w-3xl">
+        <div className="ar-card p-6 sm:p-8 space-y-5">
+          <div className="space-y-2">
+            <h3 className="text-lg font-bold" style={{ color: 'var(--ar-text)' }}>
+              {isAr ? 'اتصال حساب Google الموحّد' : 'Unified Google Account Connection'}
+            </h3>
+            <p className="text-sm leading-relaxed" style={{ color: 'var(--ar-text-secondary)' }}>
+              {isAr
+                ? 'اربط حساب Google الخاص بك مرة واحدة فقط لتفعيل جميع خدمات Google المدعومة داخل MARKA تلقائيًا: Gmail داخل Chatbox، وGoogle Drive داخل Storage ووسائط المحتوى، وGoogle Calendar داخل الحجوزات والجدولة، وGoogle Contacts داخل جهات الاتصال.'
+                : 'Connect your Google Account once to activate all supported Google services across MARKA: Gmail inside Chatbox, Google Drive inside Storage & Content Media, Google Calendar inside Booking & Scheduling, and Google Contacts inside Contacts.'}
+            </p>
           </div>
-        )}
 
-        <div className="pt-1 flex flex-wrap items-center gap-3">
-          <button
-            type="button"
-            onClick={() => void handleConnect()}
-            disabled={isConnecting}
-            className="inline-flex items-center gap-3 rounded-md border px-4 py-2.5 text-sm font-medium bg-white text-[#1f1f1f] border-[#747775] hover:bg-[#f8f9fa] transition-colors cursor-pointer disabled:opacity-60"
-          >
-            <svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true">
-              <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z" />
-              <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z" />
-              <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z" />
-              <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z" />
-            </svg>
-            <span>
-              {isConnecting
-                ? isAr
-                  ? 'جاري الاتصال...'
-                  : 'Connecting...'
-                : isAr
-                  ? 'تسجيل الدخول باستخدام Google'
-                  : 'Sign in with Google'}
-            </span>
-          </button>
-          {googleStatus?.offlineOAuthConfigured && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {serviceCards.map((item) => {
+              const Icon = item.icon;
+              return (
+                <div
+                  key={item.id}
+                  className="rounded-lg border p-3.5 flex items-start gap-3"
+                  style={{ borderColor: 'var(--ar-border-subtle)', backgroundColor: 'var(--ar-surface-muted)' }}
+                >
+                  <div
+                    className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0"
+                    style={{ backgroundColor: 'var(--ar-surface)', color: 'var(--ar-primary)' }}
+                  >
+                    <Icon className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="text-xs font-semibold" style={{ color: 'var(--ar-text)' }}>{item.title}</div>
+                    <div className="text-[11px]" style={{ color: 'var(--ar-text-muted)' }}>{item.location}</div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {authNotice && (
+            <div
+              className="flex items-start gap-2 rounded-lg border px-3 py-2.5 text-xs"
+              style={{
+                borderColor: 'var(--ar-danger)',
+                backgroundColor: 'var(--ar-danger-soft)',
+                color: 'var(--ar-danger)',
+              }}
+            >
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{authNotice}</span>
+            </div>
+          )}
+
+          <div className="pt-1 flex flex-wrap items-center gap-3">
             <button
               type="button"
-              onClick={() => void handleStartOfflineOAuth()}
-              className="ar-btn-secondary rounded-md px-3.5 py-2.5 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+              onClick={() => void handleUnifiedConnect()}
+              disabled={isConnecting}
+              className="inline-flex items-center gap-3 rounded-lg border px-5 py-2.5 text-sm font-semibold bg-white text-[#1f1f1f] border-[#747775] hover:bg-[#f8f9fa] transition-colors cursor-pointer disabled:opacity-60 shadow-sm"
             >
-              <CalendarDays className="w-4 h-4" />
-              <span>{isAr ? 'تفعيل المزامنة الخلفية (Offline OAuth)' : 'Enable Background Sync (OAuth)'}</span>
+              {isConnecting ? (
+                <Loader2 className="w-4 h-4 animate-spin text-[#4285F4]" />
+              ) : (
+                <svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true">
+                  <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z" />
+                  <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z" />
+                  <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z" />
+                  <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z" />
+                </svg>
+              )}
+              <span>
+                {isConnecting
+                  ? isAr
+                    ? 'جاري ربط حساب Google...'
+                    : 'Connecting Google Account...'
+                  : isAr
+                    ? 'ربط حساب Google'
+                    : 'Connect Google Account'}
+              </span>
             </button>
-          )}
-        </div>
-        {googleStatus?.connection && (
-          <div className="text-[11px] pt-2 border-t flex flex-wrap items-center gap-3" style={{ borderColor: 'var(--ar-border-subtle)', color: 'var(--ar-text-muted)' }}>
-            <span className="inline-flex items-center gap-1">
-              <CheckCircle2 className="w-3.5 h-3.5" style={{ color: googleStatus.connection.calendarAccessGranted ? 'var(--ar-success)' : 'var(--ar-text-muted)' }} />
-              Calendar
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <CheckCircle2 className="w-3.5 h-3.5" style={{ color: googleStatus.connection.gmailAccessGranted ? 'var(--ar-success)' : 'var(--ar-text-muted)' }} />
-              Gmail
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <CheckCircle2 className="w-3.5 h-3.5" style={{ color: googleStatus.connection.contactsAccessGranted ? 'var(--ar-success)' : 'var(--ar-text-muted)' }} />
-              Contacts
-            </span>
-            <span className="inline-flex items-center gap-1">
-              <CheckCircle2 className="w-3.5 h-3.5" style={{ color: googleStatus.connection.driveAccessGranted ? 'var(--ar-success)' : 'var(--ar-text-muted)' }} />
-              Drive
+            <span className="text-[11px]" style={{ color: 'var(--ar-text-muted)' }}>
+              {googleStatus?.offlineOAuthConfigured
+                ? isAr
+                  ? 'اتصال موحّد يدعم Refresh Token والمزامنة الخلفية التلقائية.'
+                  : 'Single OAuth connection with refresh token & background sync.'
+                : isAr
+                  ? 'اتصال موحّد يفعّل جميع خدمات Google المدعومة تلقائيًا.'
+                  : 'Single connection activating all supported Google services.'}
             </span>
           </div>
-        )}
+        </div>
+
+        {youtubeIndependentCard}
       </div>
     );
   }
 
   return (
     <div className="space-y-4">
-      {/* Connected account header */}
-      <div className="ar-card p-4 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3 min-w-0">
-          {user?.photoURL ? (
-            <img src={user.photoURL} alt={user.displayName || 'Google account'} className="w-9 h-9 rounded-full shrink-0" />
-          ) : (
-            <div
-              className="w-9 h-9 rounded-full flex items-center justify-center text-xs font-bold shrink-0"
-              style={{ backgroundColor: 'var(--ar-primary-soft)', color: 'var(--ar-primary-ink)' }}
-            >
-              {(user?.displayName || user?.email || 'G').slice(0, 1).toUpperCase()}
-            </div>
-          )}
-          <div className="min-w-0">
-            <div className="text-sm font-semibold truncate" style={{ color: 'var(--ar-text)' }}>
-              {user?.displayName || (isAr ? 'حساب Google متصل' : 'Google Account')}
-            </div>
-            <div className="text-xs truncate" dir="ltr" style={{ color: 'var(--ar-text-muted)', textAlign: isAr ? 'right' : 'left' }}>
-              {user?.email || '—'}
+      {/* Unified connected account header */}
+      <div className="ar-card p-4 sm:p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            {connectedPhoto ? (
+              <img src={connectedPhoto} alt={connectedName} className="w-10 h-10 rounded-full shrink-0" />
+            ) : (
+              <div
+                className="w-10 h-10 rounded-full flex items-center justify-center text-sm font-bold shrink-0"
+                style={{ backgroundColor: 'var(--ar-primary-soft)', color: 'var(--ar-primary-ink)' }}
+              >
+                {(connectedName || connectedEmail || 'G').slice(0, 1).toUpperCase()}
+              </div>
+            )}
+            <div className="min-w-0 space-y-0.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-sm font-semibold truncate" style={{ color: 'var(--ar-text)' }}>
+                  {connectedName}
+                </span>
+                <span
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold"
+                  style={{ backgroundColor: 'rgba(16, 185, 129, 0.14)', color: 'var(--ar-success)' }}
+                >
+                  <CheckCircle2 className="w-3 h-3" />
+                  <span>{isAr ? 'متصل' : 'Connected'}</span>
+                </span>
+                <span
+                  className="px-2 py-0.5 rounded-full text-[10px] font-medium"
+                  style={{ backgroundColor: 'var(--ar-surface-muted)', color: 'var(--ar-text-secondary)' }}
+                >
+                  {hasOfflineRefresh
+                    ? isAr
+                      ? 'مزامنة خلفية (Refresh Token)'
+                      : 'Offline OAuth · Background Sync'
+                    : isAr
+                      ? 'جلسة متصفح'
+                      : 'Browser Session'}
+                </span>
+                <span
+                  className="px-2 py-0.5 rounded-full text-[10px] font-medium"
+                  style={{ backgroundColor: 'var(--ar-surface-muted)', color: 'var(--ar-text-muted)' }}
+                >
+                  {connectionScopeLabel}
+                </span>
+              </div>
+              <div className="text-xs truncate" dir="ltr" style={{ color: 'var(--ar-text-muted)', textAlign: isAr ? 'right' : 'left' }}>
+                {connectedEmail || '—'}
+              </div>
             </div>
           </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {(needsReauth || (!hasOfflineRefresh && googleStatus?.offlineOAuthConfigured)) && (
+              <button
+                type="button"
+                onClick={() => void handleUnifiedConnect()}
+                disabled={isConnecting}
+                className="ar-btn-primary px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+              >
+                {isConnecting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                <span>
+                  {needsReauth
+                    ? isAr
+                      ? 'إعادة ربط حساب Google'
+                      : 'Reconnect Google Account'
+                    : isAr
+                      ? 'ترقية للمزامنة الخلفية'
+                      : 'Upgrade to Background Sync'}
+                </span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                void refreshGoogleStatus();
+                if (isBrowserConnected) void loadTabData(activeTab, query);
+              }}
+              className="ar-btn-secondary px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loading || isCheckingStatus ? 'animate-spin' : ''}`} />
+              <span>{isAr ? 'تحديث' : 'Refresh'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleDisconnect()}
+              disabled={isDisconnecting}
+              className="ar-btn-secondary px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>{isAr ? 'فصل حساب Google' : 'Disconnect Google Account'}</span>
+            </button>
+          </div>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => void loadTabData(activeTab, query)}
-            className="ar-btn-secondary px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-            <span>{isAr ? 'تحديث' : 'Refresh'}</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleDisconnect()}
-            className="ar-btn-secondary px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
-          >
-            <LogOut className="w-3.5 h-3.5" />
-            <span>{isAr ? 'فصل الحساب' : 'Disconnect'}</span>
-          </button>
+
+        {/* Active Google Services across MARKA */}
+        <div className="pt-3 border-t space-y-2.5" style={{ borderColor: 'var(--ar-border-subtle)' }}>
+          <div className="text-xs font-semibold" style={{ color: 'var(--ar-text)' }}>
+            {isAr ? 'الخدمات المفعّلة بهذا الاتصال الموحّد' : 'Services Activated by This Unified Connection'}
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+            {serviceCards.map((svc) => {
+              const Icon = svc.icon;
+              return (
+                <div
+                  key={svc.id}
+                  className="rounded-lg border p-3 space-y-1.5"
+                  style={{
+                    borderColor: svc.enabled ? 'rgba(16, 185, 129, 0.35)' : 'var(--ar-border-subtle)',
+                    backgroundColor: 'var(--ar-surface-muted)',
+                  }}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <Icon className="w-3.5 h-3.5 shrink-0" style={{ color: svc.enabled ? 'var(--ar-success)' : 'var(--ar-text-muted)' }} />
+                      <span className="text-xs font-semibold truncate" style={{ color: 'var(--ar-text)' }}>
+                        {svc.title}
+                      </span>
+                    </div>
+                    <span
+                      className="text-[10px] font-medium px-1.5 py-0.5 rounded-full shrink-0"
+                      style={{
+                        backgroundColor: svc.enabled ? 'rgba(16, 185, 129, 0.14)' : 'var(--ar-surface)',
+                        color: svc.enabled ? 'var(--ar-success)' : 'var(--ar-text-muted)',
+                      }}
+                    >
+                      {svc.enabled ? (isAr ? 'مفعّل' : 'Active') : isAr ? 'صلاحية غير مفعّلة' : 'Not granted'}
+                    </span>
+                  </div>
+                  <div className="text-[11px] leading-snug" style={{ color: 'var(--ar-text-muted)' }}>
+                    {svc.location}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         </div>
       </div>
 
-      {/* Sub-navigation & search */}
-      <div className="ar-card p-4 space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-1 p-1 rounded-lg w-fit" style={{ backgroundColor: 'var(--ar-surface-muted)' }}>
-            {([
-              { id: 'contacts', label: isAr ? 'جهات الاتصال' : 'Contacts', icon: Users },
-              { id: 'gmail', label: 'Gmail', icon: Mail },
-              { id: 'drive', label: 'Drive', icon: HardDrive },
-              { id: 'sheets', label: 'Sheets', icon: FileSpreadsheet },
-              { id: 'tasks', label: 'Tasks', icon: ListTodo },
-              { id: 'meet', label: 'Meet', icon: Video },
-            ] as const).map((t) => {
-              const Icon = t.icon;
-              const active = activeTab === t.id;
-              return (
-                <button
+      {youtubeIndependentCard}
+
+      {/* Interactive Workspace Explorer (available when interactive browser session is active) */}
+      {isBrowserConnected && (
+        <div className="ar-card p-4 space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-1 p-1 rounded-lg w-fit" style={{ backgroundColor: 'var(--ar-surface-muted)' }}>
+              {([
+                { id: 'contacts', label: isAr ? 'جهات الاتصال' : 'Contacts', icon: Users },
+                { id: 'gmail', label: 'Gmail', icon: Mail },
+                { id: 'drive', label: 'Drive', icon: HardDrive },
+                { id: 'sheets', label: 'Sheets', icon: FileSpreadsheet },
+                { id: 'tasks', label: 'Tasks', icon: ListTodo },
+                { id: 'meet', label: 'Meet', icon: Video },
+              ] as const).map((t) => {
+                const Icon = t.icon;
+                const active = activeTab === t.id;
+                return (
+                  <button
                   key={t.id}
                   type="button"
                   onClick={() => setActiveTab(t.id)}
@@ -913,6 +1124,7 @@ export function GoogleWorkspaceSettingsPanel({
           </div>
         )}
       </div>
+      )}
 
       {/* Gmail Compose Modal */}
       {showCompose &&
