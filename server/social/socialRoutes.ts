@@ -1315,8 +1315,8 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         const ytCfg = getYouTubeConfig();
         const tok = await exchangeYouTubeCodeForTokens(
           code,
-          ytCfg.redirectUri,
           verified.codeVerifier || '',
+          ytCfg.redirectUri,
           fetchFn
         );
         const grantedScopes = tok.scope
