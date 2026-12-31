@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -6,7 +6,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
-  HardDrive,
+  Cloud,
   Image as ImageIcon,
   Link2,
   Loader2,
@@ -18,6 +18,8 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  DriveConnectionStatus,
+  DriveContentItem,
   SocialAccountPublic,
   SocialContentItemRecord,
   SocialMediaAttachment,
@@ -25,6 +27,8 @@ import type {
   StorageFileRecord,
 } from '../types.ts';
 import type { Lang } from '../lib/i18n.ts';
+import { driveApi } from '../lib/driveApi.ts';
+import { formatLimitBytes, PLATFORM_MEDIA_LIMITS, validateMediaForDestinations } from '../lib/socialMediaLimits.ts';
 import { socialApi } from '../lib/socialApi.ts';
 import { PlatformIcon } from './PlatformBadge.tsx';
 import { MarkaFilePickerModal } from './storage/MarkaFilePickerModal.tsx';
@@ -79,18 +83,16 @@ function toDatetimeLocalValue(iso?: string): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-function fileToBase64DataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ''));
-    reader.onerror = () => reject(new Error(`Failed to read ${file.name}`));
-    reader.readAsDataURL(file);
-  });
-}
-
 function isSafeDisplayUrl(raw?: string): boolean {
   if (!raw) return false;
-  if (raw.startsWith('/api/v1/social/media/')) return true;
+  if (
+    raw.startsWith('/api/v1/social/media/') ||
+    raw.startsWith('/api/v1/storage/signed/') ||
+    raw.startsWith('/api/v1/drive/preview/') ||
+    raw.startsWith('/api/v1/drive/thumbnail/')
+  ) {
+    return true;
+  }
   try {
     const parsed = new URL(raw);
     return parsed.protocol === 'https:' || parsed.protocol === 'http:';
@@ -128,7 +130,37 @@ export function SocialPostComposer({
   const [urlInput, setUrlInput] = useState('');
   const [urlKind, setUrlKind] = useState<'image' | 'video'>('image');
   const [uploading, setUploading] = useState(false);
+  const [uploadProgressText, setUploadProgressText] = useState<string | null>(null);
+  const [uploadProgressPct, setUploadProgressPct] = useState(0);
   const [storagePickerOpen, setStoragePickerOpen] = useState(false);
+  const [driveStatus, setDriveStatus] = useState<DriveConnectionStatus | null>(null);
+  const [connectingDrive, setConnectingDrive] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    driveApi
+      .getStatus(false)
+      .then((res) => {
+        if (!cancelled) setDriveStatus(res.status);
+      })
+      .catch(() => {
+        // non-blocking
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleConnectDrive = async () => {
+    setConnectingDrive(true);
+    try {
+      const res = await driveApi.getPersonalOAuthUrl('/app/social');
+      if (res.authUrl) window.location.assign(res.authUrl);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Failed to start Google Drive authorization.', 'err');
+      setConnectingDrive(false);
+    }
+  };
 
   const [overridesOpen, setOverridesOpen] = useState(false);
   const [captionOverrides, setCaptionOverrides] = useState<Record<string, string>>(() => {
@@ -291,8 +323,25 @@ export function SocialPostComposer({
         }
       }
     }
+    // Destination-specific documented media limit checks (no arbitrary global 10/25MB cap)
+    if (selectedPlatforms.length > 0 && media.length > 0) {
+      for (const att of media) {
+        if (att.sizeBytes && att.sizeBytes > 0) {
+          const destIssues = validateMediaForDestinations({
+            mediaType: att.type,
+            sizeBytes: att.sizeBytes,
+            mimeType: att.mimeType,
+            fileName: att.fileName,
+            platforms: selectedPlatforms,
+          });
+          for (const iss of destIssues) {
+            issues.push({ level: iss.level, text: iss.message });
+          }
+        }
+      }
+    }
     return issues;
-  }, [selectedAccounts, captionOverrides, caption, linkOverrides, link, media, hasImage, hasVideo, youtubeTitle, isAr]);
+  }, [selectedAccounts, selectedPlatforms, captionOverrides, caption, linkOverrides, link, media, hasImage, hasVideo, youtubeTitle, isAr]);
 
   const hasBlockingErrors = validationIssues.some((i) => i.level === 'error');
 
@@ -307,45 +356,73 @@ export function SocialPostComposer({
       return;
     }
     setUploading(true);
+    setUploadProgressPct(0);
     try {
       const uploaded: SocialMediaAttachment[] = [];
-      for (const file of Array.from(files)) {
-        const mime = file.type || '';
-        const isImg = /^image\/(jpeg|jpg|png|webp|gif)$/i.test(mime);
-        const isVid = /^video\/(mp4|quicktime|webm)$/i.test(mime);
+      const arr = Array.from(files);
+      for (let i = 0; i < arr.length; i++) {
+        const file = arr[i];
+        const mime = (file.type || '').toLowerCase();
+        const isImg = mime.startsWith('image/');
+        const isVid = mime.startsWith('video/');
         if (!isImg && !isVid) {
           onToast(
             isAr
-              ? `تنسيق غير مدعوم (${file.name}). استخدم JPEG/PNG/WebP/GIF أو MP4/MOV/WebM.`
-              : `Unsupported format (${file.name}). Use JPEG/PNG/WebP/GIF or MP4/MOV/WebM.`,
+              ? `تنسيق غير مدعوم (${file.name}). اختر صورة أو فيديو.`
+              : `Unsupported format (${file.name}). Choose an image or video file.`,
             'err'
           );
           continue;
         }
-        const limit = isVid ? 25 * 1024 * 1024 : 10 * 1024 * 1024;
-        if (file.size > limit) {
-          onToast(
-            isAr
-              ? `حجم الملف ${file.name} يتجاوز الحد المسموح (${isVid ? '25' : '10'} ميجابايت).`
-              : `${file.name} exceeds max allowed size (${isVid ? '25' : '10'} MB).`,
-            'err'
-          );
-          continue;
+        // Validate against currently selected destination platforms if any are chosen
+        if (selectedPlatforms.length > 0) {
+          const destIssues = validateMediaForDestinations({
+            mediaType: isVid ? 'video' : 'image',
+            sizeBytes: file.size,
+            mimeType: mime,
+            fileName: file.name,
+            platforms: selectedPlatforms,
+          });
+          const firstError = destIssues.find((d) => d.level === 'error');
+          if (firstError) {
+            onToast(firstError.message, 'err');
+            continue;
+          }
         }
-        const dataBase64 = await fileToBase64DataUrl(file);
-        const res = await socialApi.uploadMedia({ fileName: file.name, mimeType: mime, dataBase64 });
-        uploaded.push(res.attachment);
+        setUploadProgressText(`${file.name} (${i + 1}/${arr.length})`);
+        const item = await driveApi.uploadFileResumable(file, {
+          onProgress: (p) => setUploadProgressPct(p.percent),
+        });
+        uploaded.push({
+          id: `gd_${item.id}`,
+          type: isVid ? 'video' : 'image',
+          url: item.previewUrl || item.thumbnailUrl || '',
+          previewUrl: item.previewUrl,
+          thumbnailUrl: item.thumbnailUrl,
+          driveFileId: item.id,
+          driveOwnerUserId: item.ownerUserId,
+          driveConnectionScope: item.connectionScope,
+          driveWebViewLink: item.webViewLink,
+          mimeType: item.mimeType,
+          fileName: item.name,
+          sizeBytes: item.sizeBytes,
+          source: 'google_drive',
+        });
       }
       if (uploaded.length > 0) {
         setMedia((prev) => [...prev, ...uploaded]);
         onToast(
-          isAr ? `تم رفع ${uploaded.length} ملف بنجاح.` : `Uploaded ${uploaded.length} media file(s).`
+          isAr
+            ? `تم رفع ${uploaded.length} ملف مباشرة إلى مجلد content في Google Drive.`
+            : `Uploaded ${uploaded.length} file(s) directly to your Google Drive content folder.`
         );
       }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Media upload failed.', 'err');
+      onToast(err instanceof Error ? err.message : 'Google Drive upload failed.', 'err');
     } finally {
       setUploading(false);
+      setUploadProgressText(null);
+      setUploadProgressPct(0);
       if (fileInputRef.current) fileInputRef.current.value = '';
     }
   };
@@ -651,16 +728,85 @@ export function SocialPostComposer({
           </div>
         )}
 
-        {/* Media Attachments: Real Upload + Optional URL */}
+        {/* Media Attachments: Google Drive-First Direct Resumable Upload + Drive Browser + Optional URL */}
         <div className="space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <div className="text-xs font-semibold" style={{ color: 'var(--ar-text)' }}>
-              {isAr ? 'الوسائط (صور أو فيديو)' : 'Media Attachments'}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs font-semibold flex items-center gap-1.5" style={{ color: 'var(--ar-text)' }}>
+              <Cloud className="w-3.5 h-3.5" style={{ color: 'var(--ar-primary-ink)' }} />
+              <span>{isAr ? 'الوسائط (Google Drive)' : 'Media Attachments (Google Drive)'}</span>
             </div>
             <span className="text-[10px]" style={{ color: 'var(--ar-text-muted)' }}>
-              {isAr ? `${media.length}/10 · صور ≤10MB · فيديو ≤25MB` : `${media.length}/10 · Images ≤10MB · Videos ≤25MB`}
+              {media.length}/10 ·{' '}
+              {selectedPlatforms.length > 0
+                ? selectedPlatforms
+                    .map((p) => {
+                      const lim = PLATFORM_MEDIA_LIMITS[p];
+                      return `${lim.label}: ${formatLimitBytes(lim.videoMaxBytes || lim.imageMaxBytes || 0)}`;
+                    })
+                    .join(' · ')
+                : isAr
+                  ? 'تخزين مباشر في مجلد content على Google Drive'
+                  : 'Stored directly in your Drive content folder'}
             </span>
           </div>
+
+          {/* Google Drive Connection Status Banner */}
+          {driveStatus && (!driveStatus.connected || driveStatus.needsReauth) && (
+            <div
+              className="rounded-lg px-3 py-2 border flex items-center justify-between gap-2 text-xs"
+              style={{
+                backgroundColor: 'var(--ar-warning-soft)',
+                borderColor: 'var(--ar-border)',
+                color: 'var(--ar-text)',
+              }}
+            >
+              <span className="flex items-center gap-1.5">
+                <Cloud className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                <span>
+                  {driveStatus.needsReauth
+                    ? isAr
+                      ? 'انتهت صلاحية اتصال Google Drive. أعد الربط لرفع الوسائط وجدولتها.'
+                      : 'Google Drive authorization expired. Reconnect to upload and schedule media.'
+                    : isAr
+                      ? 'اربط Google Drive لرفع الصور والفيديوهات مباشرة إلى مجلد content بدون استهلاك مساحة السيرفر.'
+                      : 'Connect Google Drive to upload photos & videos directly into your Drive content folder.'}
+                </span>
+              </span>
+              <button
+                type="button"
+                disabled={connectingDrive}
+                onClick={() => void handleConnectDrive()}
+                className="ar-btn-primary px-2.5 py-1 rounded-md text-[11px] font-semibold shrink-0 cursor-pointer"
+              >
+                {connectingDrive ? <Loader2 className="w-3 h-3 animate-spin" /> : isAr ? 'ربط Drive' : 'Connect Drive'}
+              </button>
+            </div>
+          )}
+
+          {driveStatus?.connected && !driveStatus.needsReauth && showSchedule && !driveStatus.schedulingReady && (
+            <div
+              className="rounded-lg px-3 py-2 border flex items-center justify-between gap-2 text-[11px]"
+              style={{
+                backgroundColor: 'var(--ar-warning-soft)',
+                borderColor: 'var(--ar-border)',
+                color: 'var(--ar-text)',
+              }}
+            >
+              <span>
+                {isAr
+                  ? 'جدولة المنشورات بملفات Google Drive تتطلب اتصالاً دائماً (Offline OAuth) لتحديث الرمز تلقائياً وقت النشر.'
+                  : 'Scheduled posts with Google Drive media require Offline Google OAuth so MARKA can access your file at publish time.'}
+              </span>
+              <button
+                type="button"
+                disabled={connectingDrive}
+                onClick={() => void handleConnectDrive()}
+                className="ar-btn-secondary px-2.5 py-1 rounded-md text-[11px] font-semibold shrink-0 cursor-pointer"
+              >
+                {isAr ? 'تفعيل الوصول الدائم' : 'Enable Offline Access'}
+              </button>
+            </div>
+          )}
 
           <div className="flex flex-wrap items-center gap-2">
             <input
@@ -678,7 +824,7 @@ export function SocialPostComposer({
               className="ar-btn-secondary px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
               {uploading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
-              <span>{isAr ? 'رفع صور / فيديو' : 'Upload Image / Video'}</span>
+              <span>{isAr ? 'رفع إلى Drive' : 'Upload to Drive'}</span>
             </button>
             <button
               type="button"
@@ -686,8 +832,8 @@ export function SocialPostComposer({
               onClick={() => setStoragePickerOpen(true)}
               className="ar-btn-secondary px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
-              <HardDrive className="w-3.5 h-3.5" />
-              <span>{isAr ? 'من مساحة التخزين' : 'From Storage'}</span>
+              <Cloud className="w-3.5 h-3.5" />
+              <span>{isAr ? 'من Google Drive' : 'From Google Drive'}</span>
             </button>
 
             <div className="flex-1 min-w-[220px] flex items-center gap-1.5">
@@ -723,10 +869,30 @@ export function SocialPostComposer({
             </div>
           </div>
 
+          {uploading && uploadProgressText && (
+            <div className="rounded-lg px-3 py-2 border space-y-1 text-xs" style={{ borderColor: 'var(--ar-border)', backgroundColor: 'var(--ar-surface-muted)' }}>
+              <div className="flex items-center justify-between gap-2">
+                <span className="truncate font-medium" style={{ color: 'var(--ar-text)' }}>
+                  {isAr ? 'رفع إلى Drive (content):' : 'Uploading to Drive (content):'} {uploadProgressText}
+                </span>
+                <span className="font-mono tabular-nums text-[11px]" style={{ color: 'var(--ar-text-muted)' }}>
+                  {uploadProgressPct}%
+                </span>
+              </div>
+              <div className="h-1.5 rounded-full overflow-hidden" style={{ backgroundColor: 'var(--ar-border)' }}>
+                <div
+                  className="h-full transition-all duration-200"
+                  style={{ width: `${uploadProgressPct}%`, backgroundColor: 'var(--ar-primary)' }}
+                />
+              </div>
+            </div>
+          )}
+
           {media.length > 0 && (
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
               {media.map((item) => {
                 const src = item.previewUrl || item.url;
+                const thumbSrc = item.type === 'image' ? item.thumbnailUrl || src : item.thumbnailUrl;
                 return (
                   <div
                     key={item.id}
@@ -735,14 +901,27 @@ export function SocialPostComposer({
                   >
                     {isSafeDisplayUrl(src) ? (
                       item.type === 'video' ? (
-                        <video src={src} className="w-full h-24 object-cover" muted />
+                        thumbSrc && isSafeDisplayUrl(thumbSrc) ? (
+                          <img src={thumbSrc} alt={item.fileName || ''} className="w-full h-24 object-cover" />
+                        ) : (
+                          <video src={src} className="w-full h-24 object-cover" muted />
+                        )
                       ) : (
-                        <img src={src} alt={item.fileName || ''} referrerPolicy="no-referrer" className="w-full h-24 object-cover" />
+                        <img src={thumbSrc || src} alt={item.fileName || ''} referrerPolicy="no-referrer" className="w-full h-24 object-cover" />
                       )
                     ) : (
                       <div className="w-full h-24 flex items-center justify-center">
                         {item.type === 'video' ? <Video className="w-5 h-5" /> : <ImageIcon className="w-5 h-5" />}
                       </div>
+                    )}
+                    {item.source === 'google_drive' && (
+                      <span
+                        title="Google Drive"
+                        className="absolute top-1 start-1 px-1.5 py-0.5 rounded bg-black/70 text-white text-[9px] font-semibold inline-flex items-center gap-0.5"
+                      >
+                        <Cloud className="w-2.5 h-2.5" />
+                        Drive
+                      </span>
                     )}
                     <button
                       type="button"
@@ -754,7 +933,9 @@ export function SocialPostComposer({
                     </button>
                     <div className="px-1.5 py-1 text-[10px] truncate flex items-center gap-1" style={{ color: 'var(--ar-text-muted)' }}>
                       {item.type === 'video' ? <Video className="w-2.5 h-2.5 shrink-0" /> : <ImageIcon className="w-2.5 h-2.5 shrink-0" />}
-                      <span className="truncate">{item.fileName || (item.source === 'upload' ? 'Uploaded' : 'External URL')}</span>
+                      <span className="truncate">
+                        {item.fileName || (item.source === 'google_drive' ? 'Drive file' : item.source === 'upload' ? 'Uploaded' : 'External URL')}
+                      </span>
                     </div>
                   </div>
                 );
@@ -1230,12 +1411,45 @@ export function SocialPostComposer({
       <MarkaFilePickerModal
         open={storagePickerOpen}
         onClose={() => setStoragePickerOpen(false)}
+        defaultSource="drive"
+        driveMediaFilter="media"
+        returnToPath="/app/social"
         multiple
         maxSelect={Math.max(1, 10 - media.length)}
         allowedCategories={['image', 'video']}
-        title={isAr ? 'اختر وسائط للنشر' : 'Select Media from MARKA Storage'}
-        description={isAr ? 'صور وفيديو (حتى 10 ملفات للمنشور أو الكاروسيل)' : 'Images & videos (up to 10 items per post/carousel)'}
+        title={isAr ? 'اختر وسائط من Google Drive' : 'Select Media from Google Drive'}
+        description={
+          isAr
+            ? 'اختر أي صورة أو فيديو من مجلد content أو من كامل Google Drive (حتى 10 ملفات)'
+            : 'Pick any image or video from your Drive content folder or anywhere in Google Drive (up to 10 items)'
+        }
         language={lang}
+        onSelectDriveFiles={(picked: DriveContentItem[]) => {
+          const added: SocialMediaAttachment[] = picked
+            .filter((f) => !f.isFolder)
+            .map((f) => ({
+              id: `gd_${f.id}`,
+              type: f.mimeType.startsWith('video/') ? 'video' : 'image',
+              url: f.previewUrl || f.thumbnailUrl || '',
+              previewUrl: f.previewUrl,
+              thumbnailUrl: f.thumbnailUrl,
+              driveFileId: f.id,
+              driveOwnerUserId: f.ownerUserId,
+              driveConnectionScope: f.connectionScope,
+              driveWebViewLink: f.webViewLink,
+              mimeType: f.mimeType,
+              fileName: f.name,
+              sizeBytes: f.sizeBytes,
+              source: 'google_drive',
+            }));
+          if (added.length) {
+            setMedia((prev) => [...prev, ...added].slice(0, 10));
+            onToast(
+              isAr ? `تمت إضافة ${added.length} ملف من Google Drive.` : `Added ${added.length} file(s) from Google Drive.`,
+              'ok'
+            );
+          }
+        }}
         onSelect={(picked: StorageFileRecord[]) => {
           const added: SocialMediaAttachment[] = picked
             .filter((f) => f.previewUrl)
@@ -1253,7 +1467,7 @@ export function SocialPostComposer({
           if (added.length) {
             setMedia((prev) => [...prev, ...added].slice(0, 10));
             onToast(
-              isAr ? `تمت إضافة ${added.length} ملف من مساحة التخزين.` : `Added ${added.length} file(s) from Storage.`,
+              isAr ? `تمت إضافة ${added.length} ملف من التخزين القديم.` : `Added ${added.length} legacy storage file(s).`,
               'ok'
             );
           }

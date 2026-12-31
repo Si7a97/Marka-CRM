@@ -593,8 +593,9 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     if (req.path.startsWith('/api/v1/webhooks/social/') || req.path.startsWith('/api/v1/webhooks/payments/')) {
       return next();
     }
-    // Social Media upload endpoints mount their own higher-limit JSON parser (for base64 videos up to 30MB).
+    // Social Media upload & Drive binary chunk-relay endpoints mount their own body parsers.
     if (
+      req.path === '/api/v1/drive/uploads/relay' ||
       req.path === '/api/v1/social/media/upload' ||
       req.path === '/api/v1/users/me/avatar' ||
       /^\/api\/v1\/social\/accounts\/[^/]+\/youtube\/upload$/.test(req.path)
@@ -1015,6 +1016,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     storeGetter,
     storeSaver,
     auditLogger,
+    sessionSecret: deps.sessionSecret,
     onSocialInboundMessage: async ({ tenantId, platform, conversation, message, sendReply }) => {
       const store = storeGetter();
       const channel =

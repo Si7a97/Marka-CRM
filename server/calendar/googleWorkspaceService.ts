@@ -16,8 +16,10 @@ import {
   encryptGoogleToken,
   findAppointmentByGoogleEventId,
   findExternalEventByRemoteId,
+  getEffectiveGoogleConnection,
   getGoogleConnection,
   getSyncState,
+  getUserGoogleConnection,
   hashSecretToken,
   listAppointments,
   recordCalendarLog,
@@ -26,6 +28,7 @@ import {
   upsertExternalEvent,
   upsertGoogleConnection,
   upsertSyncState,
+  upsertUserGoogleConnection,
 } from './calendarStore.ts';
 
 export class GoogleApiError extends Error {
@@ -170,6 +173,218 @@ export async function resolveTenantGoogleAccessToken(
     token: null,
     authMode: 'none',
     error: 'Google account is not currently authorized. Connect Google under Settings → Integrations → Google.',
+  };
+}
+
+/**
+ * Strictly in-memory ephemeral cache for interactive Firebase Google OAuth access tokens
+ * (never written to disk or PostgreSQL; max 50m TTL) so authenticated <img/video> preview
+ * streams work even before the user upgrades to offline_oauth.
+ */
+const EPHEMERAL_BROWSER_TOKEN_TTL_MS = 50 * 60_000;
+const ephemeralBrowserGoogleTokens = new Map<string, { token: string; expiresAt: number }>();
+
+function ephemeralUserKey(tenantId: string, userId: string): string {
+  return `${tenantId}:${userId}`;
+}
+
+export function rememberEphemeralUserGoogleToken(tenantId: string, userId: string | undefined, token: string | undefined): void {
+  if (!tenantId || !userId || !token?.trim()) return;
+  if (ephemeralBrowserGoogleTokens.size > 2000) {
+    const now = Date.now();
+    for (const [k, v] of ephemeralBrowserGoogleTokens.entries()) {
+      if (v.expiresAt <= now) ephemeralBrowserGoogleTokens.delete(k);
+    }
+  }
+  ephemeralBrowserGoogleTokens.set(ephemeralUserKey(tenantId, userId), {
+    token: token.trim(),
+    expiresAt: Date.now() + EPHEMERAL_BROWSER_TOKEN_TTL_MS,
+  });
+}
+
+export function clearEphemeralUserGoogleToken(tenantId: string, userId: string | undefined): void {
+  if (!tenantId || !userId) return;
+  ephemeralBrowserGoogleTokens.delete(ephemeralUserKey(tenantId, userId));
+}
+
+function getEphemeralUserGoogleToken(tenantId: string, userId: string | undefined): string | null {
+  if (!tenantId || !userId) return null;
+  const entry = ephemeralBrowserGoogleTokens.get(ephemeralUserKey(tenantId, userId));
+  if (!entry) return null;
+  if (entry.expiresAt <= Date.now()) {
+    ephemeralBrowserGoogleTokens.delete(ephemeralUserKey(tenantId, userId));
+    return null;
+  }
+  return entry.token;
+}
+
+export interface ResolvedUserGoogleToken {
+  token: string | null;
+  authMode: 'offline_oauth' | 'browser_session' | 'none';
+  ownerScope: 'user' | 'tenant' | 'none';
+  ownerUserId?: string;
+  needsReauth?: boolean;
+  error?: string;
+}
+
+/**
+ * Resolves a valid Google Drive/Workspace access token for a specific MARKA user (`tenantId + userId`)
+ * with automatic refresh-token rotation and backward-compatible fallback to the tenant-level connection.
+ */
+export async function resolveUserGoogleAccessToken(params: {
+  tenantId: string;
+  userId?: string;
+  headerAccessToken?: string;
+  allowTenantFallback?: boolean;
+  fetchImpl?: typeof fetch;
+}): Promise<ResolvedUserGoogleToken> {
+  const { tenantId, userId, headerAccessToken, allowTenantFallback = true, fetchImpl = fetch } = params;
+  const trimmedHeader = (headerAccessToken || '').trim();
+  if (trimmedHeader && userId) {
+    rememberEphemeralUserGoogleToken(tenantId, userId, trimmedHeader);
+  }
+
+  // 1. Per-user offline OAuth connection (preferred for Drive-first ownership & background scheduling)
+  if (userId) {
+    const userConn = getUserGoogleConnection(tenantId, userId);
+    if (userConn?.status === 'connected' && userConn.refreshTokenEnc && isOfflineGoogleOAuthConfigured()) {
+      const expiresAt = userConn.tokenExpiresAt ? Date.parse(userConn.tokenExpiresAt) : 0;
+      if (userConn.accessTokenEnc && expiresAt > Date.now() + 60_000) {
+        return {
+          token: decryptGoogleToken(userConn.accessTokenEnc),
+          authMode: 'offline_oauth',
+          ownerScope: 'user',
+          ownerUserId: userId,
+        };
+      }
+      try {
+        const refreshToken = decryptGoogleToken(userConn.refreshTokenEnc);
+        const tokenRes = await fetchImpl('https://oauth2.googleapis.com/token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({
+            client_id: process.env.GOOGLE_CLIENT_ID!.trim(),
+            client_secret: process.env.GOOGLE_CLIENT_SECRET!.trim(),
+            refresh_token: refreshToken,
+            grant_type: 'refresh_token',
+          }).toString(),
+        });
+        if (!tokenRes.ok) {
+          const body = (await tokenRes.json().catch(() => ({}))) as { error?: string; error_description?: string };
+          const errText = body?.error_description || body?.error || `HTTP ${tokenRes.status}`;
+          upsertUserGoogleConnection(tenantId, userId, { status: 'needs_reauth', lastError: errText });
+          // If the user currently has a live interactive browser token, allow interactive preview/upload while signaling needs_reauth
+          if (trimmedHeader) {
+            return {
+              token: trimmedHeader,
+              authMode: 'browser_session',
+              ownerScope: 'user',
+              ownerUserId: userId,
+              needsReauth: true,
+            };
+          }
+          return {
+            token: null,
+            authMode: 'offline_oauth',
+            ownerScope: 'user',
+            ownerUserId: userId,
+            needsReauth: true,
+            error: `Google Drive authorization expired or was revoked (${errText}). Please reconnect your Google Drive.`,
+          };
+        }
+        const data = (await tokenRes.json()) as { access_token: string; expires_in?: number; scope?: string };
+        upsertUserGoogleConnection(tenantId, userId, {
+          status: 'connected',
+          accessTokenEnc: encryptGoogleToken(data.access_token),
+          tokenExpiresAt: new Date(Date.now() + (data.expires_in || 3600) * 1000).toISOString(),
+          ...(data.scope ? { grantedScopes: data.scope.split(/\s+/).filter(Boolean) } : {}),
+          lastError: undefined,
+        });
+        return {
+          token: data.access_token,
+          authMode: 'offline_oauth',
+          ownerScope: 'user',
+          ownerUserId: userId,
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to refresh user Google access token.';
+        return {
+          token: null,
+          authMode: 'offline_oauth',
+          ownerScope: 'user',
+          ownerUserId: userId,
+          error: msg,
+        };
+      }
+    }
+
+    // If user explicitly had a per-user connection that needs reauth, do not silently fall back to another user's Drive
+    if (userConn?.status === 'needs_reauth') {
+      if (trimmedHeader) {
+        return {
+          token: trimmedHeader,
+          authMode: 'browser_session',
+          ownerScope: 'user',
+          ownerUserId: userId,
+          needsReauth: true,
+        };
+      }
+      return {
+        token: null,
+        authMode: userConn.authMode,
+        ownerScope: 'user',
+        ownerUserId: userId,
+        needsReauth: true,
+        error: userConn.lastError || 'Your Google Drive connection requires re-authorization.',
+      };
+    }
+
+    // 2. Interactive browser session token for this user (live header or short-lived in-memory cache)
+    const browserTok = trimmedHeader || getEphemeralUserGoogleToken(tenantId, userId);
+    if (browserTok) {
+      return {
+        token: browserTok,
+        authMode: 'browser_session',
+        ownerScope: 'user',
+        ownerUserId: userId,
+      };
+    }
+  } else if (trimmedHeader) {
+    return {
+      token: trimmedHeader,
+      authMode: 'browser_session',
+      ownerScope: 'user',
+    };
+  }
+
+  // 3. Backward-compatible fallback to existing tenant-level Google connection
+  if (allowTenantFallback) {
+    const tenantRes = await resolveTenantGoogleAccessToken(tenantId, undefined, fetchImpl);
+    if (tenantRes.token) {
+      return {
+        token: tenantRes.token,
+        authMode: tenantRes.authMode,
+        ownerScope: 'tenant',
+      };
+    }
+    const { connection: effConn } = getEffectiveGoogleConnection(tenantId, userId);
+    if (effConn?.status === 'needs_reauth') {
+      return {
+        token: null,
+        authMode: effConn.authMode,
+        ownerScope: effConn.userId ? 'user' : 'tenant',
+        ownerUserId: effConn.userId,
+        needsReauth: true,
+        error: tenantRes.error || effConn.lastError || 'Google Drive connection requires re-authorization.',
+      };
+    }
+  }
+
+  return {
+    token: null,
+    authMode: 'none',
+    ownerScope: 'none',
+    error: 'Connect your Google Drive to upload, browse, and publish content media.',
   };
 }
 

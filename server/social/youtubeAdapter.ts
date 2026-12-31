@@ -341,6 +341,25 @@ export async function listYouTubeVideoCategories(
     }));
 }
 
+export type YouTubeChunkReader = (start: number, endInclusive: number) => Promise<Buffer>;
+
+export interface YouTubeStreamUploadInput {
+  totalBytes: number;
+  readChunk: YouTubeChunkReader;
+  mimeType: string;
+  title: string;
+  description?: string;
+  tags?: string[];
+  categoryId?: string;
+  privacyStatus?: 'public' | 'unlisted' | 'private';
+  /** ISO-8601 UTC timestamp for scheduled publishing. Requires privacyStatus='private' per YouTube API. */
+  publishAt?: string;
+  madeForKids?: boolean;
+  chunkSizeBytes?: number;
+  maxRetriesPerChunk?: number;
+  retryBaseDelayMs?: number;
+}
+
 export interface YouTubeUploadInput {
   videoBuffer: Buffer;
   mimeType: string;
@@ -388,7 +407,8 @@ function parseRangeEnd(rangeHeader: string | null): number | null {
 }
 
 /**
- * Official YouTube Data API v3 Resumable Video Upload.
+ * Official YouTube Data API v3 Resumable Video Upload powered by a bounded byte-range reader.
+ * Keeps server RAM flat (one chunk at a time) even for multi-gigabyte videos streamed from Google Drive.
  *
  * 1. Initiates a resumable upload session (`uploadType=resumable&part=snippet,status`)
  * 2. Streams 256KB-aligned chunks with `Content-Range` headers
@@ -396,14 +416,14 @@ function parseRangeEnd(rangeHeader: string | null): number | null {
  *    and retries cleanly with exponential backoff.
  * 4. Enforces YouTube's scheduling rule: if `publishAt` is set, `privacyStatus` must be `'private'`.
  */
-export async function uploadYouTubeVideoResumable(
+export async function uploadYouTubeVideoFromChunkReader(
   accessToken: string,
-  input: YouTubeUploadInput,
+  input: YouTubeStreamUploadInput,
   onProgress?: (ev: YouTubeUploadProgressEvent) => void,
   fetchFn: typeof fetch = fetch
 ): Promise<YouTubeUploadResult> {
-  const totalBytes = input.videoBuffer.length;
-  if (totalBytes <= 0) {
+  const totalBytes = input.totalBytes;
+  if (!Number.isFinite(totalBytes) || totalBytes <= 0) {
     throw new YouTubeApiError('Video file payload is empty.', 400, 'invalidRequest');
   }
 
@@ -454,9 +474,9 @@ export async function uploadYouTubeVideoResumable(
     throw new YouTubeApiError('YouTube upload init succeeded but did not return a resumable session Location header.', 500);
   }
 
-  // Step 2: Upload in 256KB-aligned chunks (default 4MB) with retryable failure recovery
+  // Step 2: Stream 256KB-aligned chunks (default 8MB for streaming) with retryable failure recovery
   const chunkMultiple = 256 * 1024;
-  const rawChunkSize = input.chunkSizeBytes ?? 4 * 1024 * 1024;
+  const rawChunkSize = input.chunkSizeBytes ?? 8 * 1024 * 1024;
   const chunkSize = Math.max(chunkMultiple, Math.floor(rawChunkSize / chunkMultiple) * chunkMultiple);
   const maxRetries = input.maxRetriesPerChunk ?? 3;
   const baseDelayMs = input.retryBaseDelayMs ?? 400;
@@ -468,8 +488,12 @@ export async function uploadYouTubeVideoResumable(
 
   while (offset < totalBytes) {
     const end = Math.min(offset + chunkSize, totalBytes);
-    const chunk = input.videoBuffer.subarray(offset, end);
-    const contentRange = `bytes ${offset}-${end - 1}/${totalBytes}`;
+    const chunk = await input.readChunk(offset, end - 1);
+    if (!chunk || chunk.length === 0) {
+      throw new YouTubeApiError('Failed to read video chunk from source storage.', 502, 'chunkReadFailed');
+    }
+    const actualEnd = offset + chunk.length;
+    const contentRange = `bytes ${offset}-${actualEnd - 1}/${totalBytes}`;
 
     let chunkAttempt = 0;
     let chunkDone = false;
@@ -515,7 +539,7 @@ export async function uploadYouTubeVideoResumable(
 
       if (res && res.status === 308) {
         const serverOffset = parseRangeEnd(res.headers.get('range') || res.headers.get('Range'));
-        offset = serverOffset !== null ? Math.min(serverOffset, totalBytes) : end;
+        offset = serverOffset !== null ? Math.min(serverOffset, totalBytes) : actualEnd;
         onProgress?.({
           bytesUploaded: offset,
           totalBytes,
@@ -577,6 +601,37 @@ export async function uploadYouTubeVideoResumable(
   }
 
   throw new YouTubeApiError('YouTube resumable upload reached EOF without final video response.', 500);
+}
+
+/**
+ * Official YouTube Data API v3 Resumable Video Upload from an in-memory Buffer.
+ */
+export async function uploadYouTubeVideoResumable(
+  accessToken: string,
+  input: YouTubeUploadInput,
+  onProgress?: (ev: YouTubeUploadProgressEvent) => void,
+  fetchFn: typeof fetch = fetch
+): Promise<YouTubeUploadResult> {
+  return uploadYouTubeVideoFromChunkReader(
+    accessToken,
+    {
+      totalBytes: input.videoBuffer.length,
+      readChunk: async (start, endInclusive) => input.videoBuffer.subarray(start, endInclusive + 1),
+      mimeType: input.mimeType,
+      title: input.title,
+      description: input.description,
+      tags: input.tags,
+      categoryId: input.categoryId,
+      privacyStatus: input.privacyStatus,
+      publishAt: input.publishAt,
+      madeForKids: input.madeForKids,
+      chunkSizeBytes: input.chunkSizeBytes ?? 4 * 1024 * 1024,
+      maxRetriesPerChunk: input.maxRetriesPerChunk,
+      retryBaseDelayMs: input.retryBaseDelayMs,
+    },
+    onProgress,
+    fetchFn
+  );
 }
 
 /**

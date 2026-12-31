@@ -1676,14 +1676,23 @@ export interface SocialMediaAttachment {
   id: string;
   type: 'image' | 'video';
   url: string;
-  /** Optional relative preview path for authenticated browser preview of uploaded assets. */
+  /** Optional relative preview path for authenticated browser preview of uploaded/Drive assets. */
   previewUrl?: string;
+  /** Optional relative thumbnail path for fast image/video card previews. */
+  thumbnailUrl?: string;
   storageKey?: string;
   storageFileId?: string;
+  /** Stable Google Drive file ID (primary content storage reference). */
+  driveFileId?: string;
+  /** MARKA userId who owns the Google Drive connection storing this file. */
+  driveOwnerUserId?: string;
+  /** Whether the Drive token resolves from per-user or legacy tenant-level connection. */
+  driveConnectionScope?: 'user' | 'tenant';
+  driveWebViewLink?: string;
   mimeType?: string;
   fileName?: string;
   sizeBytes?: number;
-  source: 'upload' | 'url' | 'storage';
+  source: 'google_drive' | 'upload' | 'url' | 'storage';
 }
 
 export type SocialContentStatus =
@@ -1745,7 +1754,10 @@ export interface SocialContentItemRecord {
   youtubeCategoryId?: string;
   youtubePrivacyStatus?: 'public' | 'unlisted' | 'private';
   youtubeThumbnailUrl?: string;
+  youtubeThumbnailDriveFileId?: string;
+  youtubeThumbnailDriveOwnerUserId?: string;
   createdBy: string;
+  createdByUserId?: string;
   createdAt: string;
   updatedAt: string;
   lastRunAt?: string;
@@ -2324,6 +2336,8 @@ export type BookingCustomFieldType =
 export interface CalendarConnectionPublic {
   id: string;
   tenantId: string;
+  userId?: string;
+  connectionScope?: 'user' | 'tenant';
   provider: 'google';
   email?: string;
   displayName?: string;
@@ -2336,11 +2350,54 @@ export interface CalendarConnectionPublic {
   gmailAccessGranted: boolean;
   contactsAccessGranted: boolean;
   driveAccessGranted: boolean;
+  contentFolderId?: string;
+  contentFolderName?: string;
   tokenExpiresAt?: string;
   lastSyncAt?: string;
   lastError?: string;
   connectedAt?: string;
   updatedAt: string;
+}
+
+export interface DriveContentItem {
+  id: string;
+  name: string;
+  mimeType: string;
+  isFolder: boolean;
+  category: StorageFileCategory;
+  sizeBytes?: number;
+  modifiedTime?: string;
+  createdTime?: string;
+  parents?: string[];
+  webViewLink?: string;
+  hasThumbnail?: boolean;
+  previewUrl?: string;
+  thumbnailUrl?: string;
+  streamUrl?: string;
+  width?: number;
+  height?: number;
+  durationMillis?: number;
+  ownerUserId?: string;
+  connectionScope?: 'user' | 'tenant';
+  appProperties?: Record<string, string>;
+}
+
+export interface DriveConnectionStatus {
+  connected: boolean;
+  status: 'connected' | 'disconnected' | 'needs_reauth' | 'error';
+  authMode: 'offline_oauth' | 'browser_session' | 'none';
+  connectionScope: 'user' | 'tenant' | 'none';
+  hasRefreshToken: boolean;
+  schedulingReady: boolean;
+  offlineOAuthConfigured: boolean;
+  driveAccessGranted: boolean;
+  needsReauth: boolean;
+  email?: string;
+  displayName?: string;
+  photoUrl?: string;
+  ownerUserId?: string;
+  contentFolder?: { id: string; name: string } | null;
+  lastError?: string;
 }
 
 export interface MarkaCalendar {

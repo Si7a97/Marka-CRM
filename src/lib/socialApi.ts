@@ -1,4 +1,5 @@
 import { getAuthToken } from './api.ts';
+import { getWorkspaceAccessTokenSync } from './firebase.ts';
 import type {
   CommunicationPlatform,
   Contact,
@@ -38,6 +39,8 @@ async function socialRequest<T>(path: string, options: RequestInit = {}): Promis
   };
   const token = getAuthToken();
   if (token) headers.Authorization = `Bearer ${token}`;
+  const gToken = getWorkspaceAccessTokenSync();
+  if (gToken) headers['X-Google-Access-Token'] = gToken;
   const res = await fetch(`/api/v1${path}`, { ...options, credentials: 'same-origin', headers });
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   if (!res.ok) {
@@ -313,6 +316,7 @@ export const socialApi = {
     youtubeCategoryId?: string;
     youtubePrivacyStatus?: 'public' | 'unlisted' | 'private';
     youtubeThumbnailUrl?: string;
+    youtubeThumbnailDriveFileId?: string;
   }) =>
     socialRequest<{ item: SocialContentItemRecord }>('/social/content', {
       method: 'POST',
@@ -349,6 +353,7 @@ export const socialApi = {
       youtubeCategoryId?: string;
       youtubePrivacyStatus?: 'public' | 'unlisted' | 'private';
       youtubeThumbnailUrl?: string;
+      youtubeThumbnailDriveFileId?: string | null;
     }
   ) =>
     socialRequest<{ item: SocialContentItemRecord }>(`/social/content/${encodeURIComponent(id)}`, {
@@ -505,6 +510,9 @@ export const socialApi = {
       categoryId?: string;
       privacyStatus?: 'public' | 'unlisted' | 'private';
       publishAt?: string;
+      driveFileId?: string;
+      driveOwnerUserId?: string;
+      thumbnailDriveFileId?: string;
       videoBase64?: string;
       videoUrl?: string;
       storageKey?: string;

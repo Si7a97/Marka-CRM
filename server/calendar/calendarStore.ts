@@ -34,6 +34,8 @@ const MAX_JOBS = 400;
 export interface GoogleConnectionRecord {
   id: string;
   tenantId: string;
+  /** Present on per-user Drive/Workspace connections (keyed by tenantId:userId). */
+  userId?: string;
   provider: 'google';
   email?: string;
   displayName?: string;
@@ -43,6 +45,10 @@ export interface GoogleConnectionRecord {
   accessTokenEnc?: string;
   refreshTokenEnc?: string;
   grantedScopes: string[];
+  /** Cached Drive ID of the user's dedicated root `content` folder. */
+  contentFolderId?: string;
+  contentFolderName?: string;
+  contentFolderCheckedAt?: string;
   tokenExpiresAt?: string;
   lastSyncAt?: string;
   lastError?: string;
@@ -77,6 +83,8 @@ export interface GoogleSyncJob {
 
 export interface CalendarEcosystemState {
   connections: Record<string, GoogleConnectionRecord>;
+  /** Per-user Google connections keyed by `${tenantId}:${userId}` for Drive-first content ownership. */
+  userConnections: Record<string, GoogleConnectionRecord>;
   calendars: Record<string, MarkaCalendar>;
   services: Record<string, BookingService>;
   bookingPages: Record<string, BookingPage>;
@@ -95,6 +103,7 @@ export interface CalendarEcosystemState {
 function emptyState(): CalendarEcosystemState {
   return {
     connections: {},
+    userConnections: {},
     calendars: {},
     services: {},
     bookingPages: {},
@@ -211,6 +220,7 @@ export async function hydrateCalendarStore(): Promise<void> {
       if (loaded && typeof loaded === 'object') {
         state = {
           connections: loaded.connections || {},
+          userConnections: loaded.userConnections || {},
           calendars: loaded.calendars || {},
           services: loaded.services || {},
           bookingPages: loaded.bookingPages || {},
@@ -330,13 +340,18 @@ export function ensureDefaultAvailability(
 
 // ==================== CONNECTIONS ====================
 
-export function toPublicConnection(rec: GoogleConnectionRecord | null | undefined): CalendarConnectionPublic | null {
+export function toPublicConnection(
+  rec: GoogleConnectionRecord | null | undefined,
+  connectionScope?: 'user' | 'tenant'
+): CalendarConnectionPublic | null {
   if (!rec) return null;
   const scopes = rec.grantedScopes || [];
   const hasScope = (s: string) => scopes.some((gs) => gs.toLowerCase().includes(s.toLowerCase()));
   return {
     id: rec.id,
     tenantId: rec.tenantId,
+    ...(rec.userId ? { userId: rec.userId } : {}),
+    ...(connectionScope ? { connectionScope } : rec.userId ? { connectionScope: 'user' as const } : { connectionScope: 'tenant' as const }),
     provider: 'google',
     email: rec.email,
     displayName: rec.displayName,
@@ -349,6 +364,8 @@ export function toPublicConnection(rec: GoogleConnectionRecord | null | undefine
     gmailAccessGranted: hasScope('gmail') || hasScope('mail.google.com'),
     contactsAccessGranted: hasScope('contacts'),
     driveAccessGranted: hasScope('drive'),
+    ...(rec.contentFolderId ? { contentFolderId: rec.contentFolderId } : {}),
+    ...(rec.contentFolderName ? { contentFolderName: rec.contentFolderName } : {}),
     tokenExpiresAt: rec.tokenExpiresAt,
     lastSyncAt: rec.lastSyncAt,
     lastError: rec.lastError,
@@ -357,8 +374,39 @@ export function toPublicConnection(rec: GoogleConnectionRecord | null | undefine
   };
 }
 
+function userConnectionKey(tenantId: string, userId: string): string {
+  return `${tenantId}:${userId}`;
+}
+
 export function getGoogleConnection(tenantId: string): GoogleConnectionRecord | null {
   return state.connections[tenantId] || null;
+}
+
+export function getUserGoogleConnection(tenantId: string, userId: string): GoogleConnectionRecord | null {
+  if (!tenantId || !userId) return null;
+  return state.userConnections[userConnectionKey(tenantId, userId)] || null;
+}
+
+export function getEffectiveGoogleConnection(
+  tenantId: string,
+  userId?: string
+): { connection: GoogleConnectionRecord | null; scope: 'user' | 'tenant' | 'none' } {
+  if (userId) {
+    const userConn = getUserGoogleConnection(tenantId, userId);
+    if (userConn && userConn.status !== 'disconnected') {
+      return { connection: userConn, scope: 'user' };
+    }
+  }
+  const tenantConn = getGoogleConnection(tenantId);
+  if (tenantConn && tenantConn.status !== 'disconnected') {
+    return { connection: tenantConn, scope: 'tenant' };
+  }
+  if (userId) {
+    const userConn = getUserGoogleConnection(tenantId, userId);
+    if (userConn) return { connection: userConn, scope: 'user' };
+  }
+  if (tenantConn) return { connection: tenantConn, scope: 'tenant' };
+  return { connection: null, scope: 'none' };
 }
 
 export function upsertGoogleConnection(
@@ -383,6 +431,31 @@ export function upsertGoogleConnection(
   return next;
 }
 
+export function upsertUserGoogleConnection(
+  tenantId: string,
+  userId: string,
+  patch: Partial<GoogleConnectionRecord>
+): GoogleConnectionRecord {
+  const now = new Date().toISOString();
+  const key = userConnectionKey(tenantId, userId);
+  const existing = state.userConnections[key];
+  const next: GoogleConnectionRecord = {
+    ...existing,
+    ...patch,
+    id: patch.id || existing?.id || `ugconn_${crypto.randomBytes(6).toString('hex')}`,
+    tenantId,
+    userId,
+    provider: 'google',
+    status: patch.status || existing?.status || 'connected',
+    authMode: patch.authMode || existing?.authMode || 'browser_session',
+    grantedScopes: patch.grantedScopes || existing?.grantedScopes || [],
+    updatedAt: now,
+  };
+  state.userConnections[key] = next;
+  schedulePersist();
+  return next;
+}
+
 export function disconnectGoogleConnection(tenantId: string): void {
   const existing = state.connections[tenantId];
   if (!existing) return;
@@ -393,6 +466,28 @@ export function disconnectGoogleConnection(tenantId: string): void {
     accessTokenEnc: undefined,
     refreshTokenEnc: undefined,
     tokenExpiresAt: undefined,
+    contentFolderId: undefined,
+    contentFolderName: undefined,
+    contentFolderCheckedAt: undefined,
+    updatedAt: new Date().toISOString(),
+  };
+  schedulePersist();
+}
+
+export function disconnectUserGoogleConnection(tenantId: string, userId: string): void {
+  const key = userConnectionKey(tenantId, userId);
+  const existing = state.userConnections[key];
+  if (!existing) return;
+  state.userConnections[key] = {
+    ...existing,
+    status: 'disconnected',
+    authMode: 'none',
+    accessTokenEnc: undefined,
+    refreshTokenEnc: undefined,
+    tokenExpiresAt: undefined,
+    contentFolderId: undefined,
+    contentFolderName: undefined,
+    contentFolderCheckedAt: undefined,
     updatedAt: new Date().toISOString(),
   };
   schedulePersist();

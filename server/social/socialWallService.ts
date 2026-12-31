@@ -33,6 +33,8 @@ import {
   type SocialAccountRecord,
 } from './socialStore.ts';
 import { getMetaConfig, META_GRAPH_BASE } from './socialConfig.ts';
+import { getFile as getLegacyStorageFile } from '../storage/storageStore.ts';
+import { readStorageFileBuffer } from '../storage/driveSyncWorker.ts';
 
 function hasGrantedScope(account: SocialAccountRecord, scope: string): boolean {
   return account.permissions.some((p) => p.scope === scope && p.granted);
@@ -42,7 +44,12 @@ function isSafeHttpUrl(raw?: string): string | undefined {
   if (!raw) return undefined;
   const trimmed = raw.trim();
   if (!trimmed) return undefined;
-  if (trimmed.startsWith('/api/v1/social/media/') || trimmed.startsWith('/api/v1/storage/signed/')) {
+  if (
+    trimmed.startsWith('/api/v1/social/media/') ||
+    trimmed.startsWith('/api/v1/storage/signed/') ||
+    trimmed.startsWith('/api/v1/drive/preview/') ||
+    trimmed.startsWith('/api/v1/drive/thumbnail/')
+  ) {
     return trimmed;
   }
   try {
@@ -968,6 +975,26 @@ export async function resolveMediaBytesForUpload(params: {
       webp: 'image/webp',
     };
     return { buffer, mimeType: params.mimeType || extMimeMap[ext] || 'video/mp4' };
+  }
+
+  // Backward-compatible legacy MARKA storage file resolution (/api/v1/storage/signed/:fileId)
+  if (params.url && params.url.includes('/api/v1/storage/signed/')) {
+    const legacyMatch = /\/api\/v1\/storage\/signed\/([^/?#]+)/.exec(params.url);
+    if (legacyMatch) {
+      const fileId = decodeURIComponent(legacyMatch[1]);
+      const rec = getLegacyStorageFile(params.tenantId, fileId);
+      if (!rec) {
+        throw new Error('Legacy storage file was not found in this workspace.');
+      }
+      if (rec.sizeBytes > params.maxBytes) {
+        throw new Error(`File exceeds maximum upload limit (${Math.round(params.maxBytes / (1024 * 1024))} MB).`);
+      }
+      const buffer = await readStorageFileBuffer(rec);
+      if (!buffer || buffer.length === 0) {
+        throw new Error('Legacy storage file binary is unavailable.');
+      }
+      return { buffer, mimeType: params.mimeType || rec.mimeType || 'video/mp4' };
+    }
   }
 
   if (params.url) {

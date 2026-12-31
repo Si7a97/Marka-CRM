@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowRightLeft,
   BookOpen,
   Check,
   ChevronRight,
@@ -44,8 +45,9 @@ import type {
   StorageSectionKey,
 } from '../types.ts';
 import type { Lang } from '../lib/i18n.ts';
-import { fileToDataBase64, formatBytes, storageApi } from '../lib/storageApi.ts';
+import { formatBytes, storageApi } from '../lib/storageApi.ts';
 import { DriveSyncModal } from '../components/storage/DriveSyncModal.tsx';
+import { GoogleDriveWorkspace } from '../components/storage/GoogleDriveWorkspace.tsx';
 
 interface StoragePageProps {
   language: Lang;
@@ -88,6 +90,9 @@ function renderFileIcon(category: StorageFileCategory, className = 'w-5 h-5') {
 
 export const StoragePage: React.FC<StoragePageProps> = ({ language, currentUserId }) => {
   const isAr = language === 'ar';
+  const [workspaceTab, setWorkspaceTab] = useState<'drive' | 'legacy'>('drive');
+  const [openMigrationModal, setOpenMigrationModal] = useState(false);
+
   const [section, setSection] = useState<StorageSectionKey>('all');
   const [folderId, setFolderId] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
@@ -100,8 +105,6 @@ export const StoragePage: React.FC<StoragePageProps> = ({ language, currentUserI
   const [allFolders, setAllFolders] = useState<StorageFolderRecord[]>([]);
   const [files, setFiles] = useState<StorageFileRecord[]>([]);
   const [loading, setLoading] = useState(false);
-  const [uploading, setUploading] = useState(false);
-  const [draggingOver, setDraggingOver] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -123,8 +126,6 @@ export const StoragePage: React.FC<StoragePageProps> = ({ language, currentUserI
     permanent: boolean;
     references: NonNullable<StorageFileRecord['usageReferences']>;
   } | null>(null);
-
-  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -163,8 +164,10 @@ export const StoragePage: React.FC<StoragePageProps> = ({ language, currentUserI
   }, [section, folderId, categoryFilter, sortBy, sortDir, search, isAr]);
 
   useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+    if (workspaceTab === 'legacy') {
+      void loadAll();
+    }
+  }, [workspaceTab, loadAll]);
 
   const inspectFile = useCallback(async (file: StorageFileRecord) => {
     setActiveFile(file);
@@ -202,42 +205,6 @@ export const StoragePage: React.FC<StoragePageProps> = ({ language, currentUserI
     return chain;
   }, [allFolders, folderId]);
 
-  const handleUploadFiles = async (fileList: FileList | File[]) => {
-    const arr = Array.from(fileList).slice(0, 20);
-    if (!arr.length) return;
-    setUploading(true);
-    setError(null);
-    try {
-      const payload = await Promise.all(
-        arr.map(async (f) => ({
-          fileName: f.name,
-          mimeType: f.type || 'application/octet-stream',
-          dataBase64: await fileToDataBase64(f),
-        }))
-      );
-      const res = await storageApi.uploadFiles({
-        folderId: section === 'all' || section === 'my_files' || section === 'shared' ? folderId : null,
-        visibility: section === 'my_files' ? 'private' : 'shared',
-        files: payload,
-      });
-      if (res.errors?.length) {
-        setError(res.errors.map((er) => `${er.fileName}: ${er.error}`).join(' | '));
-      }
-      if (res.files?.length) {
-        showToast(
-          isAr
-            ? `تم رفع ${res.files.length} ملف بنجاح.`
-            : `Uploaded ${res.files.length} file${res.files.length === 1 ? '' : 's'}.`
-        );
-      }
-      await loadAll();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : isAr ? 'فشل رفع الملفات.' : 'Upload failed.');
-    } finally {
-      setUploading(false);
-      if (fileInputRef.current) fileInputRef.current.value = '';
-    }
-  };
 
   const handleCreateFolder = async () => {
     const name = newFolderName.trim();
@@ -396,32 +363,69 @@ export const StoragePage: React.FC<StoragePageProps> = ({ language, currentUserI
     : 0;
 
   return (
-    <div
-      dir={isAr ? 'rtl' : 'ltr'}
-      onDragOver={(e) => {
-        e.preventDefault();
-        setDraggingOver(true);
-      }}
-      onDragLeave={() => setDraggingOver(false)}
-      onDrop={(e) => {
-        e.preventDefault();
-        setDraggingOver(false);
-        if (e.dataTransfer.files?.length) {
-          void handleUploadFiles(e.dataTransfer.files);
-        }
-      }}
-      className="relative flex flex-col lg:flex-row h-[calc(100vh-4rem)] bg-[var(--ar-bg)] text-[var(--ar-text)] overflow-hidden"
-    >
-      {/* Drag Overlay */}
-      {draggingOver && (
-        <div className="absolute inset-0 z-50 bg-[var(--ar-primary)]/10 backdrop-blur-[2px] border-2 border-dashed border-[var(--ar-primary)] flex items-center justify-center pointer-events-none">
-          <div className="px-6 py-4 rounded-2xl bg-[var(--ar-surface)] border border-[var(--ar-border)] shadow-xl text-sm font-semibold flex items-center gap-2">
-            <Upload className="w-5 h-5 text-[var(--ar-primary)]" />
-            {isAr ? 'أفلت الملفات هنا للرفع إلى مساحة تخزين MARKA' : 'Drop files here to upload to MARKA Storage'}
-          </div>
+    <div dir={isAr ? 'rtl' : 'ltr'} className="flex flex-col h-[calc(100vh-4rem)] bg-[var(--ar-bg)] text-[var(--ar-text)] overflow-hidden">
+      {/* Primary Storage Workspace Switcher */}
+      <div className="shrink-0 px-4 py-2 border-b border-[var(--ar-border)] bg-[var(--ar-surface)] flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setWorkspaceTab('drive')}
+            className={`h-8 px-3 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors ${
+              workspaceTab === 'drive'
+                ? 'bg-[var(--ar-primary)] text-white'
+                : 'text-[var(--ar-text-muted)] hover:text-[var(--ar-text)] hover:bg-[var(--ar-surface-muted)]'
+            }`}
+          >
+            <Cloud className="w-3.5 h-3.5" />
+            {isAr ? 'Google Drive (التخزين الأساسي)' : 'Google Drive (Primary Storage)'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setWorkspaceTab('legacy')}
+            className={`h-8 px-3 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors ${
+              workspaceTab === 'legacy'
+                ? 'bg-[var(--ar-surface-muted)] text-[var(--ar-text)] border border-[var(--ar-border)]'
+                : 'text-[var(--ar-text-muted)] hover:text-[var(--ar-text)] hover:bg-[var(--ar-surface-muted)]'
+            }`}
+          >
+            <HardDrive className="w-3.5 h-3.5" />
+            {isAr ? 'ملفات السيرفر القديمة (للتوافق)' : 'Legacy Server Files (Compatibility)'}
+          </button>
         </div>
-      )}
 
+        {workspaceTab === 'legacy' && (
+          <button
+            type="button"
+            onClick={() => {
+              setWorkspaceTab('drive');
+              setOpenMigrationModal(true);
+            }}
+            className="h-8 px-3 rounded-lg bg-[var(--ar-primary)]/12 text-[var(--ar-primary)] hover:bg-[var(--ar-primary)]/20 text-xs font-medium flex items-center gap-1.5"
+          >
+            <ArrowRightLeft className="w-3.5 h-3.5" />
+            {isAr ? 'نسخ الملفات القديمة إلى Google Drive' : 'Copy Legacy Files to Google Drive'}
+          </button>
+        )}
+      </div>
+
+      {workspaceTab === 'drive' ? (
+        <GoogleDriveWorkspace
+          language={language}
+          initialOpenMigration={openMigrationModal}
+          onMigrationModalClose={() => setOpenMigrationModal(false)}
+          onSwitchToLegacy={() => setWorkspaceTab('legacy')}
+        />
+      ) : (
+        <>
+          <div className="shrink-0 px-4 py-2 border-b border-amber-500/25 bg-amber-500/10 text-xs text-amber-800 dark:text-amber-300 flex flex-wrap items-center justify-between gap-2">
+            <span className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              {isAr
+                ? 'هذا القسم يحافظ على الملفات القديمة والمنشورات المجدولة الحالية دون حذف أو تعديل. جميع ملفات المحتوى الجديدة تُرفع مباشرة إلى Google Drive.'
+                : 'Existing legacy files and scheduled posts remain untouched and functional here. All new content media uploads go directly to Google Drive.'}
+            </span>
+          </div>
+          <div className="relative flex flex-col lg:flex-row flex-1 min-h-0 bg-[var(--ar-bg)] text-[var(--ar-text)] overflow-hidden">
       {/* Left Explorer Navigation Sidebar */}
       <aside className="w-full lg:w-60 shrink-0 border-b lg:border-b-0 lg:border-e border-[var(--ar-border)] bg-[var(--ar-surface)] flex flex-col">
         <div className="p-4 border-b border-[var(--ar-border)]">
@@ -431,10 +435,10 @@ export const StoragePage: React.FC<StoragePageProps> = ({ language, currentUserI
             </div>
             <div>
               <h1 className="text-sm font-bold text-[var(--ar-text)] leading-tight">
-                {isAr ? 'مساحة التخزين' : 'Storage'}
+                {isAr ? 'الملفات القديمة' : 'Legacy Storage'}
               </h1>
               <p className="text-[11px] text-[var(--ar-text-muted)]">
-                {isAr ? 'مكتبة الوسائط والمعرفة' : 'Media & Knowledge Hub'}
+                {isAr ? 'متوافق مع المنشورات السابقة' : 'Legacy Compatibility Archive'}
               </p>
             </div>
           </div>
@@ -442,12 +446,11 @@ export const StoragePage: React.FC<StoragePageProps> = ({ language, currentUserI
           <div className="mt-3 flex gap-2">
             <button
               type="button"
-              disabled={uploading}
-              onClick={() => fileInputRef.current?.click()}
-              className="flex-1 h-9 rounded-lg bg-[var(--ar-primary)] text-white text-xs font-medium flex items-center justify-center gap-1.5 hover:opacity-90 disabled:opacity-60"
+              onClick={() => setWorkspaceTab('drive')}
+              className="flex-1 h-9 rounded-lg bg-[var(--ar-primary)] text-white text-xs font-medium flex items-center justify-center gap-1.5 hover:opacity-90"
             >
-              {uploading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
-              {isAr ? 'رفع ملفات' : 'Upload'}
+              <Upload className="w-3.5 h-3.5" />
+              {isAr ? 'رفع إلى Drive' : 'Upload to Drive'}
             </button>
             <button
               type="button"
@@ -458,13 +461,6 @@ export const StoragePage: React.FC<StoragePageProps> = ({ language, currentUserI
               <FolderPlus className="w-4 h-4" />
             </button>
           </div>
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            onChange={(e) => e.target.files && void handleUploadFiles(e.target.files)}
-            className="hidden"
-          />
         </div>
 
         <nav className="flex-1 overflow-x-auto lg:overflow-y-auto p-2 flex lg:flex-col gap-1">
@@ -759,11 +755,11 @@ export const StoragePage: React.FC<StoragePageProps> = ({ language, currentUserI
               {section !== 'trash' && (
                 <button
                   type="button"
-                  onClick={() => fileInputRef.current?.click()}
+                  onClick={() => setWorkspaceTab('drive')}
                   className="mt-4 h-9 px-4 rounded-lg bg-[var(--ar-primary)] text-white text-xs font-medium flex items-center gap-1.5"
                 >
-                  <Upload className="w-3.5 h-3.5" />
-                  {isAr ? 'رفع أول ملف' : 'Upload Files'}
+                  <Cloud className="w-3.5 h-3.5" />
+                  {isAr ? 'رفع الملفات الجديدة إلى Google Drive' : 'Upload New Files to Google Drive'}
                 </button>
               )}
             </div>
@@ -1327,6 +1323,9 @@ export const StoragePage: React.FC<StoragePageProps> = ({ language, currentUserI
         language={language}
         onSynced={() => void loadAll()}
       />
+          </div>
+        </>
+      )}
     </div>
   );
 };

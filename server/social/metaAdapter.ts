@@ -440,6 +440,129 @@ export async function publishFacebookPageVideo(
   );
 }
 
+export type MetaChunkReader = (start: number, endInclusive: number) => Promise<Buffer>;
+
+/**
+ * Official Facebook Graph Video API 3-phase resumable video upload
+ * (`upload_phase=start` → `upload_phase=transfer` → `upload_phase=finish`).
+ * Streams bounded chunks directly from Google Drive without permanent disk storage or full-file RAM buffering.
+ */
+export async function publishFacebookPageVideoResumable(
+  pageId: string,
+  pageAccessToken: string,
+  input: {
+    totalBytes: number;
+    mimeType: string;
+    fileName?: string;
+    description?: string;
+    readChunk: MetaChunkReader;
+    maxChunkBytes?: number;
+  },
+  fetchFn: typeof fetch = fetch
+): Promise<{ id: string }> {
+  const totalBytes = input.totalBytes;
+  if (!Number.isFinite(totalBytes) || totalBytes <= 0) {
+    throw new MetaApiError('Video file payload is empty.', 400);
+  }
+
+  const version = getMetaConfig().graphVersion;
+  const videoEndpoint = `https://graph-video.facebook.com/${version}/${encodeURIComponent(pageId)}/videos`;
+
+  // Phase 1: start
+  const startForm = new URLSearchParams({
+    access_token: pageAccessToken,
+    upload_phase: 'start',
+    file_size: String(totalBytes),
+  });
+  const startData = await metaFetchJson<{
+    upload_session_id?: string;
+    video_id?: string;
+    start_offset?: string;
+    end_offset?: string;
+  }>(
+    videoEndpoint,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: startForm.toString(),
+    },
+    fetchFn
+  );
+
+  if (!startData.upload_session_id) {
+    throw new MetaApiError('Facebook resumable video start did not return upload_session_id.', 502);
+  }
+
+  const uploadSessionId = startData.upload_session_id;
+  const maxChunkBytes = Math.min(Math.max(input.maxChunkBytes ?? 8 * 1024 * 1024, 1024 * 1024), 16 * 1024 * 1024);
+  let startOffset = Number(startData.start_offset || 0);
+  let endOffset = Number(startData.end_offset || Math.min(totalBytes, maxChunkBytes));
+  let guardLoops = 0;
+  const maxLoops = Math.ceil(totalBytes / (512 * 1024)) + 32;
+
+  // Phase 2: transfer
+  while (startOffset < totalBytes && startOffset < endOffset) {
+    guardLoops += 1;
+    if (guardLoops > maxLoops) {
+      throw new MetaApiError('Facebook resumable video transfer exceeded expected chunk iterations.', 502);
+    }
+    const chunkEndExclusive = Math.min(endOffset, startOffset + maxChunkBytes, totalBytes);
+    const chunk = await input.readChunk(startOffset, chunkEndExclusive - 1);
+    if (!chunk || chunk.length === 0) {
+      throw new MetaApiError('Failed to read video chunk from source storage.', 502);
+    }
+
+    const form = new FormData();
+    form.set('access_token', pageAccessToken);
+    form.set('upload_phase', 'transfer');
+    form.set('upload_session_id', uploadSessionId);
+    form.set('start_offset', String(startOffset));
+    const blob = new Blob([new Uint8Array(chunk)], { type: input.mimeType || 'video/mp4' });
+    form.set('video_file_chunk', blob, input.fileName || 'video.mp4');
+
+    const transferData = await metaFetchJson<{ start_offset?: string; end_offset?: string }>(
+      videoEndpoint,
+      {
+        method: 'POST',
+        body: form,
+      },
+      fetchFn
+    );
+
+    const nextStart = Number(transferData.start_offset ?? chunkEndExclusive);
+    const nextEnd = Number(transferData.end_offset ?? totalBytes);
+    if (!Number.isFinite(nextStart) || nextStart <= startOffset) {
+      if (nextStart >= totalBytes) break;
+      throw new MetaApiError('Facebook resumable video transfer did not advance byte offset.', 502);
+    }
+    startOffset = nextStart;
+    endOffset = Number.isFinite(nextEnd) ? nextEnd : totalBytes;
+  }
+
+  // Phase 3: finish
+  const finishForm = new URLSearchParams({
+    access_token: pageAccessToken,
+    upload_phase: 'finish',
+    upload_session_id: uploadSessionId,
+    ...(input.description ? { description: input.description } : {}),
+  });
+  const finishData = await metaFetchJson<{ success?: boolean; id?: string }>(
+    videoEndpoint,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: finishForm.toString(),
+    },
+    fetchFn
+  );
+
+  const videoId = finishData.id || startData.video_id;
+  if (!videoId) {
+    throw new MetaApiError('Facebook resumable video finish completed without returning a video ID.', 502);
+  }
+  return { id: videoId };
+}
+
 export async function publishFacebookPageMultiPhoto(
   pageId: string,
   pageAccessToken: string,

@@ -32,6 +32,7 @@ import {
   deleteCalendar,
   deleteTeamMember,
   disconnectGoogleConnection,
+  disconnectUserGoogleConnection,
   encryptGoogleToken,
   ensureDefaultAvailability,
   ensureDefaultCalendarForTenant,
@@ -45,8 +46,10 @@ import {
   getBookingPage,
   getBookingService,
   getCalendar,
+  getEffectiveGoogleConnection,
   getGoogleConnection,
   getSyncState,
+  getUserGoogleConnection,
   getWebhookChannelById,
   hashSecretToken,
   listAppointments,
@@ -74,10 +77,12 @@ import {
   toPublicConnection,
   upsertGoogleConnection,
   upsertSyncState,
+  upsertUserGoogleConnection,
   verifySecretTokenHash,
   type StoredAppointment,
 } from './calendarStore.ts';
 import {
+  clearEphemeralUserGoogleToken,
   createGoogleCalendarWatchChannel,
   createOrUpdateGoogleContactApi,
   deleteGoogleCalendarEvent,
@@ -398,10 +403,13 @@ export function registerCalendarRoutes(app: Express, deps: CalendarRouteDeps): v
 
   app.get('/api/v1/google/status', requireAuth, requirePerm('settings:view'), (req: Request, res: Response) => {
     const tenantId = req.auth!.tenantId;
-    const conn = toPublicConnection(getGoogleConnection(tenantId));
+    const userId = req.auth!.id;
+    const conn = toPublicConnection(getGoogleConnection(tenantId), 'tenant');
+    const userConn = toPublicConnection(getUserGoogleConnection(tenantId, userId), 'user');
     const offlineConfigured = isOfflineGoogleOAuthConfigured();
     res.json({
       connection: conn,
+      userConnection: userConn,
       offlineOAuthConfigured: offlineConfigured,
       requiredScopes: GOOGLE_REQUIRED_OAUTH_SCOPES,
       webhookUrl: `${getBasePublicUrl(req)}/api/v1/webhooks/google/calendar`,
@@ -409,8 +417,29 @@ export function registerCalendarRoutes(app: Express, deps: CalendarRouteDeps): v
     });
   });
 
-  app.post('/api/v1/google/connection/sync-session', requireAuth, requirePerm('settings:manage'), (req: Request, res: Response) => {
+  app.get('/api/v1/google/drive/connection', requireAuth, (req: Request, res: Response) => {
     const tenantId = req.auth!.tenantId;
+    const userId = req.auth!.id;
+    const { connection, scope } = getEffectiveGoogleConnection(tenantId, userId);
+    res.json({
+      connection: toPublicConnection(connection, scope === 'none' ? undefined : scope),
+      connectionScope: scope,
+      offlineOAuthConfigured: isOfflineGoogleOAuthConfigured(),
+    });
+  });
+
+  app.post('/api/v1/google/drive/disconnect', requireAuth, (req: Request, res: Response) => {
+    const tenantId = req.auth!.tenantId;
+    const userId = req.auth!.id;
+    clearEphemeralUserGoogleToken(tenantId, userId);
+    disconnectUserGoogleConnection(tenantId, userId);
+    auditLogger(tenantId, req.auth!.name, 'Disconnected personal Google Drive connection', 'integration', 'google_drive');
+    res.json({ ok: true, connection: toPublicConnection(getUserGoogleConnection(tenantId, userId), 'user') });
+  });
+
+  app.post('/api/v1/google/connection/sync-session', requireAuth, (req: Request, res: Response) => {
+    const tenantId = req.auth!.tenantId;
+    const userId = req.auth!.id;
     const body = req.body || {};
     const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : undefined;
     const displayName = typeof body.displayName === 'string' ? body.displayName.trim() : undefined;
@@ -418,22 +447,45 @@ export function registerCalendarRoutes(app: Express, deps: CalendarRouteDeps): v
     const grantedScopes = Array.isArray(body.grantedScopes)
       ? body.grantedScopes.map(String).filter(Boolean)
       : GOOGLE_REQUIRED_OAUTH_SCOPES;
-    const existing = getGoogleConnection(tenantId);
-    const updated = upsertGoogleConnection(tenantId, {
+
+    // Always track per-user Drive/Workspace connection metadata
+    const existingUser = getUserGoogleConnection(tenantId, userId);
+    const updatedUser = upsertUserGoogleConnection(tenantId, userId, {
       status: 'connected',
-      authMode: existing?.refreshTokenEnc ? 'offline_oauth' : 'browser_session',
-      email: email || existing?.email,
-      displayName: displayName || existing?.displayName,
-      photoUrl: photoUrl || existing?.photoUrl,
-      grantedScopes: Array.from(new Set([...(existing?.grantedScopes || []), ...grantedScopes])),
-      connectedAt: existing?.connectedAt || new Date().toISOString(),
+      authMode: existingUser?.refreshTokenEnc ? 'offline_oauth' : 'browser_session',
+      email: email || existingUser?.email,
+      displayName: displayName || existingUser?.displayName,
+      photoUrl: photoUrl || existingUser?.photoUrl,
+      grantedScopes: Array.from(new Set([...(existingUser?.grantedScopes || []), ...grantedScopes])),
+      connectedAt: existingUser?.connectedAt || new Date().toISOString(),
       lastError: undefined,
     });
-    res.json({ connection: toPublicConnection(updated) });
+
+    // Preserve tenant-level Workspace sync for users with settings:manage permission
+    let updatedTenant = getGoogleConnection(tenantId);
+    if (hasPermission(req.auth!, 'settings:manage')) {
+      const existing = updatedTenant;
+      updatedTenant = upsertGoogleConnection(tenantId, {
+        status: 'connected',
+        authMode: existing?.refreshTokenEnc ? 'offline_oauth' : 'browser_session',
+        email: email || existing?.email,
+        displayName: displayName || existing?.displayName,
+        photoUrl: photoUrl || existing?.photoUrl,
+        grantedScopes: Array.from(new Set([...(existing?.grantedScopes || []), ...grantedScopes])),
+        connectedAt: existing?.connectedAt || new Date().toISOString(),
+        lastError: undefined,
+      });
+    }
+
+    res.json({
+      connection: toPublicConnection(updatedTenant, 'tenant'),
+      userConnection: toPublicConnection(updatedUser, 'user'),
+    });
   });
 
   app.post('/api/v1/google/disconnect', requireAuth, requirePerm('settings:manage'), (req: Request, res: Response) => {
     const tenantId = req.auth!.tenantId;
+    clearEphemeralUserGoogleToken(tenantId, req.auth!.id);
     disconnectGoogleConnection(tenantId);
     auditLogger(tenantId, req.auth!.name, 'Disconnected Google Workspace', 'integration', 'google');
     recordCalendarLog({
@@ -442,11 +494,15 @@ export function registerCalendarRoutes(app: Express, deps: CalendarRouteDeps): v
       status: 'ok',
       message: `Google connection disconnected by ${req.auth!.name}.`,
     });
-    res.json({ ok: true, connection: toPublicConnection(getGoogleConnection(tenantId)) });
+    res.json({ ok: true, connection: toPublicConnection(getGoogleConnection(tenantId), 'tenant') });
   });
 
-  // Optional Server-Side Google OAuth (for full offline refresh token + background bidirectional sync)
-  app.get('/api/v1/google/oauth/start', requireAuth, requirePerm('settings:manage'), (req: Request, res: Response) => {
+  // Server-Side Google OAuth (for full offline refresh token + Drive-first background scheduling & sync)
+  app.get('/api/v1/google/oauth/start', requireAuth, (req: Request, res: Response) => {
+    const requestedScope = String(req.query.scope || '').toLowerCase() === 'user' ? 'user' : 'tenant';
+    if (requestedScope === 'tenant' && !hasPermission(req.auth!, 'settings:manage')) {
+      return res.status(403).json({ error: 'Insufficient permissions for workspace-level Google OAuth.' });
+    }
     if (!isOfflineGoogleOAuthConfigured()) {
       return res.status(400).json({
         error:
@@ -463,9 +519,21 @@ export function registerCalendarRoutes(app: Express, deps: CalendarRouteDeps): v
     if (process.env.NODE_ENV === 'production' && !redirectUri.startsWith('https://')) {
       return res.status(400).json({ error: 'GOOGLE_REDIRECT_URI / PUBLIC_APP_URL must use HTTPS in production.' });
     }
+    const rawReturnTo = typeof req.query.returnTo === 'string' ? req.query.returnTo.trim() : '';
+    const safeReturnTo =
+      rawReturnTo && rawReturnTo.startsWith('/app') && !rawReturnTo.startsWith('//') && !rawReturnTo.includes('\\')
+        ? rawReturnTo.slice(0, 200)
+        : undefined;
     const tenantId = req.auth!.tenantId;
     const statePayload = Buffer.from(
-      JSON.stringify({ tenantId, userId: req.auth!.id, ts: Date.now(), nonce: crypto.randomBytes(8).toString('hex') })
+      JSON.stringify({
+        tenantId,
+        userId: req.auth!.id,
+        scope: requestedScope,
+        ...(safeReturnTo ? { returnTo: safeReturnTo } : {}),
+        ts: Date.now(),
+        nonce: crypto.randomBytes(8).toString('hex'),
+      })
     ).toString('base64url');
     const sig = crypto.createHmac('sha256', secret).update(statePayload).digest('base64url');
     const params = new URLSearchParams({
@@ -500,6 +568,9 @@ export function registerCalendarRoutes(app: Express, deps: CalendarRouteDeps): v
       }
       const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
         tenantId: string;
+        userId?: string;
+        scope?: 'user' | 'tenant';
+        returnTo?: string;
         ts: number;
       };
       if (!parsed.tenantId || Date.now() - parsed.ts > 15 * 60_000) {
@@ -539,27 +610,69 @@ export function registerCalendarRoutes(app: Express, deps: CalendarRouteDeps): v
         photoUrl = prof.picture;
       }
 
-      const existing = getGoogleConnection(parsed.tenantId);
-      upsertGoogleConnection(parsed.tenantId, {
-        status: 'connected',
-        authMode: 'offline_oauth',
-        accessTokenEnc: encryptGoogleToken(tok.access_token),
-        ...(tok.refresh_token ? { refreshTokenEnc: encryptGoogleToken(tok.refresh_token) } : existing?.refreshTokenEnc ? { refreshTokenEnc: existing.refreshTokenEnc } : {}),
-        tokenExpiresAt: new Date(Date.now() + (tok.expires_in || 3600) * 1000).toISOString(),
-        grantedScopes: tok.scope ? tok.scope.split(/\s+/).filter(Boolean) : GOOGLE_REQUIRED_OAUTH_SCOPES,
-        email: email || existing?.email,
-        displayName: displayName || existing?.displayName,
-        photoUrl: photoUrl || existing?.photoUrl,
-        connectedAt: existing?.connectedAt || new Date().toISOString(),
-        lastError: undefined,
-      });
+      const expiresAtIso = new Date(Date.now() + (tok.expires_in || 3600) * 1000).toISOString();
+      const grantedScopes = tok.scope ? tok.scope.split(/\s+/).filter(Boolean) : GOOGLE_REQUIRED_OAUTH_SCOPES;
+      const nowIso = new Date().toISOString();
+
+      // Always store per-user Drive connection when userId is present in signed OAuth state
+      if (parsed.userId) {
+        const existingUser = getUserGoogleConnection(parsed.tenantId, parsed.userId);
+        const emailChanged = Boolean(email && existingUser?.email && email !== existingUser.email);
+        upsertUserGoogleConnection(parsed.tenantId, parsed.userId, {
+          status: 'connected',
+          authMode: 'offline_oauth',
+          accessTokenEnc: encryptGoogleToken(tok.access_token),
+          ...(tok.refresh_token
+            ? { refreshTokenEnc: encryptGoogleToken(tok.refresh_token) }
+            : existingUser?.refreshTokenEnc
+              ? { refreshTokenEnc: existingUser.refreshTokenEnc }
+              : {}),
+          tokenExpiresAt: expiresAtIso,
+          grantedScopes,
+          email: email || existingUser?.email,
+          displayName: displayName || existingUser?.displayName,
+          photoUrl: photoUrl || existingUser?.photoUrl,
+          ...(emailChanged ? { contentFolderId: undefined, contentFolderName: undefined, contentFolderCheckedAt: undefined } : {}),
+          connectedAt: existingUser?.connectedAt || nowIso,
+          lastError: undefined,
+        });
+      }
+
+      // Preserve tenant-level Workspace connection for workspace-scoped OAuth
+      if (parsed.scope !== 'user') {
+        const existing = getGoogleConnection(parsed.tenantId);
+        const emailChanged = Boolean(email && existing?.email && email !== existing.email);
+        upsertGoogleConnection(parsed.tenantId, {
+          status: 'connected',
+          authMode: 'offline_oauth',
+          accessTokenEnc: encryptGoogleToken(tok.access_token),
+          ...(tok.refresh_token
+            ? { refreshTokenEnc: encryptGoogleToken(tok.refresh_token) }
+            : existing?.refreshTokenEnc
+              ? { refreshTokenEnc: existing.refreshTokenEnc }
+              : {}),
+          tokenExpiresAt: expiresAtIso,
+          grantedScopes,
+          email: email || existing?.email,
+          displayName: displayName || existing?.displayName,
+          photoUrl: photoUrl || existing?.photoUrl,
+          ...(emailChanged ? { contentFolderId: undefined, contentFolderName: undefined, contentFolderCheckedAt: undefined } : {}),
+          connectedAt: existing?.connectedAt || nowIso,
+          lastError: undefined,
+        });
+      }
+
       recordCalendarLog({
         tenantId: parsed.tenantId,
         category: 'oauth',
         status: 'ok',
-        message: `Connected Google account (${email || 'unknown'}) with offline background sync.`,
+        message: `Connected Google account (${email || 'unknown'}) [${parsed.scope === 'user' ? 'user Drive' : 'workspace'}] with offline background sync.`,
       });
-      res.redirect('/app?settingsTab=integrations&googleStatus=connected');
+      const redirectTarget =
+        parsed.returnTo && parsed.returnTo.startsWith('/app') && !parsed.returnTo.startsWith('//')
+          ? parsed.returnTo
+          : '/app?settingsTab=integrations&googleStatus=connected';
+      res.redirect(redirectTarget);
     } catch (err) {
       console.error('[Google OAuth Callback Error]', err);
       res.status(500).send('Unable to complete Google OAuth authorization.');

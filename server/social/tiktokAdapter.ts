@@ -360,6 +360,151 @@ export async function initTikTokVideoPublish(
   return { publishId: data.publish_id };
 }
 
+export type TikTokChunkReader = (start: number, endInclusive: number) => Promise<Buffer>;
+
+/**
+ * Official TikTok Content Posting API v2 chunked `FILE_UPLOAD` video publishing.
+ * Streams bounded chunks directly from a byte-range reader (e.g., Google Drive `alt=media`)
+ * without requiring domain-verified PULL_FROM_URL or permanent local disk storage.
+ *
+ * TikTok chunk specification:
+ * - Videos < 5 MB: single chunk (`chunk_size = video_size`, `total_chunk_count = 1`)
+ * - Videos >= 5 MB: `chunk_size` between 5 MB and 64 MB (default 10 MB),
+ *   `total_chunk_count = Math.floor(video_size / chunk_size)`, with the trailing remainder
+ *   merged into the final chunk (<= 128 MB per TikTok docs).
+ */
+export async function publishTikTokVideoFileUpload(
+  accessToken: string,
+  input: {
+    totalBytes: number;
+    mimeType: string;
+    readChunk: TikTokChunkReader;
+    title?: string;
+    privacyLevel?: TikTokPrivacyLevel;
+    mode?: 'direct' | 'draft';
+    preferredChunkSizeBytes?: number;
+  },
+  fetchFn: typeof fetch = fetch
+): Promise<{ publishId: string }> {
+  const totalBytes = input.totalBytes;
+  if (!Number.isFinite(totalBytes) || totalBytes <= 0) {
+    throw new TikTokApiError('Video file payload is empty.', 400, 'invalid_file_upload');
+  }
+  const MAX_TIKTOK_VIDEO_BYTES = 4 * 1024 * 1024 * 1024; // 4 GB documented limit
+  if (totalBytes > MAX_TIKTOK_VIDEO_BYTES) {
+    throw new TikTokApiError('Video exceeds TikTok maximum video size limit (4 GB).', 400, 'invalid_file_upload');
+  }
+
+  const MIN_CHUNK = 5 * 1024 * 1024; // 5 MB
+  const MAX_CHUNK = 64 * 1024 * 1024; // 64 MB
+  const DEFAULT_CHUNK = 10 * 1024 * 1024; // 10 MB
+
+  let chunkSize: number;
+  let totalChunkCount: number;
+  if (totalBytes < MIN_CHUNK) {
+    chunkSize = totalBytes;
+    totalChunkCount = 1;
+  } else {
+    const requested = input.preferredChunkSizeBytes ?? DEFAULT_CHUNK;
+    const bounded = Math.min(Math.max(requested, MIN_CHUNK), MAX_CHUNK);
+    chunkSize = Math.min(bounded, totalBytes);
+    totalChunkCount = Math.max(1, Math.floor(totalBytes / chunkSize));
+  }
+
+  const endpoint =
+    input.mode === 'draft'
+      ? `${TIKTOK_API_BASE}/v2/post/publish/inbox/video/init/`
+      : `${TIKTOK_API_BASE}/v2/post/publish/video/init/`;
+
+  const sourceInfo = {
+    source: 'FILE_UPLOAD',
+    video_size: totalBytes,
+    chunk_size: chunkSize,
+    total_chunk_count: totalChunkCount,
+  };
+
+  const body =
+    input.mode === 'draft'
+      ? { source_info: sourceInfo }
+      : {
+          post_info: {
+            title: (input.title || '').slice(0, 2200),
+            privacy_level: input.privacyLevel || 'SELF_ONLY',
+          },
+          source_info: sourceInfo,
+        };
+
+  const initData = await tiktokFetchJson<{ publish_id?: string; upload_url?: string }>(
+    endpoint,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json; charset=UTF-8',
+      },
+      body: JSON.stringify(body),
+    },
+    fetchFn
+  );
+
+  if (!initData.publish_id || !initData.upload_url) {
+    throw new TikTokApiError('TikTok FILE_UPLOAD init did not return publish_id and upload_url.', 502);
+  }
+
+  // Validate returned upload_url is HTTPS before streaming chunks
+  let parsedUploadUrl: URL;
+  try {
+    parsedUploadUrl = new URL(initData.upload_url);
+  } catch {
+    throw new TikTokApiError('TikTok returned an invalid upload_url.', 502);
+  }
+  if (parsedUploadUrl.protocol !== 'https:') {
+    throw new TikTokApiError('TikTok returned a non-HTTPS upload_url.', 502);
+  }
+
+  const contentType = (input.mimeType || 'video/mp4').split(';')[0].trim().toLowerCase();
+  const safeContentType =
+    contentType === 'video/mp4' || contentType === 'video/quicktime' || contentType === 'video/webm'
+      ? contentType
+      : 'video/mp4';
+
+  for (let i = 0; i < totalChunkCount; i++) {
+    const start = i * chunkSize;
+    const isLast = i === totalChunkCount - 1;
+    const endInclusive = isLast ? totalBytes - 1 : start + chunkSize - 1;
+    const chunk = await input.readChunk(start, endInclusive);
+    const expectedLen = endInclusive - start + 1;
+    if (!chunk || chunk.length !== expectedLen) {
+      throw new TikTokApiError(
+        `Failed to read expected video chunk (${start}-${endInclusive}) from Google Drive.`,
+        502,
+        'chunk_read_failed'
+      );
+    }
+
+    const putRes = await fetchFn(initData.upload_url, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': safeContentType,
+        'Content-Length': String(chunk.length),
+        'Content-Range': `bytes ${start}-${endInclusive}/${totalBytes}`,
+      },
+      body: new Uint8Array(chunk),
+    });
+
+    if (!putRes.ok && putRes.status !== 206 && putRes.status !== 201) {
+      const errText = await putRes.text().catch(() => '');
+      throw new TikTokApiError(
+        `TikTok video chunk ${i + 1}/${totalChunkCount} upload failed (HTTP ${putRes.status})${errText ? `: ${errText.slice(0, 200)}` : ''}.`,
+        putRes.status,
+        'invalid_file_upload'
+      );
+    }
+  }
+
+  return { publishId: initData.publish_id };
+}
+
 /**
  * Initiates a photo post (1–35 JPEG/WebP images) from verified HTTPS URLs via TikTok Content Posting API v2.
  * Requires `video.publish` (DIRECT_POST) or `video.upload` (MEDIA_UPLOAD draft).

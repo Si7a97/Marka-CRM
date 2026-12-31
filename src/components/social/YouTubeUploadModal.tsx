@@ -3,6 +3,7 @@ import {
   AlertCircle,
   CalendarClock,
   CheckCircle2,
+  Cloud,
   ExternalLink,
   Image as ImageIcon,
   Loader2,
@@ -10,10 +11,14 @@ import {
   Video,
   X,
 } from 'lucide-react';
-import type { SocialAccountPublic, YouTubeUploadJobRecord } from '../../types.ts';
+import type { DriveConnectionStatus, DriveContentItem, SocialAccountPublic, YouTubeUploadJobRecord } from '../../types.ts';
 import type { Lang } from '../../lib/i18n.ts';
+import { driveApi } from '../../lib/driveApi.ts';
+import { formatLimitBytes, PLATFORM_MEDIA_LIMITS } from '../../lib/socialMediaLimits.ts';
 import { socialApi } from '../../lib/socialApi.ts';
+import { formatBytes } from '../../lib/storageApi.ts';
 import { PlatformIcon } from '../PlatformBadge.tsx';
+import { MarkaFilePickerModal } from '../storage/MarkaFilePickerModal.tsx';
 
 interface YouTubeUploadModalProps {
   youtubeAccounts: SocialAccountPublic[];
@@ -34,15 +39,6 @@ const DEFAULT_CATEGORIES = [
   { id: '10', title: 'Music' },
 ];
 
-function fileToBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ''));
-    reader.onerror = () => reject(new Error(`Could not read ${file.name}`));
-    reader.readAsDataURL(file);
-  });
-}
-
 export function YouTubeUploadModal({
   youtubeAccounts,
   lang,
@@ -62,17 +58,40 @@ export function YouTubeUploadModal({
   const [useSchedule, setUseSchedule] = useState(false);
   const [publishAtLocal, setPublishAtLocal] = useState('');
 
-  const [sourceMode, setSourceMode] = useState<'file' | 'url'>('file');
+  const [sourceMode, setSourceMode] = useState<'drive_upload' | 'drive_pick' | 'url'>('drive_upload');
   const [videoFile, setVideoFile] = useState<File | null>(null);
+  const [selectedDriveVideo, setSelectedDriveVideo] = useState<DriveContentItem | null>(null);
   const [videoUrl, setVideoUrl] = useState('');
+
   const [thumbFile, setThumbFile] = useState<File | null>(null);
+  const [selectedDriveThumb, setSelectedDriveThumb] = useState<DriveContentItem | null>(null);
+  const [pickerTarget, setPickerTarget] = useState<'video' | 'thumbnail' | null>(null);
+
+  const [driveStatus, setDriveStatus] = useState<DriveConnectionStatus | null>(null);
+  const [connectingDrive, setConnectingDrive] = useState(false);
 
   const [uploading, setUploading] = useState(false);
+  const [driveUploadPercent, setDriveUploadPercent] = useState<number | null>(null);
   const [uploadStage, setUploadStage] = useState<string | null>(null);
   const [activeJob, setActiveJob] = useState<YouTubeUploadJobRecord | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const pollRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    driveApi
+      .getStatus(false)
+      .then((res) => {
+        if (!cancelled) setDriveStatus(res.status);
+      })
+      .catch(() => {
+        // non-blocking
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     if (!accountId) return;
@@ -97,6 +116,18 @@ export function YouTubeUploadModal({
       if (pollRef.current) window.clearInterval(pollRef.current);
     };
   }, []);
+
+  const handleConnectDrive = async () => {
+    setConnectingDrive(true);
+    setError(null);
+    try {
+      const res = await driveApi.getPersonalOAuthUrl('/app/social');
+      if (res.authUrl) window.location.assign(res.authUrl);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to start Google Drive connection.');
+      setConnectingDrive(false);
+    }
+  };
 
   const startProcessingPoll = (jobId: string) => {
     if (pollRef.current) window.clearInterval(pollRef.current);
@@ -129,16 +160,42 @@ export function YouTubeUploadModal({
       setError(isAr ? 'عنوان الفيديو مطلوب.' : 'Video title is required.');
       return;
     }
-    if (sourceMode === 'file' && !videoFile) {
-      setError(isAr ? 'اختر ملف فيديو (MP4 / MOV / WebM).' : 'Choose a video file to upload.');
+    if (sourceMode === 'drive_upload' && !videoFile) {
+      setError(isAr ? 'اختر ملف فيديو (MP4 / MOV / WebM).' : 'Choose a video file to upload to Google Drive.');
+      return;
+    }
+    if (sourceMode === 'drive_pick' && !selectedDriveVideo) {
+      setError(isAr ? 'اختر فيديو من Google Drive.' : 'Select a video from Google Drive.');
       return;
     }
     if (sourceMode === 'url' && !videoUrl.trim()) {
       setError(isAr ? 'أدخل رابط الفيديو.' : 'Enter a valid public HTTPS video URL.');
       return;
     }
-    if (videoFile && videoFile.size > 28 * 1024 * 1024) {
-      setError(isAr ? 'الحد الأقصى للرفع المباشر هو 28 ميجابايت.' : 'Direct upload limit is 28 MB.');
+    const maxVideoBytes = PLATFORM_MEDIA_LIMITS.youtube.videoMaxBytes!;
+    if (videoFile && videoFile.size > maxVideoBytes) {
+      setError(
+        isAr
+          ? `الفيديو يتجاوز الحد الأقصى الموثق لـ YouTube (${formatLimitBytes(maxVideoBytes)}).`
+          : `Video exceeds YouTube's documented limit (${formatLimitBytes(maxVideoBytes)}).`
+      );
+      return;
+    }
+    const maxThumbBytes = PLATFORM_MEDIA_LIMITS.youtube.thumbnailMaxBytes!;
+    if (thumbFile && thumbFile.size > maxThumbBytes) {
+      setError(
+        isAr
+          ? `الصورة المصغرة تتجاوز حد YouTube (${formatLimitBytes(maxThumbBytes)}).`
+          : `Custom thumbnail exceeds YouTube's limit (${formatLimitBytes(maxThumbBytes)}).`
+      );
+      return;
+    }
+    if (selectedDriveThumb && (selectedDriveThumb.sizeBytes ?? 0) > maxThumbBytes) {
+      setError(
+        isAr
+          ? `الصورة المصغرة المختارة تتجاوز حد YouTube (${formatLimitBytes(maxThumbBytes)}).`
+          : `Selected Drive thumbnail exceeds YouTube's limit (${formatLimitBytes(maxThumbBytes)}).`
+      );
       return;
     }
 
@@ -157,16 +214,46 @@ export function YouTubeUploadModal({
     }
 
     setUploading(true);
-    setUploadStage(isAr ? 'جاري تجهيز ملف الفيديو...' : 'Preparing video payload...');
+    setDriveUploadPercent(null);
     try {
-      const videoBase64 = sourceMode === 'file' && videoFile ? await fileToBase64(videoFile) : undefined;
-      const thumbnailBase64 = thumbFile ? await fileToBase64(thumbFile) : undefined;
+      let driveFileId: string | undefined;
+      let driveOwnerUserId: string | undefined;
 
+      if (sourceMode === 'drive_upload' && videoFile) {
+        setUploadStage(
+          isAr
+            ? 'الخطوة 1/2: رفع الفيديو مباشرة إلى مجلد content في Google Drive...'
+            : 'Step 1/2: Uploading video directly to your Google Drive content folder...'
+        );
+        const uploadedDrive = await driveApi.uploadFileResumable(videoFile, {
+          onProgress: (p) => setDriveUploadPercent(p.percent),
+        });
+        driveFileId = uploadedDrive.id;
+        driveOwnerUserId = uploadedDrive.ownerUserId;
+      } else if (sourceMode === 'drive_pick' && selectedDriveVideo) {
+        driveFileId = selectedDriveVideo.id;
+        driveOwnerUserId = selectedDriveVideo.ownerUserId;
+      }
+
+      let thumbnailDriveFileId: string | undefined = selectedDriveThumb?.id;
+      if (thumbFile) {
+        setUploadStage(
+          isAr
+            ? 'رفع الصورة المصغرة إلى مجلد content في Google Drive...'
+            : 'Uploading custom thumbnail to Google Drive content folder...'
+        );
+        const uploadedThumb = await driveApi.uploadFileResumable(thumbFile);
+        thumbnailDriveFileId = uploadedThumb.id;
+        if (!driveOwnerUserId) driveOwnerUserId = uploadedThumb.ownerUserId;
+      }
+
+      setDriveUploadPercent(null);
       setUploadStage(
         isAr
-          ? 'جاري الرفع القابل للاستئناف إلى YouTube Data API v3...'
-          : 'Uploading via YouTube resumable upload session...'
+          ? 'الخطوة 2/2: بث الفيديو مباشرة من Google Drive إلى YouTube Data API v3...'
+          : 'Step 2/2: Streaming video chunks from Google Drive to YouTube Data API v3...'
       );
+
       const tags = tagsText
         .split(',')
         .map((t) => t.trim())
@@ -180,12 +267,12 @@ export function YouTubeUploadModal({
         categoryId,
         privacyStatus: useSchedule ? 'private' : privacyStatus,
         publishAt: publishAtIso,
-        videoBase64,
+        driveFileId,
+        driveOwnerUserId,
+        thumbnailDriveFileId,
         videoUrl: sourceMode === 'url' ? videoUrl.trim() : undefined,
-        mimeType: videoFile?.type || 'video/mp4',
-        fileName: videoFile?.name,
-        thumbnailBase64,
-        thumbnailMimeType: thumbFile?.type || undefined,
+        mimeType: videoFile?.type || selectedDriveVideo?.mimeType || 'video/mp4',
+        fileName: videoFile?.name || selectedDriveVideo?.name,
       });
 
       setActiveJob(res.job);
@@ -197,7 +284,7 @@ export function YouTubeUploadModal({
           publishAtIso
             ? isAr
               ? 'تم رفع الفيديو وجدولته على YouTube بنجاح.'
-              : 'Video uploaded and scheduled on YouTube.'
+              : 'Video streamed and scheduled on YouTube.'
             : isAr
               ? 'تم رفع الفيديو إلى YouTube بنجاح.'
               : 'Video uploaded to YouTube successfully.'
@@ -211,10 +298,13 @@ export function YouTubeUploadModal({
       const msg = err instanceof Error ? err.message : isAr ? 'فشل رفع الفيديو إلى YouTube.' : 'YouTube upload failed.';
       setError(msg);
       setUploadStage(null);
+      setDriveUploadPercent(null);
     } finally {
       setUploading(false);
     }
   };
+
+  const isDriveReady = Boolean(driveStatus?.connected && !driveStatus?.needsReauth);
 
   return (
     <div
@@ -245,8 +335,8 @@ export function YouTubeUploadModal({
               </h2>
               <p className="text-[11px]" style={{ color: 'var(--ar-text-muted)' }}>
                 {isAr
-                  ? 'رفع قابل للاستئناف مع دعم الجدولة الرسمية والصور المصغرة.'
-                  : 'Resumable upload with official YouTube scheduling and thumbnail support.'}
+                  ? 'حفظ مباشر في Google Drive وبث متقطع إلى YouTube حتى 256 GB بدون تخزين دائم على سيرفر MARKA.'
+                  : 'Stored in your Google Drive content folder & streamed in chunks to YouTube (up to 256 GB).'}
               </p>
             </div>
           </div>
@@ -262,6 +352,34 @@ export function YouTubeUploadModal({
 
         {/* Body */}
         <form onSubmit={handleSubmit} className="p-5 space-y-4 overflow-y-auto flex-1">
+          {sourceMode !== 'url' && driveStatus && !isDriveReady && (
+            <div
+              className="rounded-xl p-3 border flex items-center justify-between gap-3 text-xs"
+              style={{
+                backgroundColor: 'var(--ar-warning-soft)',
+                borderColor: 'var(--ar-border)',
+                color: 'var(--ar-text)',
+              }}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <Cloud className="w-4 h-4 shrink-0 text-amber-600" />
+                <span>
+                  {isAr
+                    ? 'اربط Google Drive لرفع الفيديوهات مباشرة إلى مجلد content وبثها إلى YouTube.'
+                    : 'Connect Google Drive to store videos in your Drive content folder and stream to YouTube.'}
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={connectingDrive}
+                onClick={() => void handleConnectDrive()}
+                className="ar-btn-primary px-3 py-1.5 rounded-lg text-[11px] font-semibold shrink-0 cursor-pointer"
+              >
+                {connectingDrive ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : isAr ? 'ربط Drive' : 'Connect Drive'}
+              </button>
+            </div>
+          )}
+
           {error && (
             <div
               className="rounded-lg p-3 border flex items-start gap-2 text-xs"
@@ -390,7 +508,7 @@ export function YouTubeUploadModal({
 
             {/* Video Source */}
             <div className="space-y-2 sm:col-span-2">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <label className="text-xs font-semibold flex items-center gap-1.5" style={{ color: 'var(--ar-text)' }}>
                   <Video className="w-3.5 h-3.5" />
                   <span>{isAr ? 'ملف الفيديو' : 'Video Source'} *</span>
@@ -398,14 +516,25 @@ export function YouTubeUploadModal({
                 <div className="flex items-center gap-1 text-[11px]">
                   <button
                     type="button"
-                    onClick={() => setSourceMode('file')}
+                    onClick={() => setSourceMode('drive_upload')}
                     className="px-2 py-0.5 rounded font-medium cursor-pointer"
                     style={{
-                      backgroundColor: sourceMode === 'file' ? 'var(--ar-primary-soft)' : 'transparent',
-                      color: sourceMode === 'file' ? 'var(--ar-primary-ink)' : 'var(--ar-text-muted)',
+                      backgroundColor: sourceMode === 'drive_upload' ? 'var(--ar-primary-soft)' : 'transparent',
+                      color: sourceMode === 'drive_upload' ? 'var(--ar-primary-ink)' : 'var(--ar-text-muted)',
                     }}
                   >
-                    {isAr ? 'رفع ملف' : 'Upload File'}
+                    {isAr ? 'رفع إلى Drive' : 'Upload to Drive'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSourceMode('drive_pick')}
+                    className="px-2 py-0.5 rounded font-medium cursor-pointer"
+                    style={{
+                      backgroundColor: sourceMode === 'drive_pick' ? 'var(--ar-primary-soft)' : 'transparent',
+                      color: sourceMode === 'drive_pick' ? 'var(--ar-primary-ink)' : 'var(--ar-text-muted)',
+                    }}
+                  >
+                    {isAr ? 'من Google Drive' : 'Pick from Drive'}
                   </button>
                   <button
                     type="button"
@@ -421,27 +550,58 @@ export function YouTubeUploadModal({
                 </div>
               </div>
 
-              {sourceMode === 'file' ? (
+              {sourceMode === 'drive_upload' ? (
                 <label
                   className="flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg border border-dashed cursor-pointer text-xs"
                   style={{ borderColor: 'var(--ar-border)', backgroundColor: 'var(--ar-surface-muted)' }}
                 >
                   <span className="truncate" style={{ color: videoFile ? 'var(--ar-text)' : 'var(--ar-text-muted)' }}>
                     {videoFile
-                      ? `${videoFile.name} (${(videoFile.size / (1024 * 1024)).toFixed(2)} MB)`
+                      ? `${videoFile.name} (${formatBytes(videoFile.size)})`
                       : isAr
-                        ? 'اختر ملف MP4 أو MOV أو WebM (حتى 28 ميجابايت)'
-                        : 'Select MP4, MOV, or WebM video (up to 28 MB)'}
+                        ? 'اختر ملف MP4 أو MOV أو WebM — يُرفع إلى مجلد content في Drive (حتى 256 GB)'
+                        : 'Select MP4, MOV, or WebM — uploads directly to Drive content folder (up to 256 GB)'}
                   </span>
                   <Upload className="w-4 h-4 shrink-0" style={{ color: 'var(--ar-primary-ink)' }} />
                   <input
                     type="file"
-                    accept="video/mp4,video/quicktime,video/webm"
+                    accept="video/mp4,video/quicktime,video/webm,video/*"
                     className="hidden"
                     disabled={uploading}
-                    onChange={(e) => setVideoFile(e.target.files?.[0] || null)}
+                    onChange={(e) => {
+                      const f = e.target.files?.[0] || null;
+                      setVideoFile(f);
+                      if (f && !title.trim()) {
+                        setTitle(f.name.replace(/\.[^.]+$/, '').slice(0, 100));
+                      }
+                    }}
                   />
                 </label>
+              ) : sourceMode === 'drive_pick' ? (
+                <div
+                  className="flex items-center justify-between gap-2 px-3 py-2.5 rounded-lg border text-xs"
+                  style={{ borderColor: 'var(--ar-border)', backgroundColor: 'var(--ar-surface-muted)' }}
+                >
+                  <span
+                    className="truncate"
+                    style={{ color: selectedDriveVideo ? 'var(--ar-text)' : 'var(--ar-text-muted)' }}
+                  >
+                    {selectedDriveVideo
+                      ? `${selectedDriveVideo.name} (${formatBytes(selectedDriveVideo.sizeBytes ?? 0)})`
+                      : isAr
+                        ? 'لم يتم اختيار فيديو من Google Drive بعد'
+                        : 'No Google Drive video selected yet'}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={uploading}
+                    onClick={() => setPickerTarget('video')}
+                    className="ar-btn-secondary px-2.5 py-1 rounded-md text-[11px] font-semibold inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                  >
+                    <Cloud className="w-3.5 h-3.5" />
+                    <span>{isAr ? 'استعراض Drive' : 'Browse Drive'}</span>
+                  </button>
+                </div>
               ) : (
                 <input
                   type="url"
@@ -503,23 +663,46 @@ export function YouTubeUploadModal({
             </div>
 
             <div className="space-y-1">
-              <label className="text-xs font-semibold flex items-center gap-1" style={{ color: 'var(--ar-text)' }}>
-                <ImageIcon className="w-3.5 h-3.5" />
-                <span>{isAr ? 'صورة مصغرة (اختياري)' : 'Custom Thumbnail (optional)'}</span>
-              </label>
+              <div className="flex items-center justify-between gap-1">
+                <label className="text-xs font-semibold flex items-center gap-1" style={{ color: 'var(--ar-text)' }}>
+                  <ImageIcon className="w-3.5 h-3.5" />
+                  <span>{isAr ? 'صورة مصغرة (اختياري)' : 'Custom Thumbnail'}</span>
+                </label>
+                <button
+                  type="button"
+                  disabled={uploading}
+                  onClick={() => setPickerTarget('thumbnail')}
+                  className="text-[10px] font-semibold hover:underline cursor-pointer"
+                  style={{ color: 'var(--ar-primary-ink)' }}
+                >
+                  {isAr ? 'من Drive' : 'From Drive'}
+                </button>
+              </div>
               <label
                 className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg border cursor-pointer text-xs"
                 style={{ borderColor: 'var(--ar-border)', backgroundColor: 'var(--ar-surface-muted)' }}
               >
-                <span className="truncate" style={{ color: thumbFile ? 'var(--ar-text)' : 'var(--ar-text-muted)' }}>
-                  {thumbFile ? thumbFile.name : isAr ? 'JPEG / PNG (حتى 2 ميجابايت)' : 'JPEG / PNG (max 2 MB)'}
+                <span
+                  className="truncate"
+                  style={{ color: thumbFile || selectedDriveThumb ? 'var(--ar-text)' : 'var(--ar-text-muted)' }}
+                >
+                  {thumbFile
+                    ? thumbFile.name
+                    : selectedDriveThumb
+                      ? `Drive: ${selectedDriveThumb.name}`
+                      : isAr
+                        ? 'JPEG / PNG (حتى 2 ميجابايت)'
+                        : 'JPEG / PNG (max 2 MB)'}
                 </span>
                 <input
                   type="file"
                   accept="image/jpeg,image/png,image/webp"
                   className="hidden"
                   disabled={uploading}
-                  onChange={(e) => setThumbFile(e.target.files?.[0] || null)}
+                  onChange={(e) => {
+                    setThumbFile(e.target.files?.[0] || null);
+                    setSelectedDriveThumb(null);
+                  }}
                 />
               </label>
             </div>
@@ -559,9 +742,24 @@ export function YouTubeUploadModal({
           </div>
 
           {uploadStage && (
-            <div className="flex items-center gap-2 text-xs font-medium" style={{ color: 'var(--ar-primary-ink)' }}>
-              <Loader2 className="w-4 h-4 animate-spin" />
-              <span>{uploadStage}</span>
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2 text-xs font-medium" style={{ color: 'var(--ar-primary-ink)' }}>
+                <span className="flex items-center gap-2">
+                  <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                  <span>{uploadStage}</span>
+                </span>
+                {driveUploadPercent !== null && (
+                  <span className="font-mono tabular-nums text-[11px]">{driveUploadPercent}%</span>
+                )}
+              </div>
+              {driveUploadPercent !== null && (
+                <div className="h-1.5 rounded-full overflow-hidden" style={{ backgroundColor: 'var(--ar-border)' }}>
+                  <div
+                    className="h-full transition-all duration-200"
+                    style={{ width: `${driveUploadPercent}%`, backgroundColor: 'var(--ar-primary)' }}
+                  />
+                </div>
+              )}
             </div>
           )}
 
@@ -592,6 +790,42 @@ export function YouTubeUploadModal({
           </div>
         </form>
       </div>
+
+      <MarkaFilePickerModal
+        open={pickerTarget !== null}
+        onClose={() => setPickerTarget(null)}
+        defaultSource="drive"
+        driveMediaFilter={pickerTarget === 'thumbnail' ? 'image' : 'video'}
+        returnToPath="/app/social"
+        multiple={false}
+        language={lang}
+        title={
+          pickerTarget === 'thumbnail'
+            ? isAr
+              ? 'اختر صورة مصغرة من Google Drive'
+              : 'Select YouTube Thumbnail from Google Drive'
+            : isAr
+              ? 'اختر فيديو من Google Drive'
+              : 'Select Video from Google Drive'
+        }
+        onSelect={() => {
+          // Drive-first selection handled by onSelectDriveFiles
+        }}
+        onSelectDriveFiles={(picked) => {
+          const first = picked[0];
+          if (!first) return;
+          if (pickerTarget === 'thumbnail') {
+            setSelectedDriveThumb(first);
+            setThumbFile(null);
+          } else {
+            setSelectedDriveVideo(first);
+            setSourceMode('drive_pick');
+            if (!title.trim()) {
+              setTitle(first.name.replace(/\.[^.]+$/, '').slice(0, 100));
+            }
+          }
+        }}
+      />
     </div>
   );
 }

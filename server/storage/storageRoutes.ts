@@ -55,6 +55,7 @@ import {
   readStorageFileBuffer,
   syncDriveChangesForTenant,
 } from './driveSyncWorker.ts';
+import { registerDriveContentRoutes } from './driveContentRoutes.ts';
 
 export interface StorageRouteDeps {
   authService: AuthService;
@@ -126,6 +127,7 @@ function safeDownloadFilename(raw: string): string {
 
 export function registerStorageRoutes(app: Express, deps: StorageRouteDeps): void {
   const { authService, storeGetter, auditLogger, sessionSecret, fetchFn = fetch } = deps;
+  registerDriveContentRoutes(app, { authService, auditLogger, sessionSecret, fetchFn });
   const requireAuth = authService.requireAuth;
 
   const requirePerm = (perm: AuthPermission) => (req: Request, res: Response, next: () => void) => {

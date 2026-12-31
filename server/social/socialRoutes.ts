@@ -121,6 +121,7 @@ import {
   publishFacebookPageMultiPhoto,
   publishFacebookPagePost,
   publishFacebookPageVideo,
+  publishFacebookPageVideoResumable,
   publishInstagramMedia,
   replyToMetaComment,
   sendFacebookMessage,
@@ -142,6 +143,7 @@ import {
   initTikTokPhotoPublish,
   initTikTokVideoPublish,
   listTikTokVideos,
+  publishTikTokVideoFileUpload,
   queryTikTokCreatorInfo,
   TikTokApiError,
   verifyTikTokWebhookSignature,
@@ -159,6 +161,7 @@ import {
   replyToYouTubeComment,
   setYouTubeCommentModerationStatus,
   setYouTubeVideoThumbnail,
+  uploadYouTubeVideoFromChunkReader,
   uploadYouTubeVideoResumable,
   YouTubeApiError,
 } from './youtubeAdapter.ts';
@@ -169,6 +172,19 @@ import {
   likeFacebookComment,
   resolveMediaBytesForUpload,
 } from './socialWallService.ts';
+import { resolveUserGoogleAccessToken } from '../calendar/googleWorkspaceService.ts';
+import {
+  DriveApiError,
+  getDriveFileMetadata,
+  isValidDriveFileId,
+  readDriveFileRange,
+} from '../storage/googleDriveService.ts';
+import {
+  createSignedDrivePreviewUrl,
+  createSignedDrivePublishStreamUrl,
+  createSignedDriveThumbnailUrl,
+} from '../storage/driveContentRoutes.ts';
+import { formatLimitBytes, PLATFORM_MEDIA_LIMITS } from '../../src/lib/socialMediaLimits.ts';
 import {
   decryptSocialToken,
   deleteContentItem,
@@ -226,6 +242,7 @@ export interface SocialRouteDeps {
     entityType: string,
     entityId: string
   ) => unknown;
+  sessionSecret?: string;
   fetchFn?: typeof fetch;
   onSocialInboundMessage?: (params: {
     tenantId: string;
@@ -486,7 +503,7 @@ function isMetaPermissionError(err: unknown): boolean {
 }
 
 export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void {
-  const { authService, storeGetter, storeSaver, auditLogger } = deps;
+  const { authService, storeGetter, storeSaver, auditLogger, sessionSecret } = deps;
   const fetchFn = deps.fetchFn ?? fetch;
   const requireAuth = authService.requireAuth;
 
@@ -2752,11 +2769,15 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
 
   const resolveAbsoluteMediaUrlForProvider = (url: string): string => {
     if (!url) return url;
-    if (url.startsWith('/api/v1/social/media/')) {
+    if (
+      url.startsWith('/api/v1/social/media/') ||
+      url.startsWith('/api/v1/storage/signed/') ||
+      url.startsWith('/api/v1/drive/publish-stream/')
+    ) {
       const origin = resolvePublicBaseOrigin();
       if (!origin) {
         throw new Error(
-          'Uploaded media needs a public HTTPS APP_URL / PUBLIC_APP_URL so Meta and TikTok servers can download it. Set PUBLIC_APP_URL or provide a public HTTPS media URL.'
+          'This platform requires a public HTTPS PUBLIC_APP_URL / APP_URL so it can pull media securely. Configure PUBLIC_APP_URL in your deployment environment or provide a public HTTPS media URL.'
         );
       }
       return `${origin}${url}`;
@@ -3539,7 +3560,136 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
 
   const runningContentIds = new Set<string>();
 
-  const validateMediaArray = (raw: unknown): { ok: true; media: SocialMediaAttachment[] } | { ok: false; error: string } => {
+  const decorateAttachmentForClient = (
+    att: SocialMediaAttachment,
+    tenantId: string,
+    fallbackOwnerUserId?: string
+  ): SocialMediaAttachment => {
+    if (att.source === 'google_drive' && att.driveFileId && isValidDriveFileId(att.driveFileId)) {
+      const ownerId = att.driveOwnerUserId || fallbackOwnerUserId || '';
+      const previewUrl = createSignedDrivePreviewUrl(att.driveFileId, tenantId, ownerId, sessionSecret);
+      const thumbnailUrl = createSignedDriveThumbnailUrl(att.driveFileId, tenantId, ownerId, sessionSecret);
+      return {
+        ...att,
+        url: previewUrl,
+        previewUrl,
+        thumbnailUrl,
+      };
+    }
+    return att;
+  };
+
+  const decorateContentItemForClient = (item: SocialContentItemRecord): SocialContentItemRecord => {
+    const decoratedMedia = item.media.map((att) =>
+      decorateAttachmentForClient(att, item.tenantId, item.createdByUserId)
+    );
+    let ytThumbUrl = item.youtubeThumbnailUrl;
+    if (item.youtubeThumbnailDriveFileId && isValidDriveFileId(item.youtubeThumbnailDriveFileId)) {
+      const thumbOwner = item.youtubeThumbnailDriveOwnerUserId || item.createdByUserId || '';
+      ytThumbUrl = createSignedDrivePreviewUrl(item.youtubeThumbnailDriveFileId, item.tenantId, thumbOwner, sessionSecret);
+    }
+    return {
+      ...item,
+      media: decoratedMedia,
+      ...(ytThumbUrl ? { youtubeThumbnailUrl: ytThumbUrl } : {}),
+    };
+  };
+
+  const resolveDriveFileForExecution = async (params: {
+    tenantId: string;
+    driveFileId: string;
+    driveOwnerUserId?: string;
+    fallbackUserId?: string;
+    headerAccessToken?: string;
+    maxBytes?: number;
+    platformLabel: string;
+    mediaLabel: string;
+  }) => {
+    if (!isValidDriveFileId(params.driveFileId)) {
+      throw new Error('Invalid Google Drive file reference.');
+    }
+    const ownerCandidate = params.driveOwnerUserId || params.fallbackUserId;
+    const resolved = await resolveUserGoogleAccessToken({
+      tenantId: params.tenantId,
+      userId: ownerCandidate,
+      headerAccessToken: params.headerAccessToken,
+      allowTenantFallback: true,
+      fetchImpl: fetchFn,
+    });
+    if (!resolved.token) {
+      throw new Error(
+        resolved.error ||
+          'Google Drive access is unavailable for this media file. Reconnect Google Drive (with offline access enabled for scheduled posts) and retry.'
+      );
+    }
+    const driveAccessToken = resolved.token;
+    let meta;
+    try {
+      meta = await getDriveFileMetadata({
+        accessToken: driveAccessToken,
+        driveFileId: params.driveFileId,
+        fetchImpl: fetchFn,
+      });
+    } catch (err) {
+      if (err instanceof DriveApiError) {
+        if (err.status === 404) {
+          throw new Error('The attached Google Drive file was deleted or is no longer accessible.');
+        }
+        if (err.status === 401 || err.status === 403) {
+          throw new Error(
+            'Google Drive access was revoked or lacks permission to read this file. Reconnect Google Drive and retry.'
+          );
+        }
+      }
+      throw err;
+    }
+    if (meta.trashed) {
+      throw new Error(`The attached Google Drive file "${meta.name}" is in Trash and cannot be published.`);
+    }
+    if (meta.mimeType.startsWith('application/vnd.google-apps.')) {
+      throw new Error(
+        `Google Docs/Sheets/Folders ("${meta.name}") cannot be published directly to social channels. Export it as an image or video first.`
+      );
+    }
+    const sizeBytes = Number(meta.size || 0);
+    if (!Number.isFinite(sizeBytes) || sizeBytes <= 0) {
+      throw new Error(`Google Drive file "${meta.name}" is empty and cannot be published.`);
+    }
+    if (params.maxBytes && sizeBytes > params.maxBytes) {
+      throw new Error(
+        `"${meta.name}" (${formatLimitBytes(sizeBytes)}) exceeds ${params.platformLabel}'s ${params.mediaLabel} limit (${formatLimitBytes(params.maxBytes)}).`
+      );
+    }
+    const ownerUserId = resolved.ownerUserId || ownerCandidate || '';
+    const publishStreamPath = createSignedDrivePublishStreamUrl(
+      params.driveFileId,
+      params.tenantId,
+      ownerUserId,
+      sessionSecret
+    );
+    return {
+      accessToken: driveAccessToken,
+      ownerUserId,
+      meta,
+      sizeBytes,
+      mimeType: (meta.mimeType || 'application/octet-stream').split(';')[0].trim().toLowerCase(),
+      fileName: meta.name || `drive_${params.driveFileId}`,
+      publishStreamPath,
+      readChunk: (start: number, endInclusive: number) =>
+        readDriveFileRange({
+          accessToken: driveAccessToken,
+          driveFileId: params.driveFileId,
+          start,
+          end: endInclusive,
+          fetchImpl: fetchFn,
+        }),
+    };
+  };
+
+  const validateMediaArray = (
+    raw: unknown,
+    ownerContext?: { tenantId: string; userId?: string }
+  ): { ok: true; media: SocialMediaAttachment[] } | { ok: false; error: string } => {
     if (!Array.isArray(raw)) return { ok: true, media: [] };
     if (raw.length > 10) return { ok: false, error: 'You can attach up to 10 media items per post.' };
     const cleaned: SocialMediaAttachment[] = [];
@@ -3547,16 +3697,59 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       if (!item || typeof item !== 'object') continue;
       const obj = item as Partial<SocialMediaAttachment>;
       const type: 'image' | 'video' = obj.type === 'video' ? 'video' : 'image';
+
+      // Google Drive-backed attachment (canonical stable reference via driveFileId)
+      if (obj.source === 'google_drive' || (typeof obj.driveFileId === 'string' && obj.driveFileId.trim())) {
+        const driveFileId = String(obj.driveFileId || '').trim();
+        if (!isValidDriveFileId(driveFileId)) {
+          return { ok: false, error: 'Invalid Google Drive file identifier.' };
+        }
+        const driveOwnerUserId =
+          typeof obj.driveOwnerUserId === 'string' && obj.driveOwnerUserId.trim()
+            ? obj.driveOwnerUserId.trim()
+            : ownerContext?.userId;
+        const previewUrl = ownerContext
+          ? createSignedDrivePreviewUrl(driveFileId, ownerContext.tenantId, driveOwnerUserId || '', sessionSecret)
+          : String(obj.previewUrl || obj.url || '');
+        const thumbnailUrl = ownerContext
+          ? createSignedDriveThumbnailUrl(driveFileId, ownerContext.tenantId, driveOwnerUserId || '', sessionSecret)
+          : typeof obj.thumbnailUrl === 'string'
+            ? obj.thumbnailUrl
+            : undefined;
+        cleaned.push({
+          id: typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : `med_${crypto.randomBytes(6).toString('hex')}`,
+          type,
+          url: previewUrl,
+          previewUrl,
+          ...(thumbnailUrl ? { thumbnailUrl } : {}),
+          driveFileId,
+          ...(driveOwnerUserId ? { driveOwnerUserId } : {}),
+          ...(obj.driveConnectionScope === 'user' || obj.driveConnectionScope === 'tenant'
+            ? { driveConnectionScope: obj.driveConnectionScope }
+            : {}),
+          ...(typeof obj.driveWebViewLink === 'string' && obj.driveWebViewLink.startsWith('https://')
+            ? { driveWebViewLink: obj.driveWebViewLink }
+            : {}),
+          ...(typeof obj.mimeType === 'string' ? { mimeType: obj.mimeType } : {}),
+          ...(typeof obj.fileName === 'string' ? { fileName: obj.fileName.slice(0, 140) } : {}),
+          ...(typeof obj.sizeBytes === 'number' && Number.isFinite(obj.sizeBytes) ? { sizeBytes: obj.sizeBytes } : {}),
+          source: 'google_drive',
+        });
+        continue;
+      }
+
       const url = String(obj.url || '').trim();
       if (!url) continue;
       const isStorageUrl = url.startsWith('/api/v1/storage/signed/');
       const isInternalUpload = url.startsWith('/api/v1/social/media/') || isStorageUrl;
       if (!isInternalUpload && !isValidPublicHttpsUrl(url)) {
-        return { ok: false, error: `Invalid media URL: ${url.slice(0, 80)}. Use an uploaded file or public HTTP/HTTPS URL.` };
+        return { ok: false, error: `Invalid media URL: ${url.slice(0, 80)}. Use a Google Drive file, uploaded file, or public HTTP/HTTPS URL.` };
       }
       const previewUrl =
         typeof obj.previewUrl === 'string' &&
-        (obj.previewUrl.startsWith('/api/v1/social/media/') || obj.previewUrl.startsWith('/api/v1/storage/signed/'))
+        (obj.previewUrl.startsWith('/api/v1/social/media/') ||
+          obj.previewUrl.startsWith('/api/v1/storage/signed/') ||
+          obj.previewUrl.startsWith('/api/v1/drive/preview/'))
           ? obj.previewUrl
           : isInternalUpload
             ? url
@@ -3667,7 +3860,8 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
   const publishSingleTarget = async (
     item: SocialContentItemRecord,
     target: SocialPublishTarget,
-    account: SocialAccountRecord
+    account: SocialAccountRecord,
+    headerAccessToken?: string
   ): Promise<{ id: string; permalink?: string }> => {
     if (account.enabled === false) {
       throw new Error('Account is disabled in Social Media Settings. Re-enable it before publishing.');
@@ -3680,12 +3874,59 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     const link = (target.linkOverride ?? item.link ?? '').trim() || undefined;
     const images = item.media.filter((m) => m.type === 'image');
     const videos = item.media.filter((m) => m.type === 'video');
-    const resolvedImages = images.map((m) => resolveAbsoluteMediaUrlForProvider(m.url));
-    const resolvedVideo = videos[0] ? resolveAbsoluteMediaUrlForProvider(videos[0].url) : undefined;
     const token = decryptSocialToken(account.accessTokenEnc);
 
+    // Helper that resolves an image/video URL at execution time (minting fresh signed Drive publish-stream URL for Drive items)
+    const resolveImageUrlForPlatform = async (
+      att: SocialMediaAttachment,
+      platformLabel: string,
+      maxBytes: number
+    ): Promise<string> => {
+      if (att.source === 'google_drive' && att.driveFileId) {
+        const driveRef = await resolveDriveFileForExecution({
+          tenantId: item.tenantId,
+          driveFileId: att.driveFileId,
+          driveOwnerUserId: att.driveOwnerUserId,
+          fallbackUserId: item.createdByUserId,
+          headerAccessToken,
+          maxBytes,
+          platformLabel,
+          mediaLabel: 'image',
+        });
+        return resolveAbsoluteMediaUrlForProvider(driveRef.publishStreamPath);
+      }
+      return resolveAbsoluteMediaUrlForProvider(att.url);
+    };
+
     if (account.platform === 'facebook') {
-      if (resolvedVideo) {
+      const videoItem = videos[0];
+      if (videoItem) {
+        if (videoItem.source === 'google_drive' && videoItem.driveFileId) {
+          const driveVideo = await resolveDriveFileForExecution({
+            tenantId: item.tenantId,
+            driveFileId: videoItem.driveFileId,
+            driveOwnerUserId: videoItem.driveOwnerUserId,
+            fallbackUserId: item.createdByUserId,
+            headerAccessToken,
+            maxBytes: PLATFORM_MEDIA_LIMITS.facebook.videoMaxBytes,
+            platformLabel: 'Facebook',
+            mediaLabel: 'video',
+          });
+          const created = await publishFacebookPageVideoResumable(
+            account.providerAccountId,
+            token,
+            {
+              totalBytes: driveVideo.sizeBytes,
+              mimeType: driveVideo.mimeType,
+              fileName: driveVideo.fileName,
+              description: text || undefined,
+              readChunk: driveVideo.readChunk,
+            },
+            fetchFn
+          );
+          return { id: created.id };
+        }
+        const resolvedVideo = resolveAbsoluteMediaUrlForProvider(videoItem.url);
         const created = await publishFacebookPageVideo(
           account.providerAccountId,
           token,
@@ -3694,16 +3935,21 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         );
         return { id: created.id };
       }
-      if (resolvedImages.length > 1) {
-        const created = await publishFacebookPageMultiPhoto(
-          account.providerAccountId,
-          token,
-          { imageUrls: resolvedImages, message: text || undefined },
-          fetchFn
+      if (images.length > 0) {
+        const resolvedImages = await Promise.all(
+          images.slice(0, 10).map((img) =>
+            resolveImageUrlForPlatform(img, 'Facebook', PLATFORM_MEDIA_LIMITS.facebook.imageMaxBytes!)
+          )
         );
-        return { id: created.id };
-      }
-      if (resolvedImages.length === 1) {
+        if (resolvedImages.length > 1) {
+          const created = await publishFacebookPageMultiPhoto(
+            account.providerAccountId,
+            token,
+            { imageUrls: resolvedImages, message: text || undefined },
+            fetchFn
+          );
+          return { id: created.id };
+        }
         const created = await publishFacebookPagePost(
           account.providerAccountId,
           token,
@@ -3725,14 +3971,40 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     }
 
     if (account.platform === 'instagram') {
+      const videoItem = videos[0];
+      const firstImage = images[0];
+
+      let resolvedVideo: string | undefined;
+      if (videoItem) {
+        if (videoItem.source === 'google_drive' && videoItem.driveFileId) {
+          const driveVideo = await resolveDriveFileForExecution({
+            tenantId: item.tenantId,
+            driveFileId: videoItem.driveFileId,
+            driveOwnerUserId: videoItem.driveOwnerUserId,
+            fallbackUserId: item.createdByUserId,
+            headerAccessToken,
+            maxBytes: PLATFORM_MEDIA_LIMITS.instagram.videoMaxBytes,
+            platformLabel: 'Instagram',
+            mediaLabel: 'video',
+          });
+          resolvedVideo = resolveAbsoluteMediaUrlForProvider(driveVideo.publishStreamPath);
+        } else {
+          resolvedVideo = resolveAbsoluteMediaUrlForProvider(videoItem.url);
+        }
+      }
+
+      const resolvedImage = firstImage
+        ? await resolveImageUrlForPlatform(firstImage, 'Instagram', PLATFORM_MEDIA_LIMITS.instagram.imageMaxBytes!)
+        : undefined;
+
       if (isInstagramLoginAccount(account)) {
-        if (!resolvedImages[0] && !resolvedVideo) {
+        if (!resolvedImage && !resolvedVideo) {
           throw new Error('Instagram publishing requires at least one image or video.');
         }
         const created = await publishInstagramLoginMedia(
           token,
           {
-            imageUrl: resolvedVideo ? undefined : resolvedImages[0],
+            imageUrl: resolvedVideo ? undefined : resolvedImage,
             videoUrl: resolvedVideo,
             caption: text || undefined,
           },
@@ -3740,15 +4012,15 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         );
         return { id: created.id, permalink: created.permalink };
       }
-      if (!resolvedImages[0]) {
+      if (!resolvedImage) {
         throw new Error(
-          'Legacy Instagram (Facebook Page) publishing requires an image URL. Connect via Instagram Login to publish videos/Reels.'
+          'Legacy Instagram (Facebook Page) publishing requires an image. Connect via Instagram Login to publish videos/Reels.'
         );
       }
       const created = await publishInstagramMedia(
         account.providerAccountId,
         token,
-        { imageUrl: resolvedImages[0], caption: text || undefined },
+        { imageUrl: resolvedImage, caption: text || undefined },
         fetchFn
       );
       return { id: created.id };
@@ -3771,39 +4043,96 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         item.scheduledFor && new Date(item.scheduledFor).getTime() > Date.now() + 60_000
           ? item.scheduledFor
           : undefined;
-      const resolvedVideoBytes = await resolveMediaBytesForUpload({
-        tenantId: item.tenantId,
-        mediaBaseDir: socialMediaStorage.baseDir,
-        storageKey: videoItem.storageKey,
-        url: videoItem.url,
-        mimeType: videoItem.mimeType,
-        maxBytes: 30 * 1024 * 1024,
-        isValidPublicUrl: isValidPublicHttpsUrl,
-        fetchFn,
-      });
-      const uploaded = await uploadYouTubeVideoResumable(
-        ytToken,
-        {
-          videoBuffer: resolvedVideoBytes.buffer,
-          mimeType: resolvedVideoBytes.mimeType,
-          title: videoTitle,
-          description: videoDesc,
-          tags,
-          categoryId,
-          privacyStatus,
-          publishAt,
-        },
-        undefined,
-        fetchFn
-      );
+
+      let uploaded;
+      if (videoItem.source === 'google_drive' && videoItem.driveFileId) {
+        const driveVideo = await resolveDriveFileForExecution({
+          tenantId: item.tenantId,
+          driveFileId: videoItem.driveFileId,
+          driveOwnerUserId: videoItem.driveOwnerUserId,
+          fallbackUserId: item.createdByUserId,
+          headerAccessToken,
+          maxBytes: PLATFORM_MEDIA_LIMITS.youtube.videoMaxBytes,
+          platformLabel: 'YouTube',
+          mediaLabel: 'video',
+        });
+        uploaded = await uploadYouTubeVideoFromChunkReader(
+          ytToken,
+          {
+            totalBytes: driveVideo.sizeBytes,
+            readChunk: driveVideo.readChunk,
+            mimeType: driveVideo.mimeType,
+            title: videoTitle,
+            description: videoDesc,
+            tags,
+            categoryId,
+            privacyStatus,
+            publishAt,
+          },
+          undefined,
+          fetchFn
+        );
+      } else {
+        const resolvedVideoBytes = await resolveMediaBytesForUpload({
+          tenantId: item.tenantId,
+          mediaBaseDir: socialMediaStorage.baseDir,
+          storageKey: videoItem.storageKey,
+          url: videoItem.url,
+          mimeType: videoItem.mimeType,
+          maxBytes: 256 * 1024 * 1024,
+          isValidPublicUrl: isValidPublicHttpsUrl,
+          fetchFn,
+        });
+        uploaded = await uploadYouTubeVideoResumable(
+          ytToken,
+          {
+            videoBuffer: resolvedVideoBytes.buffer,
+            mimeType: resolvedVideoBytes.mimeType,
+            title: videoTitle,
+            description: videoDesc,
+            tags,
+            categoryId,
+            privacyStatus,
+            publishAt,
+          },
+          undefined,
+          fetchFn
+        );
+      }
+
+      const thumbDriveId = item.youtubeThumbnailDriveFileId;
       const thumbUrl = target.youtubeThumbnailUrl || item.youtubeThumbnailUrl;
-      if (thumbUrl) {
+      if (thumbDriveId && isValidDriveFileId(thumbDriveId)) {
+        try {
+          const driveThumb = await resolveDriveFileForExecution({
+            tenantId: item.tenantId,
+            driveFileId: thumbDriveId,
+            driveOwnerUserId: item.youtubeThumbnailDriveOwnerUserId,
+            fallbackUserId: item.createdByUserId,
+            headerAccessToken,
+            maxBytes: PLATFORM_MEDIA_LIMITS.youtube.thumbnailMaxBytes!,
+            platformLabel: 'YouTube',
+            mediaLabel: 'custom thumbnail',
+          });
+          const thumbBuffer = await driveThumb.readChunk(0, driveThumb.sizeBytes - 1);
+          await setYouTubeVideoThumbnail(ytToken, uploaded.videoId, thumbBuffer, driveThumb.mimeType, fetchFn);
+        } catch (thumbErr) {
+          pushSyncLog({
+            tenantId: item.tenantId,
+            accountId: account.id,
+            platform: 'youtube',
+            action: 'youtube_thumbnail',
+            status: 'failed',
+            message: `Video ${uploaded.videoId} uploaded, but custom thumbnail failed: ${thumbErr instanceof Error ? thumbErr.message : 'Unknown error'}`,
+          });
+        }
+      } else if (thumbUrl) {
         try {
           const thumbBytes = await resolveMediaBytesForUpload({
             tenantId: item.tenantId,
             mediaBaseDir: socialMediaStorage.baseDir,
             url: thumbUrl,
-            maxBytes: 2 * 1024 * 1024,
+            maxBytes: PLATFORM_MEDIA_LIMITS.youtube.thumbnailMaxBytes!,
             isValidPublicUrl: isValidPublicHttpsUrl,
             fetchFn,
           });
@@ -3831,7 +4160,34 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     const ttToken = await ensureFreshTikTokToken(account);
     const ttMode = target.tiktokMode || item.tiktokMode || 'direct';
     const ttPrivacy = target.tiktokPrivacyLevel || item.tiktokPrivacyLevel;
-    if (resolvedVideo) {
+    const videoItem = videos[0];
+    if (videoItem) {
+      if (videoItem.source === 'google_drive' && videoItem.driveFileId) {
+        const driveVideo = await resolveDriveFileForExecution({
+          tenantId: item.tenantId,
+          driveFileId: videoItem.driveFileId,
+          driveOwnerUserId: videoItem.driveOwnerUserId,
+          fallbackUserId: item.createdByUserId,
+          headerAccessToken,
+          maxBytes: PLATFORM_MEDIA_LIMITS.tiktok.videoMaxBytes,
+          platformLabel: 'TikTok',
+          mediaLabel: 'video',
+        });
+        const created = await publishTikTokVideoFileUpload(
+          ttToken,
+          {
+            totalBytes: driveVideo.sizeBytes,
+            mimeType: driveVideo.mimeType,
+            readChunk: driveVideo.readChunk,
+            title: text || undefined,
+            mode: ttMode,
+            privacyLevel: ttPrivacy,
+          },
+          fetchFn
+        );
+        return { id: created.publishId };
+      }
+      const resolvedVideo = resolveAbsoluteMediaUrlForProvider(videoItem.url);
       const created = await initTikTokVideoPublish(
         ttToken,
         {
@@ -3844,11 +4200,16 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       );
       return { id: created.publishId };
     }
-    if (resolvedImages.length > 0) {
+    if (images.length > 0) {
+      const resolvedImages = await Promise.all(
+        images.slice(0, 10).map((img) =>
+          resolveImageUrlForPlatform(img, 'TikTok', PLATFORM_MEDIA_LIMITS.tiktok.imageMaxBytes!)
+        )
+      );
       const created = await initTikTokPhotoPublish(
         ttToken,
         {
-          photoUrls: resolvedImages.slice(0, 10),
+          photoUrls: resolvedImages,
           title: text ? text.slice(0, 90) : undefined,
           description: text || undefined,
           mode: ttMode,
@@ -3858,12 +4219,13 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       );
       return { id: created.publishId };
     }
-    throw new Error('TikTok publishing requires a video or JPEG/WebP image URL on a verified domain.');
+    throw new Error('TikTok publishing requires a video or JPEG/WebP image.');
   };
 
   const executeContentItem = async (
     itemId: string,
-    mode: 'initial' | 'retry_failed'
+    mode: 'initial' | 'retry_failed',
+    headerAccessToken?: string
   ): Promise<SocialContentItemRecord | undefined> => {
     if (runningContentIds.has(itemId)) {
       return findContentItemById(itemId);
@@ -3908,7 +4270,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         }
 
         try {
-          const result = await publishSingleTarget(item, target, account);
+          const result = await publishSingleTarget(item, target, account, headerAccessToken);
           target.status = 'published';
           target.externalPostId = result.id;
           target.permalink = result.permalink;
@@ -4051,7 +4413,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         statuses: statuses && statuses.length > 0 ? statuses : undefined,
         platform,
         limit,
-      }),
+      }).map(decorateContentItemForClient),
     });
   });
 
@@ -4073,6 +4435,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       youtubeCategoryId?: string;
       youtubePrivacyStatus?: 'public' | 'unlisted' | 'private';
       youtubeThumbnailUrl?: string;
+      youtubeThumbnailDriveFileId?: string;
     };
     const action = body.action || 'draft';
     if (action !== 'draft' && action !== 'schedule' && action !== 'publish_now') {
@@ -4083,7 +4446,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     if (link && !isValidPublicHttpsUrl(link)) {
       return res.status(400).json({ error: 'Link must be a valid public HTTP/HTTPS URL.' });
     }
-    const mediaResult = validateMediaArray(body.media);
+    const mediaResult = validateMediaArray(body.media, { tenantId: auth.tenantId, userId: auth.id });
     if (!mediaResult.ok) return res.status(400).json({ error: mediaResult.error });
     const targetsResult = buildTargetsForTenant(auth.tenantId, body.targets);
     if (!targetsResult.ok) return res.status(400).json({ error: targetsResult.error });
@@ -4110,6 +4473,10 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
           .filter(Boolean)
           .slice(0, 30)
       : undefined;
+    const ytThumbDriveId =
+      typeof body.youtubeThumbnailDriveFileId === 'string' && isValidDriveFileId(body.youtubeThumbnailDriveFileId.trim())
+        ? body.youtubeThumbnailDriveFileId.trim()
+        : undefined;
     const now = new Date().toISOString();
     const item: SocialContentItemRecord = {
       id: `scnt_${crypto.randomBytes(6).toString('hex')}`,
@@ -4145,7 +4512,9 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       ...(typeof body.youtubeThumbnailUrl === 'string' && body.youtubeThumbnailUrl.trim()
         ? { youtubeThumbnailUrl: body.youtubeThumbnailUrl.trim() }
         : {}),
+      ...(ytThumbDriveId ? { youtubeThumbnailDriveFileId: ytThumbDriveId, youtubeThumbnailDriveOwnerUserId: auth.id } : {}),
       createdBy: auth.name,
+      createdByUserId: auth.id,
       createdAt: now,
       updatedAt: now,
     };
@@ -4170,10 +4539,13 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     }
 
     if (action === 'publish_now') {
-      const completed = await executeContentItem(item.id, 'initial');
-      return res.status(completed?.status === 'failed' ? 400 : 201).json({ item: completed || item });
+      const headerAccessToken = req.header('x-google-access-token')?.trim() || undefined;
+      const completed = await executeContentItem(item.id, 'initial', headerAccessToken);
+      return res
+        .status(completed?.status === 'failed' ? 400 : 201)
+        .json({ item: decorateContentItemForClient(completed || item) });
     }
-    return res.status(201).json({ item });
+    return res.status(201).json({ item: decorateContentItemForClient(item) });
   });
 
   app.post('/api/v1/social/content/:id/duplicate', requireAuth, requireSocialOperations, (req, res) => {
@@ -4199,12 +4571,13 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         attempts: 0,
       })),
       createdBy: req.auth!.name,
+      createdByUserId: req.auth!.id,
       createdAt: now,
       updatedAt: now,
     };
     saveContentItem(copy);
     publishRealtimeEvent({ tenantId: copy.tenantId, type: 'resync', payload: { resource: 'social' } });
-    return res.status(201).json({ item: copy });
+    return res.status(201).json({ item: decorateContentItemForClient(copy) });
   });
 
   app.patch('/api/v1/social/content/:id', requireAuth, requireSocialOperations, (req, res) => {
@@ -4225,6 +4598,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       timezone?: string;
       tiktokMode?: 'direct' | 'draft';
       tiktokPrivacyLevel?: 'PUBLIC_TO_EVERYONE' | 'MUTUAL_FOLLOW_FRIENDS' | 'SELF_ONLY';
+      youtubeThumbnailDriveFileId?: string | null;
     };
 
     if (typeof body.caption === 'string') item.caption = body.caption.trim();
@@ -4238,9 +4612,19 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       item.link = trimmed || undefined;
     }
     if (body.media !== undefined) {
-      const mediaResult = validateMediaArray(body.media);
+      const mediaResult = validateMediaArray(body.media, { tenantId: req.auth!.tenantId, userId: req.auth!.id });
       if (!mediaResult.ok) return res.status(400).json({ error: mediaResult.error });
       item.media = mediaResult.media;
+    }
+    if (body.youtubeThumbnailDriveFileId === null) {
+      item.youtubeThumbnailDriveFileId = undefined;
+      item.youtubeThumbnailDriveOwnerUserId = undefined;
+    } else if (
+      typeof body.youtubeThumbnailDriveFileId === 'string' &&
+      isValidDriveFileId(body.youtubeThumbnailDriveFileId.trim())
+    ) {
+      item.youtubeThumbnailDriveFileId = body.youtubeThumbnailDriveFileId.trim();
+      item.youtubeThumbnailDriveOwnerUserId = req.auth!.id;
     }
     if (body.targets !== undefined) {
       const targetsResult = buildTargetsForTenant(req.auth!.tenantId, body.targets);
@@ -4297,7 +4681,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         // non-fatal
       }
     }
-    return res.json({ item });
+    return res.json({ item: decorateContentItemForClient(item) });
   });
 
   app.delete('/api/v1/social/content/:id', requireAuth, requireSocialOperations, (req, res) => {
@@ -4321,8 +4705,11 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       return res.status(400).json({ error: 'This item has already been published to all targets.' });
     }
     try {
-      const completed = await executeContentItem(item.id, 'initial');
-      return res.status(completed?.status === 'failed' ? 400 : 200).json({ item: completed || item });
+      const headerAccessToken = req.header('x-google-access-token')?.trim() || undefined;
+      const completed = await executeContentItem(item.id, 'initial', headerAccessToken);
+      return res
+        .status(completed?.status === 'failed' ? 400 : 200)
+        .json({ item: decorateContentItemForClient(completed || item) });
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to publish social content.' });
     }
@@ -4338,8 +4725,11 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       return res.status(400).json({ error: 'There are no failed targets to retry.' });
     }
     try {
-      const completed = await executeContentItem(item.id, 'retry_failed');
-      return res.status(completed?.status === 'failed' ? 400 : 200).json({ item: completed || item });
+      const headerAccessToken = req.header('x-google-access-token')?.trim() || undefined;
+      const completed = await executeContentItem(item.id, 'retry_failed', headerAccessToken);
+      return res
+        .status(completed?.status === 'failed' ? 400 : 200)
+        .json({ item: decorateContentItemForClient(completed || item) });
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to retry social content.' });
     }
@@ -4723,6 +5113,9 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         categoryId?: string;
         privacyStatus?: 'public' | 'unlisted' | 'private';
         publishAt?: string;
+        driveFileId?: string;
+        driveOwnerUserId?: string;
+        thumbnailDriveFileId?: string;
         videoBase64?: string;
         videoUrl?: string;
         storageKey?: string;
@@ -4760,25 +5153,44 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         privacyStatus = 'private'; // Enforced by YouTube Data API v3
       }
 
-      let videoBytes: { buffer: Buffer; mimeType: string };
+      const headerAccessToken = req.header('x-google-access-token')?.trim() || undefined;
+      const driveFileId = typeof body.driveFileId === 'string' ? body.driveFileId.trim() : '';
+
+      let driveSource: Awaited<ReturnType<typeof resolveDriveFileForExecution>> | null = null;
+      let legacyVideoBytes: { buffer: Buffer; mimeType: string } | null = null;
+
       try {
-        videoBytes = await resolveMediaBytesForUpload({
-          tenantId: account.tenantId,
-          mediaBaseDir: socialMediaStorage.baseDir,
-          storageKey: body.storageKey,
-          url: body.videoUrl,
-          dataBase64: body.videoBase64,
-          mimeType: body.mimeType,
-          maxBytes: 30 * 1024 * 1024,
-          isValidPublicUrl: isValidPublicHttpsUrl,
-          fetchFn,
-        });
+        if (driveFileId) {
+          driveSource = await resolveDriveFileForExecution({
+            tenantId: account.tenantId,
+            driveFileId,
+            driveOwnerUserId: body.driveOwnerUserId || req.auth!.id,
+            fallbackUserId: req.auth!.id,
+            headerAccessToken,
+            maxBytes: PLATFORM_MEDIA_LIMITS.youtube.videoMaxBytes,
+            platformLabel: 'YouTube',
+            mediaLabel: 'video',
+          });
+        } else {
+          legacyVideoBytes = await resolveMediaBytesForUpload({
+            tenantId: account.tenantId,
+            mediaBaseDir: socialMediaStorage.baseDir,
+            storageKey: body.storageKey,
+            url: body.videoUrl,
+            dataBase64: body.videoBase64,
+            mimeType: body.mimeType,
+            maxBytes: 256 * 1024 * 1024,
+            isValidPublicUrl: isValidPublicHttpsUrl,
+            fetchFn,
+          });
+        }
       } catch (err) {
         return res.status(400).json({
           error: err instanceof Error ? err.message : 'Invalid video source for YouTube upload.',
         });
       }
 
+      const totalVideoBytes = driveSource ? driveSource.sizeBytes : legacyVideoBytes!.buffer.length;
       const chunkSizeBytes =
         typeof (body as { chunkSizeBytes?: unknown }).chunkSizeBytes === 'number'
           ? Math.min(Math.max(Number((body as { chunkSizeBytes?: number }).chunkSizeBytes), 256 * 1024), 16 * 1024 * 1024)
@@ -4797,7 +5209,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         ...(publishAt ? { publishAt } : {}),
         status: 'uploading',
         bytesUploaded: 0,
-        totalBytes: videoBytes.buffer.length,
+        totalBytes: totalVideoBytes,
         progressPercent: 0,
         retries: 0,
         createdBy: req.auth!.name,
@@ -4808,40 +5220,88 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
 
       try {
         const ytToken = await ensureFreshYouTubeToken(account);
-        const uploaded = await uploadYouTubeVideoResumable(
-          ytToken,
-          {
-            videoBuffer: videoBytes.buffer,
-            mimeType: videoBytes.mimeType,
-            title,
-            description,
-            tags,
-            categoryId,
-            privacyStatus,
-            publishAt,
-            ...(chunkSizeBytes ? { chunkSizeBytes } : {}),
-          },
-          ({ bytesUploaded, totalBytes, percent, retries }) => {
-            job.bytesUploaded = bytesUploaded;
-            job.totalBytes = totalBytes;
-            job.progressPercent = percent;
-            job.retries = retries;
-            job.updatedAt = new Date().toISOString();
-            saveYouTubeUploadJob(job);
-          },
-          fetchFn
-        );
+        const onProgress = ({ bytesUploaded, totalBytes, percent, retries }: { bytesUploaded: number; totalBytes: number; percent: number; retries: number }) => {
+          job.bytesUploaded = bytesUploaded;
+          job.totalBytes = totalBytes;
+          job.progressPercent = percent;
+          job.retries = retries;
+          job.updatedAt = new Date().toISOString();
+          saveYouTubeUploadJob(job);
+        };
+
+        const uploaded = driveSource
+          ? await uploadYouTubeVideoFromChunkReader(
+              ytToken,
+              {
+                totalBytes: driveSource.sizeBytes,
+                readChunk: driveSource.readChunk,
+                mimeType: driveSource.mimeType,
+                title,
+                description,
+                tags,
+                categoryId,
+                privacyStatus,
+                publishAt,
+                ...(chunkSizeBytes ? { chunkSizeBytes } : {}),
+              },
+              onProgress,
+              fetchFn
+            )
+          : await uploadYouTubeVideoResumable(
+              ytToken,
+              {
+                videoBuffer: legacyVideoBytes!.buffer,
+                mimeType: legacyVideoBytes!.mimeType,
+                title,
+                description,
+                tags,
+                categoryId,
+                privacyStatus,
+                publishAt,
+                ...(chunkSizeBytes ? { chunkSizeBytes } : {}),
+              },
+              onProgress,
+              fetchFn
+            );
 
         job.videoId = uploaded.videoId;
         job.permalink = uploaded.permalink;
-        job.bytesUploaded = videoBytes.buffer.length;
+        job.bytesUploaded = totalVideoBytes;
         job.progressPercent = 100;
         job.uploadStatus = uploaded.uploadStatus;
         job.status = publishAt ? 'scheduled' : uploaded.uploadStatus === 'processed' ? 'completed' : 'processing';
         job.processingStatus = uploaded.uploadStatus === 'processed' ? 'succeeded' : 'processing';
 
         let thumbnailWarning: string | undefined;
-        if (body.thumbnailBase64 || body.thumbnailUrl) {
+        const thumbDriveId = typeof body.thumbnailDriveFileId === 'string' ? body.thumbnailDriveFileId.trim() : '';
+        if (thumbDriveId && isValidDriveFileId(thumbDriveId)) {
+          try {
+            const driveThumb = await resolveDriveFileForExecution({
+              tenantId: account.tenantId,
+              driveFileId: thumbDriveId,
+              driveOwnerUserId: body.driveOwnerUserId || req.auth!.id,
+              fallbackUserId: req.auth!.id,
+              headerAccessToken,
+              maxBytes: PLATFORM_MEDIA_LIMITS.youtube.thumbnailMaxBytes!,
+              platformLabel: 'YouTube',
+              mediaLabel: 'custom thumbnail',
+            });
+            const thumbBuffer = await driveThumb.readChunk(0, driveThumb.sizeBytes - 1);
+            const thumbRes = await setYouTubeVideoThumbnail(
+              ytToken,
+              uploaded.videoId,
+              thumbBuffer,
+              driveThumb.mimeType,
+              fetchFn
+            );
+            job.thumbnailUrl = thumbRes.thumbnailUrl;
+          } catch (thumbErr) {
+            thumbnailWarning =
+              thumbErr instanceof Error
+                ? thumbErr.message
+                : 'Custom thumbnail upload failed (channel may require YouTube verification for custom thumbnails).';
+          }
+        } else if (body.thumbnailBase64 || body.thumbnailUrl) {
           try {
             const thumb = await resolveMediaBytesForUpload({
               tenantId: account.tenantId,
@@ -4849,7 +5309,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
               url: body.thumbnailUrl,
               dataBase64: body.thumbnailBase64,
               mimeType: body.thumbnailMimeType || 'image/jpeg',
-              maxBytes: 2 * 1024 * 1024,
+              maxBytes: PLATFORM_MEDIA_LIMITS.youtube.thumbnailMaxBytes!,
               isValidPublicUrl: isValidPublicHttpsUrl,
               fetchFn,
             });
