@@ -3422,51 +3422,165 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
 
   // ==================== PERSONAL USER PROFILE & ACCOUNT SETTINGS ====================
 
-  app.get('/api/v1/avatars/:filename', async (req, res) => {
-    const { filename } = req.params;
-    if (!filename || !/^[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp|gif)$/i.test(filename)) {
-      return res.status(400).json({ error: 'Invalid avatar filename.' });
+  const sanitizeAvatarUserId = (userId: string) => userId.replace(/[^a-zA-Z0-9_-]/g, '_');
+
+  const extractPgErrorCode = (err: unknown): string | undefined => {
+    let cur: unknown = err;
+    for (let depth = 0; depth < 4 && cur && typeof cur === 'object'; depth += 1) {
+      const code = (cur as { code?: unknown }).code;
+      if (typeof code === 'string' && code.trim()) return code.trim();
+      cur = (cur as { cause?: unknown }).cause;
     }
+    return undefined;
+  };
 
-    const safePath = path.resolve(AVATARS_DIR, filename);
-    if (!safePath.startsWith(AVATARS_DIR + path.sep)) {
-      return res.status(403).json({ error: 'Forbidden: path traversal detected.' });
+  const resolveValidAvatarTenantId = (
+    store: AppStoreData,
+    user: { tenantId?: string; allowedTenantIds?: string[]; platformScope?: string },
+    preferredTenantId?: string
+  ): string | null => {
+    const validTenantIds = new Set(store.tenants.map((t) => t.id));
+    const candidates: string[] = [];
+    if (user.tenantId) candidates.push(user.tenantId);
+    if (preferredTenantId) candidates.push(preferredTenantId);
+    if (Array.isArray(user.allowedTenantIds)) {
+      for (const tid of user.allowedTenantIds) {
+        if (tid) candidates.push(tid);
+      }
     }
-
-    const ext = path.extname(filename).toLowerCase();
-    const mimeType =
-      ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : ext === '.gif' ? 'image/gif' : 'image/jpeg';
-
-    if (fs.existsSync(safePath)) {
-      res.setHeader('Content-Type', mimeType);
-      res.setHeader('Cache-Control', 'public, max-age=86400, stale-while-revalidate=604800');
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      const stream = fs.createReadStream(safePath);
-      stream.pipe(res);
-      return;
+    for (const tid of candidates) {
+      if (validTenantIds.has(tid)) return tid;
     }
+    // Platform-scoped root users may fall back to the owner company tenant if their primary tenantId differs
+    if (user.platformScope === 'platform') {
+      const ownerTenant = store.tenants.find((t) => t.isOwnerCompany) || store.tenants[0];
+      if (ownerTenant) return ownerTenant.id;
+    }
+    return null;
+  };
 
-    if (usePostgresMedia) {
-      try {
-        const blob = await getMediaBlobFromPostgres('__avatars__', filename);
-        if (blob && blob.buffer.length > 0) {
-          try {
-            if (!fs.existsSync(AVATARS_DIR)) fs.mkdirSync(AVATARS_DIR, { recursive: true });
-            fs.writeFileSync(safePath, blob.buffer);
-          } catch {
-            // disk cache optional
-          }
-          res.setHeader('Content-Type', blob.mimeType || mimeType);
-          res.setHeader('Cache-Control', 'public, max-age=86400, stale-while-revalidate=604800');
-          res.setHeader('X-Content-Type-Options', 'nosniff');
-          return res.send(blob.buffer);
+  const resolveUserAvatarCandidateTenantIds = (
+    store: AppStoreData,
+    user: { id: string; tenantId?: string; allowedTenantIds?: string[]; platformScope?: string },
+    preferredTenantId?: string
+  ): string[] => {
+    const validTenantIds = new Set(store.tenants.map((t) => t.id));
+    const out = new Set<string>();
+    const primary = resolveValidAvatarTenantId(store, user, preferredTenantId);
+    if (primary) out.add(primary);
+    if (user.tenantId && validTenantIds.has(user.tenantId)) out.add(user.tenantId);
+    if (preferredTenantId && validTenantIds.has(preferredTenantId)) out.add(preferredTenantId);
+    if (Array.isArray(user.allowedTenantIds)) {
+      for (const tid of user.allowedTenantIds) {
+        if (tid && validTenantIds.has(tid)) out.add(tid);
+      }
+    }
+    return Array.from(out);
+  };
+
+  const resolveAvatarOwnerTenantIds = (store: AppStoreData, filename: string): string[] => {
+    const expectedUrl = `/api/v1/avatars/${filename}`;
+    const validTenantIds = new Set(store.tenants.map((t) => t.id));
+    const out = new Set<string>();
+
+    for (const u of store.authUsers || []) {
+      if (u.avatarUrl === expectedUrl) {
+        for (const tid of resolveUserAvatarCandidateTenantIds(store, u, u.tenantId)) {
+          out.add(tid);
         }
-      } catch (err) {
-        console.error('[AvatarBlob] Read failed:', err);
       }
     }
 
-    return res.status(404).json({ error: 'Avatar image not found.' });
+    for (const tu of store.users || []) {
+      if (tu.avatarUrl === expectedUrl && tu.tenantId && validTenantIds.has(tu.tenantId)) {
+        out.add(tu.tenantId);
+      }
+    }
+
+    if (filename.startsWith('avatar_')) {
+      for (const u of store.authUsers || []) {
+        const prefix = `avatar_${sanitizeAvatarUserId(u.id)}_`;
+        if (filename.startsWith(prefix)) {
+          for (const tid of resolveUserAvatarCandidateTenantIds(store, u, u.tenantId)) {
+            out.add(tid);
+          }
+        }
+      }
+    }
+
+    return Array.from(out);
+  };
+
+  app.get('/api/v1/avatars/:filename', async (req, res) => {
+    try {
+      const { filename } = req.params;
+      if (!filename || !/^[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp|gif)$/i.test(filename)) {
+        return res.status(400).json({ error: 'Invalid avatar filename.' });
+      }
+
+      const safePath = path.resolve(AVATARS_DIR, filename);
+      if (!safePath.startsWith(AVATARS_DIR + path.sep)) {
+        return res.status(403).json({ error: 'Forbidden: path traversal detected.' });
+      }
+
+      const ext = path.extname(filename).toLowerCase();
+      const mimeType =
+        ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : ext === '.gif' ? 'image/gif' : 'image/jpeg';
+
+      // Preserve reading any existing/cached avatar files from disk first
+      if (fs.existsSync(safePath)) {
+        res.setHeader('Content-Type', mimeType);
+        res.setHeader('Cache-Control', 'public, max-age=86400, stale-while-revalidate=604800');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        const stream = fs.createReadStream(safePath);
+        stream.on('error', (err) => {
+          console.error('[AvatarFile] Stream read failed:', err);
+          if (!res.headersSent) {
+            res.status(500).json({ error: 'Failed to read avatar image.' });
+          } else {
+            res.end();
+          }
+        });
+        stream.pipe(res);
+        return;
+      }
+
+      // Restrict PostgreSQL media_blobs lookup strictly to avatar_* assets under the owning user's real tenant(s)
+      if (usePostgresMedia && filename.startsWith('avatar_')) {
+        const candidateTenantIds = resolveAvatarOwnerTenantIds(storeGetter(), filename);
+        let dbReadFailed = false;
+        for (const tenantId of candidateTenantIds) {
+          try {
+            const blob = await getMediaBlobFromPostgres(tenantId, filename);
+            if (blob && blob.buffer.length > 0) {
+              try {
+                if (!fs.existsSync(AVATARS_DIR)) fs.mkdirSync(AVATARS_DIR, { recursive: true });
+                fs.writeFileSync(safePath, blob.buffer);
+              } catch {
+                // disk cache optional
+              }
+              res.setHeader('Content-Type', blob.mimeType || mimeType);
+              res.setHeader('Cache-Control', 'public, max-age=86400, stale-while-revalidate=604800');
+              res.setHeader('X-Content-Type-Options', 'nosniff');
+              return res.send(blob.buffer);
+            }
+          } catch (err) {
+            dbReadFailed = true;
+            console.error('[AvatarBlob] Read failed:', err);
+          }
+        }
+        if (dbReadFailed) {
+          return res.status(503).json({ error: 'Avatar storage is temporarily unavailable.' });
+        }
+      }
+
+      return res.status(404).json({ error: 'Avatar image not found.' });
+    } catch (err) {
+      console.error('[AvatarGet] Unexpected error:', err);
+      if (!res.headersSent) {
+        return res.status(500).json({ error: 'Failed to load avatar image.' });
+      }
+    }
   });
 
   app.get('/api/v1/users/me', requireAuth, (req, res) => {
@@ -3539,172 +3653,244 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
   });
 
   app.post('/api/v1/users/me/avatar', express.json({ limit: '20mb' }), requireAuth, async (req, res) => {
-    const auth = req.auth!;
-    const store = storeGetter();
-    const user = (store.authUsers || []).find((u) => u.id === auth.id);
-    if (!user) {
-      return res.status(404).json({ error: 'User account not found.' });
-    }
-
-    let base64Data = '';
-    if (typeof req.body?.dataUrl === 'string') {
-      const match = req.body.dataUrl.match(/^data:image\/[a-zA-Z0-9+.-]+;base64,(.+)$/s);
-      base64Data = match ? match[1] : req.body.dataUrl;
-    } else if (typeof req.body?.imageBase64 === 'string') {
-      base64Data = req.body.imageBase64;
-    }
-
-    if (!base64Data || typeof base64Data !== 'string') {
-      return res.status(400).json({ error: 'Image data is required.' });
-    }
-
-    let buf: Buffer;
     try {
-      buf = Buffer.from(base64Data.replace(/\s+/g, ''), 'base64');
-    } catch {
-      return res.status(400).json({ error: 'Invalid base64 image data.' });
-    }
+      const auth = req.auth!;
+      const store = storeGetter();
+      const user = (store.authUsers || []).find((u) => u.id === auth.id);
+      if (!user) {
+        return res.status(404).json({ error: 'User account not found.' });
+      }
 
-    if (buf.length === 0) {
-      return res.status(400).json({ error: 'Uploaded image file is empty.' });
-    }
+      let base64Data = '';
+      if (typeof req.body?.dataUrl === 'string') {
+        const match = req.body.dataUrl.match(/^data:image\/[a-zA-Z0-9+.-]+;base64,(.+)$/s);
+        base64Data = match ? match[1] : req.body.dataUrl;
+      } else if (typeof req.body?.imageBase64 === 'string') {
+        base64Data = req.body.imageBase64;
+      }
 
-    if (buf.length > MAX_AVATAR_BYTES) {
-      return res.status(400).json({ error: 'Image file size exceeds the 12 MB safety limit.' });
-    }
+      if (!base64Data || typeof base64Data !== 'string') {
+        return res.status(400).json({ error: 'Image data is required.' });
+      }
 
-    const format = detectImageFormat(buf);
-    if (!format) {
-      return res.status(400).json({ error: 'Unsupported image format. Allowed formats: PNG, JPEG, WebP, GIF.' });
-    }
+      let buf: Buffer;
+      try {
+        buf = Buffer.from(base64Data.replace(/\s+/g, ''), 'base64');
+      } catch {
+        return res.status(400).json({ error: 'Invalid base64 image data.' });
+      }
 
-    const ext = format === 'png' ? 'png' : format === 'webp' ? 'webp' : format === 'gif' ? 'gif' : 'jpg';
-    const mimeType =
-      format === 'png'
-        ? 'image/png'
-        : format === 'webp'
-          ? 'image/webp'
-          : format === 'gif'
-            ? 'image/gif'
-            : 'image/jpeg';
-    const randomSuffix = crypto.randomBytes(8).toString('hex');
-    const safeUserId = auth.id.replace(/[^a-zA-Z0-9_-]/g, '_');
-    const filename = `avatar_${safeUserId}_${Date.now()}_${randomSuffix}.${ext}`;
-    const targetPath = path.resolve(AVATARS_DIR, filename);
+      if (buf.length === 0) {
+        return res.status(400).json({ error: 'Uploaded image file is empty.' });
+      }
 
-    if (!targetPath.startsWith(AVATARS_DIR + path.sep)) {
-      return res.status(500).json({ error: 'Could not resolve a safe avatar path.' });
-    }
+      if (buf.length > MAX_AVATAR_BYTES) {
+        return res.status(400).json({ error: 'Image file size exceeds the 12 MB safety limit.' });
+      }
 
-    // Persist to PostgreSQL first if enabled so stateless restarts never lose the uploaded avatar
-    const nowIso = new Date().toISOString();
-    if (usePostgresMedia) {
-      const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
-      await saveMediaBlobToPostgres({
-        assetId: filename,
-        tenantId: '__avatars__',
-        mimeType,
-        buffer: buf,
-        sha256,
-        createdAt: nowIso,
-      });
-    }
+      const format = detectImageFormat(buf);
+      if (!format) {
+        return res.status(400).json({ error: 'Unsupported image format. Allowed formats: PNG, JPEG, WebP, GIF.' });
+      }
 
-    // Safely remove prior avatar file & Postgres blob if one existed
-    if (user.avatarUrl && user.avatarUrl.startsWith('/api/v1/avatars/')) {
-      const oldFilename = path.basename(user.avatarUrl);
-      if (/^[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp|gif)$/i.test(oldFilename)) {
-        const oldPath = path.resolve(AVATARS_DIR, oldFilename);
-        if (oldPath.startsWith(AVATARS_DIR + path.sep) && fs.existsSync(oldPath)) {
-          try {
-            fs.unlinkSync(oldPath);
-          } catch {
-            // ignore cleanup error
+      const ext = format === 'png' ? 'png' : format === 'webp' ? 'webp' : format === 'gif' ? 'gif' : 'jpg';
+      const mimeType =
+        format === 'png'
+          ? 'image/png'
+          : format === 'webp'
+            ? 'image/webp'
+            : format === 'gif'
+              ? 'image/gif'
+              : 'image/jpeg';
+      const randomSuffix = crypto.randomBytes(8).toString('hex');
+      const safeUserId = sanitizeAvatarUserId(auth.id);
+      const filename = `avatar_${safeUserId}_${Date.now()}_${randomSuffix}.${ext}`;
+      const targetPath = path.resolve(AVATARS_DIR, filename);
+
+      if (!targetPath.startsWith(AVATARS_DIR + path.sep)) {
+        return res.status(500).json({ error: 'Could not resolve a safe avatar path.' });
+      }
+
+      const avatarTenantId = resolveValidAvatarTenantId(store, user, auth.tenantId);
+      if (usePostgresMedia && !avatarTenantId) {
+        return res.status(422).json({
+          error: 'Unable to save profile picture because no valid workspace tenant is associated with this account.',
+        });
+      }
+
+      // Persist to PostgreSQL first under the user's real valid tenant_id so stateless restarts never lose the uploaded avatar
+      const nowIso = new Date().toISOString();
+      if (usePostgresMedia && avatarTenantId) {
+        const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+        const blobInput = {
+          assetId: filename,
+          tenantId: avatarTenantId,
+          mimeType,
+          buffer: buf,
+          sha256,
+          createdAt: nowIso,
+        };
+        try {
+          await saveMediaBlobToPostgres(blobInput);
+        } catch (pgErr) {
+          const pgCode = extractPgErrorCode(pgErr);
+          if (pgCode === '23503' && !deps.getStore && isUsingPostgres()) {
+            // If a newly created tenant existed in memory before flushing, flush once and retry
+            await flushStore();
+            await saveMediaBlobToPostgres(blobInput);
+          } else {
+            throw pgErr;
           }
         }
-        if (usePostgresMedia) {
-          await deleteMediaBlobFromPostgres('__avatars__', oldFilename).catch(() => undefined);
+      }
+
+      // Write local disk copy (required when Postgres media is disabled; best-effort cache when Postgres media is active)
+      try {
+        if (!fs.existsSync(AVATARS_DIR)) {
+          fs.mkdirSync(AVATARS_DIR, { recursive: true });
+        }
+        fs.writeFileSync(targetPath, buf);
+      } catch (fsErr) {
+        if (!usePostgresMedia) {
+          throw fsErr;
+        }
+        console.warn('[AvatarUpload] Optional local disk cache write skipped:', fsErr);
+      }
+
+      const previousAvatarUrl = user.avatarUrl;
+      user.avatarUrl = `/api/v1/avatars/${filename}`;
+      user.updatedAt = nowIso;
+
+      // Synchronize all linked team user avatars across workspaces belonging to this user
+      const userEmailLower = user.email.toLowerCase();
+      for (const tu of store.users) {
+        if ((user.teamUserId && tu.id === user.teamUserId) || tu.email.toLowerCase() === userEmailLower) {
+          tu.avatarUrl = user.avatarUrl;
         }
       }
-    }
 
-    if (!fs.existsSync(AVATARS_DIR)) {
-      fs.mkdirSync(AVATARS_DIR, { recursive: true });
-    }
-    fs.writeFileSync(targetPath, buf);
-    user.avatarUrl = `/api/v1/avatars/${filename}`;
-    user.updatedAt = nowIso;
-
-    // Synchronize all linked team user avatars across all workspaces
-    const userEmailLower = user.email.toLowerCase();
-    for (const tu of store.users) {
-      if ((user.teamUserId && tu.id === user.teamUserId) || tu.email.toLowerCase() === userEmailLower) {
-        tu.avatarUrl = user.avatarUrl;
+      storeSaver();
+      if (!deps.getStore && isUsingPostgres()) {
+        await flushStore();
       }
-    }
 
-    storeSaver();
-    if (!deps.getStore && isUsingPostgres()) {
-      await flushStore();
-    }
-    auditLogger(auth.tenantId, auth.name, 'Updated profile picture', 'auth_user', user.id);
+      // Safely remove prior avatar file & Postgres blob ONLY after the new avatar has been durably persisted
+      if (previousAvatarUrl && previousAvatarUrl.startsWith('/api/v1/avatars/')) {
+        const oldFilename = path.basename(previousAvatarUrl);
+        const ownedByUser = oldFilename.startsWith(`avatar_${safeUserId}_`);
+        if (ownedByUser && /^[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp|gif)$/i.test(oldFilename)) {
+          const oldPath = path.resolve(AVATARS_DIR, oldFilename);
+          if (oldPath.startsWith(AVATARS_DIR + path.sep) && fs.existsSync(oldPath)) {
+            try {
+              fs.unlinkSync(oldPath);
+            } catch {
+              // ignore cleanup error
+            }
+          }
+          if (usePostgresMedia) {
+            const candidateTenantIds = resolveUserAvatarCandidateTenantIds(store, user, auth.tenantId);
+            for (const tid of candidateTenantIds) {
+              await deleteMediaBlobFromPostgres(tid, oldFilename).catch(() => undefined);
+            }
+          }
+        }
+      }
 
-    const allowedTenants = authService.resolveAllowedTenants(store, user);
-    const publicUser = toPublicAuthUser(user, allowedTenants);
-    res.json({
-      ok: true,
-      avatarUrl: user.avatarUrl,
-      user: publicUser,
-    });
+      auditLogger(auth.tenantId, auth.name, 'Updated profile picture', 'auth_user', user.id);
+
+      const allowedTenants = authService.resolveAllowedTenants(store, user);
+      const publicUser = toPublicAuthUser(user, allowedTenants);
+      return res.json({
+        ok: true,
+        avatarUrl: user.avatarUrl,
+        user: publicUser,
+      });
+    } catch (err) {
+      const pgCode = extractPgErrorCode(err);
+      console.error('[AvatarUpload] Failed to upload avatar:', err);
+      if (res.headersSent) return;
+      if (pgCode === '23503') {
+        return res.status(422).json({
+          error: 'Could not save profile picture because the associated workspace record was not found in the database.',
+        });
+      }
+      if (pgCode && (pgCode.startsWith('08') || pgCode === '57014' || pgCode === '57P01')) {
+        return res.status(503).json({
+          error: 'Database is temporarily unavailable while saving your profile picture. Please try again.',
+        });
+      }
+      return res.status(500).json({
+        error: 'Failed to save profile picture. Please try again.',
+      });
+    }
   });
 
   app.delete('/api/v1/users/me/avatar', requireAuth, async (req, res) => {
-    const auth = req.auth!;
-    const store = storeGetter();
-    const user = (store.authUsers || []).find((u) => u.id === auth.id);
-    if (!user) {
-      return res.status(404).json({ error: 'User account not found.' });
-    }
+    try {
+      const auth = req.auth!;
+      const store = storeGetter();
+      const user = (store.authUsers || []).find((u) => u.id === auth.id);
+      if (!user) {
+        return res.status(404).json({ error: 'User account not found.' });
+      }
 
-    if (user.avatarUrl && user.avatarUrl.startsWith('/api/v1/avatars/')) {
-      const oldFilename = path.basename(user.avatarUrl);
-      if (/^[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp|gif)$/i.test(oldFilename)) {
-        const oldPath = path.resolve(AVATARS_DIR, oldFilename);
-        if (oldPath.startsWith(AVATARS_DIR + path.sep) && fs.existsSync(oldPath)) {
-          try {
-            fs.unlinkSync(oldPath);
-          } catch {
-            // ignore cleanup error
+      const safeUserId = sanitizeAvatarUserId(auth.id);
+      if (user.avatarUrl && user.avatarUrl.startsWith('/api/v1/avatars/')) {
+        const oldFilename = path.basename(user.avatarUrl);
+        const ownedByUser = oldFilename.startsWith(`avatar_${safeUserId}_`);
+        if (ownedByUser && /^[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp|gif)$/i.test(oldFilename)) {
+          const oldPath = path.resolve(AVATARS_DIR, oldFilename);
+          if (oldPath.startsWith(AVATARS_DIR + path.sep) && fs.existsSync(oldPath)) {
+            try {
+              fs.unlinkSync(oldPath);
+            } catch {
+              // ignore cleanup error
+            }
+          }
+          if (usePostgresMedia) {
+            const candidateTenantIds = resolveUserAvatarCandidateTenantIds(store, user, auth.tenantId);
+            for (const tid of candidateTenantIds) {
+              await deleteMediaBlobFromPostgres(tid, oldFilename).catch(() => undefined);
+            }
           }
         }
-        if (usePostgresMedia) {
-          await deleteMediaBlobFromPostgres('__avatars__', oldFilename).catch(() => undefined);
+      }
+
+      delete user.avatarUrl;
+      user.updatedAt = new Date().toISOString();
+
+      const userEmailLower = user.email.toLowerCase();
+      for (const tu of store.users) {
+        if ((user.teamUserId && tu.id === user.teamUserId) || tu.email.toLowerCase() === userEmailLower) {
+          delete tu.avatarUrl;
         }
       }
-    }
 
-    delete user.avatarUrl;
-    user.updatedAt = new Date().toISOString();
-
-    const userEmailLower = user.email.toLowerCase();
-    for (const tu of store.users) {
-      if ((user.teamUserId && tu.id === user.teamUserId) || tu.email.toLowerCase() === userEmailLower) {
-        delete tu.avatarUrl;
+      storeSaver();
+      if (!deps.getStore && isUsingPostgres()) {
+        await flushStore();
       }
-    }
+      auditLogger(auth.tenantId, auth.name, 'Removed profile picture', 'auth_user', user.id);
 
-    storeSaver();
-    if (!deps.getStore && isUsingPostgres()) {
-      await flushStore();
+      const allowedTenants = authService.resolveAllowedTenants(store, user);
+      const publicUser = toPublicAuthUser(user, allowedTenants);
+      return res.json({
+        ok: true,
+        user: publicUser,
+      });
+    } catch (err) {
+      const pgCode = extractPgErrorCode(err);
+      console.error('[AvatarDelete] Failed to remove avatar:', err);
+      if (res.headersSent) return;
+      if (pgCode && (pgCode.startsWith('08') || pgCode === '57014' || pgCode === '57P01')) {
+        return res.status(503).json({
+          error: 'Database is temporarily unavailable while removing your profile picture. Please try again.',
+        });
+      }
+      return res.status(500).json({
+        error: 'Failed to remove profile picture. Please try again.',
+      });
     }
-    auditLogger(auth.tenantId, auth.name, 'Removed profile picture', 'auth_user', user.id);
-
-    const allowedTenants = authService.resolveAllowedTenants(store, user);
-    const publicUser = toPublicAuthUser(user, allowedTenants);
-    res.json({
-      ok: true,
-      user: publicUser,
-    });
   });
 
   app.post('/api/v1/users/me/change-password', requireAuth, async (req, res) => {
