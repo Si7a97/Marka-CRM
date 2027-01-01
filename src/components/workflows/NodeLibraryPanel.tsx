@@ -15,6 +15,7 @@ import {
   Square,
   Timer,
   Workflow as WorkflowIcon,
+  Zap,
 } from 'lucide-react';
 import type { WorkflowActionDefinitionPublic, WorkflowNodeKind } from '../../types.ts';
 
@@ -31,6 +32,7 @@ const CONTROL_NODES: Array<{
   icon: typeof GitBranch;
   config: Record<string, any>;
 }> = [
+  { kind: 'trigger', label: 'Trigger (Optional)', subtitle: 'Event start or empty for AI / on-demand', icon: Zap, config: { eventType: '' } },
   { kind: 'if_else', label: 'IF / ELSE IF / ELSE', subtitle: 'Multi-branch nested AND/OR/NOT conditions', icon: GitBranch, config: { branches: [{ id: 'if_1', label: 'IF', conditionGroup: { id: 'g_1', logic: 'AND', items: [] } }] } },
   { kind: 'wait', label: 'Wait / Delay', subtitle: 'Duration, condition, event, or date', icon: Clock, config: { waitMode: 'duration', delayMinutes: 5, cancelIfCustomerReplies: false } },
   { kind: 'goal', label: 'Goal', subtitle: 'Exit workflow early when met', icon: Flag, config: { exitOnGoal: true, conditionGroup: { id: 'g_goal', logic: 'AND', items: [] } } },

@@ -3460,6 +3460,10 @@ function triggerNodeMatchesEvent(
   rawEventName: string,
   payload: Record<string, unknown>
 ): boolean {
+  if (nodeConfig && Object.prototype.hasOwnProperty.call(nodeConfig, 'eventType')) {
+    const explicit = String(nodeConfig.eventType ?? '').trim();
+    if (!explicit) return false;
+  }
   const configured = String(nodeConfig?.eventType || fallbackTriggerType || '').trim();
   if (!configured) return false;
 

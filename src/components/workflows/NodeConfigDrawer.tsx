@@ -577,19 +577,33 @@ export function NodeConfigDrawer({
                 className="w-full px-2.5 py-1.5 rounded-lg border text-xs"
                 style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
               >
-                <option value="">Select event...</option>
+                <option value="">None — Empty Trigger (On-Demand / AI)</option>
                 {events.map((ev) => (
                   <option key={ev.eventId} value={ev.eventId}>{ev.category} — {ev.displayName}</option>
                 ))}
               </select>
+              {!String(cfg.eventType || '').trim() && (
+                <p
+                  className="mt-1.5 px-2.5 py-1.5 rounded-lg border text-[11px] leading-relaxed"
+                  style={{
+                    backgroundColor: 'var(--ar-surface-muted)',
+                    borderColor: 'var(--ar-border)',
+                    color: 'var(--ar-text-secondary)',
+                  }}
+                >
+                  Empty trigger enabled — you can save and publish this workflow without an event. It will only run when triggered manually, as a Sub-Workflow, or by AI on demand.
+                </p>
+              )}
             </div>
-            <ConditionGroupBuilder
-              label="Trigger Filter Conditions"
-              group={(cfg.conditionGroup as TriggerConditionGroup) || createEmptyConditionGroup()}
-              fields={conditionFields}
-              tags={tags.map((t) => t.name)}
-              onChange={(conditionGroup) => setCfg({ conditionGroup })}
-            />
+            {String(cfg.eventType || '').trim() ? (
+              <ConditionGroupBuilder
+                label="Trigger Filter Conditions"
+                group={(cfg.conditionGroup as TriggerConditionGroup) || createEmptyConditionGroup()}
+                fields={conditionFields}
+                tags={tags.map((t) => t.name)}
+                onChange={(conditionGroup) => setCfg({ conditionGroup })}
+              />
+            ) : null}
           </div>
         )}
 

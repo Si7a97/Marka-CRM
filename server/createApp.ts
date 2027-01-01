@@ -8834,6 +8834,9 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
         });
       }
     }
+    const explicitEmptyTrigger = body.triggerType === '';
+    const resolvedTriggerType =
+      body.triggerType !== undefined ? String(body.triggerType).trim() : 'Private Message Received';
     const wf: Workflow = {
       id: `wf_${Date.now()}`,
       tenantId,
@@ -8841,7 +8844,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       description: body.description?.trim() || 'Automated multi-step workflow.',
       status: desiredStatus,
       version: 1,
-      triggerType: body.triggerType || 'Private Message Received',
+      triggerType: resolvedTriggerType,
       folderId: requestedFolderId,
       settings: { ...DEFAULT_WORKFLOW_SETTINGS, ...(body.settings || {}) },
       nodes:
@@ -8851,15 +8854,17 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
               {
                 id: `wn_${Date.now()}_1`,
                 kind: 'trigger',
-                label: body.triggerType || 'Private Message Received',
-                subtitle: 'Starts immediately when event arrives',
+                label: explicitEmptyTrigger ? 'On-Demand / AI Trigger' : resolvedTriggerType || 'On-Demand / AI Trigger',
+                subtitle: explicitEmptyTrigger
+                  ? 'Empty trigger · runs on demand'
+                  : 'Starts immediately when event arrives',
                 enabled: true,
                 timeoutSeconds: 10,
                 retries: 0,
                 retryDelaySeconds: 5,
                 onError: 'fail',
                 config: {
-                  eventType: body.triggerType || 'Private Message Received',
+                  eventType: resolvedTriggerType,
                   channel: 'private',
                   debounceSeconds: 0,
                   ignoreFromMe: true,
@@ -9001,7 +9006,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     if (body.status) wf.status = body.status;
     if (body.name?.trim()) wf.name = body.name.trim();
     if (body.description !== undefined) wf.description = body.description;
-    if (body.triggerType) wf.triggerType = body.triggerType;
+    if (body.triggerType !== undefined) wf.triggerType = String(body.triggerType || '').trim();
     if (body.settings && typeof body.settings === 'object') {
       wf.settings = { ...DEFAULT_WORKFLOW_SETTINGS, ...(wf.settings || {}), ...body.settings };
       bumped = true;
@@ -9009,9 +9014,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     if (Array.isArray(body.nodes)) {
       wf.nodes = body.nodes;
       const triggerNode = body.nodes.find((n) => n.kind === 'trigger');
-      if (triggerNode?.config?.eventType) {
-        wf.triggerType = String(triggerNode.config.eventType);
-      }
+      wf.triggerType = triggerNode ? String(triggerNode.config?.eventType || '').trim() : '';
       bumped = true;
     }
     if (bumped) wf.version += 1;

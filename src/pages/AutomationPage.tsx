@@ -843,6 +843,7 @@ export function AutomationPage({
                   onAddActionNode={handleAddActionNode}
                 />
                 <WorkflowCanvas
+                  key={activeWorkflow.id}
                   graph={graph}
                   selectedNodeId={selectedNodeId}
                   traceByNodeId={activeTrace ? traceByNodeId : undefined}

@@ -207,9 +207,7 @@ export function saveWorkflowGraphDraft(
   // Keep linear wf.nodes synced for backward compatibility with existing UI/endpoints
   wf.nodes = graph.nodes.filter((n) => n.kind !== 'end').map((n) => JSON.parse(JSON.stringify(n)));
   const triggerNode = graph.nodes.find((n) => n.kind === 'trigger');
-  if (triggerNode?.config?.eventType) {
-    wf.triggerType = String(triggerNode.config.eventType);
-  }
+  wf.triggerType = triggerNode ? String(triggerNode.config?.eventType || '').trim() : '';
   wf.updatedAt = new Date().toISOString();
   wf.version = (wf.version || 1) + 1;
 

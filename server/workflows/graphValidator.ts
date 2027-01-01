@@ -30,13 +30,13 @@ export function validateWorkflowGraph(
     return { valid: false, issues };
   }
 
-  // 1. Trigger / Start node check
+  // 1. Trigger / Start node check (optional: empty/triggerless workflows are allowed for on-demand / AI execution)
   const triggers = nodes.filter((n) => n.kind === 'trigger');
   if (triggers.length === 0) {
     issues.push({
-      severity: 'error',
-      code: 'missing_start_node',
-      message: 'Workflow must include at least one Trigger / Start node.',
+      severity: 'warning',
+      code: 'no_trigger_node',
+      message: 'No Trigger node configured. This workflow will only run when invoked manually, as a Sub-Workflow, or by AI on demand.',
     });
   }
 
@@ -66,15 +66,24 @@ export function validateWorkflowGraph(
     }
   }
 
-  // 3. Reachability from triggers
+  // 3. Reachability from triggers (or zero in-degree entry nodes when triggerless)
+  const incomingCount = new Map<string, number>();
+  for (const node of nodes) incomingCount.set(node.id, 0);
   const reachable = new Set<string>();
   const adjacency = new Map<string, string[]>();
   for (const edge of edges) {
     const list = adjacency.get(edge.sourceNodeId) || [];
     list.push(edge.targetNodeId);
     adjacency.set(edge.sourceNodeId, list);
+    if (incomingCount.has(edge.targetNodeId)) {
+      incomingCount.set(edge.targetNodeId, (incomingCount.get(edge.targetNodeId) || 0) + 1);
+    }
   }
-  const stack = triggers.map((t) => t.id);
+  const entryNodes =
+    triggers.length > 0
+      ? triggers
+      : nodes.filter((n) => n.kind !== 'end' && (incomingCount.get(n.id) || 0) === 0);
+  const stack = entryNodes.map((t) => t.id);
   while (stack.length > 0) {
     const cur = stack.pop()!;
     if (reachable.has(cur)) continue;
@@ -89,7 +98,10 @@ export function validateWorkflowGraph(
         severity: 'warning',
         code: 'unreachable_node',
         nodeId: node.id,
-        message: `Node "${node.label}" is not reachable from any Trigger node.`,
+        message:
+          triggers.length > 0
+            ? `Node "${node.label}" is not reachable from any Trigger node.`
+            : `Node "${node.label}" is not reachable from the start of the workflow.`,
       });
     }
   }
@@ -120,19 +132,22 @@ export function validateWorkflowGraph(
     }
     inStack.delete(id);
   };
-  for (const trig of triggers) dfsCycle(trig.id, false);
+  for (const entry of entryNodes) dfsCycle(entry.id, false);
+  for (const node of nodes) {
+    if (!visited.has(node.id)) dfsCycle(node.id, false);
+  }
 
   // 5. Per-node validation
   for (const node of nodes) {
     const cfg = node.config || {};
     const outEdges = edges.filter((e) => e.sourceNodeId === node.id);
 
-    if (node.kind === 'trigger' && !cfg.eventType) {
+    if (node.kind === 'trigger' && !String(cfg.eventType || '').trim()) {
       issues.push({
-        severity: 'error',
-        code: 'missing_trigger_event',
+        severity: 'warning',
+        code: 'empty_trigger_event',
         nodeId: node.id,
-        message: `Trigger "${node.label}" must specify an event type.`,
+        message: `Trigger "${node.label}" has no event selected. This workflow will only run on demand (manual, Sub-Workflow, or AI).`,
       });
     }
 

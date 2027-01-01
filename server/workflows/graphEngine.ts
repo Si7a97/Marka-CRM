@@ -359,9 +359,12 @@ export async function startWorkflowGraphExecution(params: {
   // Version pinning: live executions pin to publishedVersion; testMode runs current draft
   const pinnedVersion = testMode ? workflow.version : (workflow.publishedVersion || workflow.version);
   const graph = testMode ? getWorkflowGraph(workflow) : resolveExecutionGraph(workflow, pinnedVersion);
+  const incomingTargets = new Set(graph.edges.map((e) => e.targetNodeId));
   const startNode =
     (params.startNodeId ? graph.nodes.find((n) => n.id === params.startNodeId) : undefined) ||
     graph.nodes.find((n) => n.kind === 'trigger' && n.enabled !== false) ||
+    graph.nodes.find((n) => n.kind !== 'end' && !incomingTargets.has(n.id)) ||
+    graph.nodes.find((n) => n.kind !== 'end') ||
     graph.nodes[0];
 
   const execId = createExecutionId();
@@ -1742,17 +1745,24 @@ export function explainWorkflowGraph(wf: Workflow): WorkflowExplainReport {
       };
     });
 
-  const triggerSummaries = triggers.map((t) => ({
-    id: t.id,
-    eventType: String(t.config?.eventType || wf.triggerType || 'unknown'),
-    label: t.label,
-    summary: t.config?.specificTag
-      ? `Event ${t.config.eventType} (tag: ${t.config.specificTag})`
-      : String(t.config?.eventType || wf.triggerType || t.label),
-  }));
+  const triggerSummaries = triggers.map((t) => {
+    const ev = String(t.config?.eventType || '').trim();
+    return {
+      id: t.id,
+      eventType: ev || 'on_demand',
+      label: t.label,
+      summary: ev
+        ? t.config?.specificTag
+          ? `Event ${ev} (tag: ${t.config.specificTag})`
+          : ev
+        : 'On-Demand / AI only (no automatic event)',
+    };
+  });
 
   if (triggers.length === 0) {
-    warnings.push('No active trigger node configured.');
+    warnings.push('No automatic trigger node configured — runs only when invoked manually, as a sub-workflow, or by AI on demand.');
+  } else if (triggers.every((t) => !String(t.config?.eventType || '').trim())) {
+    warnings.push('Trigger event is empty — runs only when invoked manually, as a sub-workflow, or by AI on demand.');
   }
 
   const safeguards: string[] = [
@@ -1766,7 +1776,7 @@ export function explainWorkflowGraph(wf: Workflow): WorkflowExplainReport {
   const summaryText = `Workflow "${wf.name}" (v${wf.publishedVersion || wf.version}, ${wf.status}) starts when ${
     triggerSummaries.length > 0
       ? triggerSummaries.map((t) => t.summary).join(enrollmentMode === 'AND' ? ' AND ' : ' OR ')
-      : 'triggered'
+      : 'invoked on demand (manual / Sub-Workflow / AI)'
   }, then runs ${steps.length} step(s)${integrations.size > 0 ? ` using ${Array.from(integrations).join(', ')}` : ''}.`;
 
   return {

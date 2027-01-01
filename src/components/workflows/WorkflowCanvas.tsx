@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Clock,
@@ -43,6 +43,10 @@ interface WorkflowCanvasProps {
 
 const NODE_WIDTH = 240;
 const NODE_HEIGHT = 82;
+const MIN_ZOOM = 0.2;
+const MAX_ZOOM = 2.5;
+const DEFAULT_PAN = { x: 40, y: 20 };
+const DEFAULT_ZOOM = 0.92;
 
 export function getSourcePortsForNode(node: WorkflowNode): Array<{ handle: string; label: string }> {
   const cfg = node.config || {};
@@ -242,54 +246,176 @@ export function WorkflowCanvas({
   onViewportChange,
 }: WorkflowCanvasProps) {
   const containerRef = useRef<HTMLDivElement>(null);
-  const [pan, setPan] = useState(graph.viewport ? { x: graph.viewport.x, y: graph.viewport.y } : { x: 40, y: 20 });
-  const [zoom, setZoom] = useState(graph.viewport?.zoom || 0.92);
+  const [pan, setPan] = useState(
+    graph.viewport ? { x: graph.viewport.x, y: graph.viewport.y } : DEFAULT_PAN
+  );
+  const [zoom, setZoom] = useState(graph.viewport?.zoom || DEFAULT_ZOOM);
   const [draggingNodeId, setDraggingNodeId] = useState<string | null>(null);
-  const [dragOffset, setDragOffset] = useState({ x: 0, y: 0 });
   const [isPanning, setIsPanning] = useState(false);
-  const [panStart, setPanStart] = useState({ x: 0, y: 0 });
   const [connectingFrom, setConnectingFrom] = useState<{ nodeId: string; handle: string; label?: string } | null>(null);
+  void draggingNodeId;
+
+  const panRef = useRef(pan);
+  const zoomRef = useRef(zoom);
+  const panStartRef = useRef({ x: 0, y: 0 });
+  const draggingNodeRef = useRef<{ id: string; offsetX: number; offsetY: number } | null>(null);
+  const isPanningRef = useRef(false);
+
+  useEffect(() => {
+    panRef.current = pan;
+  }, [pan]);
+
+  useEffect(() => {
+    zoomRef.current = zoom;
+  }, [zoom]);
+
+  const clampZoom = (z: number) => Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Number(z.toFixed(3))));
+
+  const applyZoomAtClientPoint = useCallback(
+    (nextZoomRaw: number, clientX: number, clientY: number) => {
+      const el = containerRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const prevZoom = zoomRef.current;
+      const nextZoom = clampZoom(nextZoomRaw);
+      if (nextZoom === prevZoom) return;
+      const pointerX = clientX - rect.left;
+      const pointerY = clientY - rect.top;
+      const worldX = (pointerX - panRef.current.x) / prevZoom;
+      const worldY = (pointerY - panRef.current.y) / prevZoom;
+      const nextPan = {
+        x: pointerX - worldX * nextZoom,
+        y: pointerY - worldY * nextZoom,
+      };
+      zoomRef.current = nextZoom;
+      panRef.current = nextPan;
+      setZoom(nextZoom);
+      setPan(nextPan);
+      onViewportChange?.({ x: nextPan.x, y: nextPan.y, zoom: nextZoom });
+    },
+    [onViewportChange]
+  );
 
   const updateZoom = useCallback(
     (nextZoom: number) => {
-      const clamped = Math.min(1.6, Math.max(0.35, Number(nextZoom.toFixed(2))));
-      setZoom(clamped);
-      onViewportChange?.({ x: pan.x, y: pan.y, zoom: clamped });
+      const el = containerRef.current;
+      if (!el) {
+        const clamped = clampZoom(nextZoom);
+        setZoom(clamped);
+        onViewportChange?.({ x: panRef.current.x, y: panRef.current.y, zoom: clamped });
+        return;
+      }
+      const rect = el.getBoundingClientRect();
+      applyZoomAtClientPoint(nextZoom, rect.left + rect.width / 2, rect.top + rect.height / 2);
     },
-    [pan, onViewportChange]
+    [applyZoomAtClientPoint, onViewportChange]
   );
 
+  // Smooth mouse-wheel & trackpad pinch zoom centered on cursor
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      // Normalize trackpad pinch (ctrlKey) and normal wheel delta
+      const sensitivity = e.ctrlKey || e.metaKey ? 0.01 : 0.0018;
+      const factor = Math.exp(-e.deltaY * sensitivity);
+      applyZoomAtClientPoint(zoomRef.current * factor, e.clientX, e.clientY);
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [applyZoomAtClientPoint]);
+
+  // Global mouse move / up tracking so panning & node dragging never stall outside the container
+  useEffect(() => {
+    const onWindowMouseMove = (e: MouseEvent) => {
+      if (isPanningRef.current) {
+        const nextPan = {
+          x: e.clientX - panStartRef.current.x,
+          y: e.clientY - panStartRef.current.y,
+        };
+        panRef.current = nextPan;
+        setPan(nextPan);
+        return;
+      }
+      if (draggingNodeRef.current && containerRef.current) {
+        const rect = containerRef.current.getBoundingClientRect();
+        const curZoom = zoomRef.current;
+        const curPan = panRef.current;
+        const x = Math.round((e.clientX - rect.left - curPan.x) / curZoom - draggingNodeRef.current.offsetX);
+        const y = Math.round((e.clientY - rect.top - curPan.y) / curZoom - draggingNodeRef.current.offsetY);
+        onMoveNode(draggingNodeRef.current.id, { x, y });
+      }
+    };
+    const onWindowMouseUp = () => {
+      if (isPanningRef.current) {
+        isPanningRef.current = false;
+        setIsPanning(false);
+        onViewportChange?.({ x: panRef.current.x, y: panRef.current.y, zoom: zoomRef.current });
+      }
+      if (draggingNodeRef.current) {
+        draggingNodeRef.current = null;
+        setDraggingNodeId(null);
+      }
+    };
+    window.addEventListener('mousemove', onWindowMouseMove);
+    window.addEventListener('mouseup', onWindowMouseUp);
+    return () => {
+      window.removeEventListener('mousemove', onWindowMouseMove);
+      window.removeEventListener('mouseup', onWindowMouseUp);
+    };
+  }, [onMoveNode, onViewportChange]);
+
   const handleFitView = () => {
-    setPan({ x: 40, y: 20 });
-    setZoom(0.92);
-    onViewportChange?.({ x: 40, y: 20, zoom: 0.92 });
+    const el = containerRef.current;
+    if (!el || graph.nodes.length === 0) {
+      setPan(DEFAULT_PAN);
+      setZoom(DEFAULT_ZOOM);
+      onViewportChange?.({ ...DEFAULT_PAN, zoom: DEFAULT_ZOOM });
+      return;
+    }
+    const rect = el.getBoundingClientRect();
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const n of graph.nodes) {
+      const p = n.position || { x: 240, y: 80 };
+      minX = Math.min(minX, p.x);
+      minY = Math.min(minY, p.y);
+      maxX = Math.max(maxX, p.x + NODE_WIDTH);
+      maxY = Math.max(maxY, p.y + NODE_HEIGHT + 36);
+    }
+    const padding = 64;
+    const contentW = Math.max(240, maxX - minX);
+    const contentH = Math.max(160, maxY - minY);
+    const fitZoom = clampZoom(
+      Math.min(
+        (rect.width - padding * 2) / contentW,
+        (rect.height - padding * 2) / contentH,
+        1.05
+      )
+    );
+    const nextPan = {
+      x: Math.round((rect.width - contentW * fitZoom) / 2 - minX * fitZoom),
+      y: Math.round((rect.height - contentH * fitZoom) / 2 - minY * fitZoom),
+    };
+    panRef.current = nextPan;
+    zoomRef.current = fitZoom;
+    setPan(nextPan);
+    setZoom(fitZoom);
+    onViewportChange?.({ ...nextPan, zoom: fitZoom });
   };
 
   const handleMouseDownCanvas = (e: React.MouseEvent) => {
-    if (e.target !== e.currentTarget) return;
+    // Allow left-click on empty canvas OR middle-click anywhere to pan freely
+    if (e.button !== 0 && e.button !== 1) return;
+    if (e.button === 1) e.preventDefault();
     onSelectNode(null);
     setConnectingFrom(null);
+    isPanningRef.current = true;
+    panStartRef.current = { x: e.clientX - panRef.current.x, y: e.clientY - panRef.current.y };
     setIsPanning(true);
-    setPanStart({ x: e.clientX - pan.x, y: e.clientY - pan.y });
-  };
-
-  const handleMouseMove = (e: React.MouseEvent) => {
-    if (isPanning) {
-      const next = { x: e.clientX - panStart.x, y: e.clientY - panStart.y };
-      setPan(next);
-      return;
-    }
-    if (draggingNodeId && containerRef.current) {
-      const rect = containerRef.current.getBoundingClientRect();
-      const x = Math.round((e.clientX - rect.left - pan.x) / zoom - dragOffset.x);
-      const y = Math.round((e.clientY - rect.top - pan.y) / zoom - dragOffset.y);
-      onMoveNode(draggingNodeId, { x: Math.max(0, x), y: Math.max(0, y) });
-    }
-  };
-
-  const handleMouseUp = () => {
-    setIsPanning(false);
-    setDraggingNodeId(null);
   };
 
   const nodeMap = new Map(graph.nodes.map((n) => [n.id, n]));
@@ -317,9 +443,6 @@ export function WorkflowCanvas({
     <div
       ref={containerRef}
       onMouseDown={handleMouseDownCanvas}
-      onMouseMove={handleMouseMove}
-      onMouseUp={handleMouseUp}
-      onMouseLeave={handleMouseUp}
       className="relative w-full h-full min-h-[540px] overflow-hidden rounded-xl border select-none"
       style={{
         backgroundColor: 'var(--ar-bg)',
@@ -332,24 +455,31 @@ export function WorkflowCanvas({
     >
       {/* Top toolbar */}
       <div
+        onMouseDown={(e) => e.stopPropagation()}
         className="absolute top-3 start-3 z-20 flex items-center gap-1 p-1 rounded-lg border"
         style={{ backgroundColor: 'var(--ar-surface)', borderColor: 'var(--ar-border)' }}
       >
         <button
           type="button"
-          onClick={() => updateZoom(zoom + 0.12)}
+          onClick={() => updateZoom(zoom * 1.18)}
           className="p-1.5 rounded hover:opacity-80 cursor-pointer"
           style={{ color: 'var(--ar-text)' }}
           title="Zoom In"
         >
           <ZoomIn className="w-3.5 h-3.5" />
         </button>
-        <span className="text-[11px] font-mono px-1.5 tabular-nums" style={{ color: 'var(--ar-text-muted)' }}>
-          {Math.round(zoom * 100)}%
-        </span>
         <button
           type="button"
-          onClick={() => updateZoom(zoom - 0.12)}
+          onClick={() => updateZoom(1)}
+          className="text-[11px] font-mono px-1.5 tabular-nums hover:opacity-80 cursor-pointer"
+          style={{ color: 'var(--ar-text-muted)' }}
+          title="Reset zoom to 100%"
+        >
+          {Math.round(zoom * 100)}%
+        </button>
+        <button
+          type="button"
+          onClick={() => updateZoom(zoom / 1.18)}
           className="p-1.5 rounded hover:opacity-80 cursor-pointer"
           style={{ color: 'var(--ar-text)' }}
           title="Zoom Out"
@@ -369,6 +499,7 @@ export function WorkflowCanvas({
 
       {connectingFrom && (
         <div
+          onMouseDown={(e) => e.stopPropagation()}
           className="absolute top-3 left-1/2 -translate-x-1/2 z-20 px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-2"
           style={{ backgroundColor: 'var(--ar-primary)', color: 'var(--ar-primary-foreground)', borderColor: 'var(--ar-primary)' }}
         >
@@ -379,17 +510,22 @@ export function WorkflowCanvas({
         </div>
       )}
 
-      {/* Transformed Graph Plane */}
+      {/* Transformed Graph Plane (pointer-events-none so dragging any empty space pans smoothly) */}
       <div
-        className="absolute top-0 left-0 origin-top-left"
+        className="absolute top-0 left-0 origin-top-left pointer-events-none"
         style={{
           transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
-          width: 3200,
-          height: 3200,
+          width: 0,
+          height: 0,
         }}
       >
         {/* SVG Edges Layer */}
-        <svg className="absolute inset-0 w-full h-full pointer-events-none" style={{ overflow: 'visible' }}>
+        <svg
+          width={1}
+          height={1}
+          className="absolute top-0 left-0 pointer-events-none"
+          style={{ overflow: 'visible' }}
+        >
           <defs>
             <marker id="wf-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
               <path d="M 0 0 L 10 5 L 0 10 z" fill="#76728A" />
@@ -458,6 +594,16 @@ export function WorkflowCanvas({
             <div
               key={node.id}
               onMouseDown={(e) => {
+                // Middle-click pans freely even when starting over a node
+                if (e.button === 1) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  isPanningRef.current = true;
+                  panStartRef.current = { x: e.clientX - panRef.current.x, y: e.clientY - panRef.current.y };
+                  setIsPanning(true);
+                  return;
+                }
+                if (e.button !== 0) return;
                 e.stopPropagation();
                 if (connectingFrom) {
                   if (connectingFrom.nodeId !== node.id) {
@@ -469,14 +615,13 @@ export function WorkflowCanvas({
                 onSelectNode(node.id);
                 if (containerRef.current) {
                   const rect = containerRef.current.getBoundingClientRect();
+                  const offsetX = (e.clientX - rect.left - panRef.current.x) / zoomRef.current - pos.x;
+                  const offsetY = (e.clientY - rect.top - panRef.current.y) / zoomRef.current - pos.y;
+                  draggingNodeRef.current = { id: node.id, offsetX, offsetY };
                   setDraggingNodeId(node.id);
-                  setDragOffset({
-                    x: (e.clientX - rect.left - pan.x) / zoom - pos.x,
-                    y: (e.clientY - rect.top - pan.y) / zoom - pos.y,
-                  });
                 }
               }}
-              className="absolute rounded-xl border p-2.5 flex flex-col justify-between transition-shadow"
+              className="pointer-events-auto absolute rounded-xl border p-2.5 flex flex-col justify-between transition-shadow"
               style={{
                 left: pos.x,
                 top: pos.y,
@@ -507,42 +652,42 @@ export function WorkflowCanvas({
                     </div>
                   </div>
                 </div>
-                {node.kind !== 'trigger' && (
-                  <div className="flex items-center gap-0.5 shrink-0">
-                    {onDuplicateNode && (
-                      <button
-                        type="button"
-                        onMouseDown={(e) => e.stopPropagation()}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onDuplicateNode(node.id);
-                        }}
-                        className="p-1 rounded hover:opacity-80 cursor-pointer"
-                        style={{ color: 'var(--ar-text-muted)' }}
-                        title="Duplicate node"
-                      >
-                        <Copy className="w-3 h-3" />
-                      </button>
-                    )}
+                <div className="flex items-center gap-0.5 shrink-0">
+                  {node.kind !== 'trigger' && onDuplicateNode && (
                     <button
                       type="button"
                       onMouseDown={(e) => e.stopPropagation()}
                       onClick={(e) => {
                         e.stopPropagation();
-                        onDeleteNode(node.id);
+                        onDuplicateNode(node.id);
                       }}
                       className="p-1 rounded hover:opacity-80 cursor-pointer"
                       style={{ color: 'var(--ar-text-muted)' }}
-                      title="Delete node"
+                      title="Duplicate node"
                     >
-                      <Trash2 className="w-3 h-3" />
+                      <Copy className="w-3 h-3" />
                     </button>
-                  </div>
-                )}
+                  )}
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onDeleteNode(node.id);
+                    }}
+                    className="p-1 rounded hover:opacity-80 cursor-pointer"
+                    style={{ color: 'var(--ar-text-muted)' }}
+                    title={node.kind === 'trigger' ? 'Remove trigger node' : 'Delete node'}
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                </div>
               </div>
 
               <div className="text-[10px] truncate mt-1" style={{ color: 'var(--ar-text-muted)' }}>
-                {node.actionId || node.subtitle || 'Click to configure'}
+                {node.kind === 'trigger'
+                  ? String(node.config?.eventType || '').trim() || 'Empty trigger · On-Demand / AI'
+                  : node.actionId || node.subtitle || 'Click to configure'}
               </div>
 
               {/* Outgoing connect ports */}
@@ -578,29 +723,47 @@ export function WorkflowCanvas({
         })}
       </div>
 
-      {/* Minimap */}
+      {/* Minimap (normalizes dynamically to support infinite pan / negative coordinates) */}
       <div
-        className="absolute bottom-3 end-3 z-20 w-[132px] h-[92px] rounded-lg border overflow-hidden p-1 pointer-events-none"
+        className="absolute bottom-3 end-3 z-20 w-[132px] h-[92px] rounded-lg border overflow-hidden p-1.5 pointer-events-none"
         style={{ backgroundColor: 'var(--ar-surface)', borderColor: 'var(--ar-border)', opacity: 0.9 }}
       >
         <div className="relative w-full h-full">
-          {graph.nodes.map((n) => {
-            const p = n.position || { x: 200, y: 60 };
-            const visual = getNodeVisual(n.kind);
-            return (
-              <div
-                key={n.id}
-                className="absolute rounded-sm"
-                style={{
-                  left: Math.min(115, Math.max(0, (p.x / 1600) * 120)),
-                  top: Math.min(78, Math.max(0, (p.y / 1400) * 80)),
-                  width: 12,
-                  height: 6,
-                  backgroundColor: visual.color,
-                }}
-              />
-            );
-          })}
+          {(() => {
+            if (graph.nodes.length === 0) return null;
+            let minX = Infinity;
+            let minY = Infinity;
+            let maxX = -Infinity;
+            let maxY = -Infinity;
+            for (const n of graph.nodes) {
+              const p = n.position || { x: 200, y: 60 };
+              minX = Math.min(minX, p.x);
+              minY = Math.min(minY, p.y);
+              maxX = Math.max(maxX, p.x + NODE_WIDTH);
+              maxY = Math.max(maxY, p.y + NODE_HEIGHT);
+            }
+            const spanX = Math.max(600, maxX - minX);
+            const spanY = Math.max(400, maxY - minY);
+            return graph.nodes.map((n) => {
+              const p = n.position || { x: 200, y: 60 };
+              const visual = getNodeVisual(n.kind);
+              const left = ((p.x - minX) / spanX) * 106;
+              const top = ((p.y - minY) / spanY) * 70;
+              return (
+                <div
+                  key={n.id}
+                  className="absolute rounded-sm"
+                  style={{
+                    left: Math.min(108, Math.max(0, left)),
+                    top: Math.min(72, Math.max(0, top)),
+                    width: 12,
+                    height: 6,
+                    backgroundColor: visual.color,
+                  }}
+                />
+              );
+            });
+          })()}
         </div>
       </div>
     </div>
