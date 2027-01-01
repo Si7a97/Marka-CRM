@@ -954,7 +954,7 @@ describe('AI Engine v2 — Working Model Verification & 1-5 Cost Tiers', () => {
     });
     assert.equal(seenAsyncTimeout, 45_000);
 
-    // Ensure executeChatCompletion does NOT double-retry when fetch aborts on a >= 15_000ms timeout
+    // Ensure executeChatCompletion retries up to 4 times with progressive escalating timeouts (fastest -> slowest)
     let attempts = 0;
     globalThis.fetch = (async () => {
       attempts += 1;
@@ -967,11 +967,15 @@ describe('AI Engine v2 — Working Model Verification & 1-5 Cost Tiers', () => {
       () =>
         executeChatCompletion(
           { adapterType: 'openai_compatible', apiKey: 'sk-timeout-test' },
-          { model: 'gpt-4o-mini', messages: [{ role: 'user', content: 'hi' }], timeoutMs: 25_000 }
+          {
+            model: 'gpt-4o-mini',
+            messages: [{ role: 'user', content: 'hi' }],
+            attemptTimeoutsMs: [5_000, 10_000, 18_000, 25_000],
+          }
         ),
-      (err: any) => err.category === 'timeout' && String(err.message).includes('25000ms')
+      (err: any) => err.category === 'timeout' && String(err.message).includes('4 progressive attempt(s)')
     );
-    assert.equal(attempts, 1, 'multi-second timeout should not double-retry');
+    assert.equal(attempts, 4, 'timeout should retry up to 4 progressive attempts');
   });
 
   it('omits temperature, top_p, and top_k for Claude Haiku 5.5 while preserving temperature on other models', async () => {

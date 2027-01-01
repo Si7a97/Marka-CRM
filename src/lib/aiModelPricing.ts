@@ -263,14 +263,15 @@ export function getCostTierLabel(tier: CostTier, isAr: boolean): string {
 
 /**
  * Returns false for models whose provider API strictly rejects custom sampling parameters
- * (`temperature`, `top_p`, `top_k`), even when set to 1.0 or null — notably Claude Haiku 5.5.
+ * (`temperature`, `top_p`, `top_k`) — notably Claude Haiku 5.5 and Gemini 4 / Helium / Hydrogen.
  */
 export function supportsCustomSamplingParameters(modelId?: string): boolean {
   const normalized = String(modelId || '').trim().toLowerCase();
   if (!normalized) return true;
   if (
     /(?:^|[/.])claude-haiku-5[.-]5(?:$|[-:@])/.test(normalized) ||
-    /(?:^|[/.])claude-5[.-]5-haiku(?:$|[-:@])/.test(normalized)
+    /(?:^|[/.])claude-5[.-]5-haiku(?:$|[-:@])/.test(normalized) ||
+    /(?:^|[/.])gemini-(?:helium|hydrogen|4(?:[.-]|$))/.test(normalized)
   ) {
     return false;
   }

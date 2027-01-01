@@ -35,6 +35,8 @@ import {
   recordGroupLiveReplyLog,
 } from './groupLiveReply.ts';
 import {
+  DEFAULT_PROGRESSIVE_ATTEMPT_TIMEOUTS_MS,
+  INTERACTIVE_PROGRESSIVE_ATTEMPT_TIMEOUTS_MS,
   executeChatCompletion,
   type ChatMessageInput,
   type NormalizedAIError,
@@ -77,6 +79,8 @@ export interface RunConversationAIParams {
   quotedTarget?: GroupReplyQuoteTarget;
   maxGroupContextMessages?: number;
   bypassPolicyCheck?: boolean;
+  /** Optional abort signal propagated from outer queue/request timeout guards. */
+  signal?: AbortSignal;
   // Injectable completion runner for unit tests
   completionOverride?: typeof executeChatCompletion;
 }
@@ -226,15 +230,17 @@ function buildConversationMessages(
   latestUserMessage: string
 ): ChatMessageInput[] {
   const out: ChatMessageInput[] = [{ role: 'system', content: systemPrompt }];
-  const recent = history.slice(-14);
+  // Keep recent history lean (12 turns, max 1200 chars each) for lower token latency
+  const recent = history.slice(-12);
   for (const m of recent) {
-    if (!m.content?.trim()) continue;
+    const trimmed = m.content?.trim();
+    if (!trimmed) continue;
     out.push({
       role: m.senderType === 'contact' ? 'user' : 'assistant',
-      content: m.content.trim(),
+      content: trimmed.length > 1200 ? `${trimmed.slice(0, 1200)}…` : trimmed,
     });
   }
-  // Append override if not already the last message
+  // Append override if not already the last message (preserved in full)
   const trimmedLatest = latestUserMessage.trim();
   const lastOut = out[out.length - 1];
   if (trimmedLatest && (!lastOut || lastOut.role !== 'user' || lastOut.content !== trimmedLatest)) {
@@ -600,7 +606,14 @@ export async function runConversationAIPipeline(
 
   const rawEffectiveTimeout = 45_000;
   const effectiveTimeoutMs = params.dispatchReply ? Math.min(90_000, rawEffectiveTimeout) : 52_000;
-  const allowToolsOnMessage = tools.length > 0 && !isCasualMessage(latestMessage);
+  const progressiveAttemptTimeouts = Array.from(
+    params.dispatchReply
+      ? DEFAULT_PROGRESSIVE_ATTEMPT_TIMEOUTS_MS
+      : INTERACTIVE_PROGRESSIVE_ATTEMPT_TIMEOUTS_MS
+  );
+  const casualTurn = isCasualMessage(latestMessage);
+  const allowToolsOnMessage = tools.length > 0 && !casualTurn;
+  const fastMode = casualTurn || (!kbResult.contextText && !allowToolsOnMessage);
 
   const callModelWithExplicitFallback = async (msgs: ChatMessageInput[], withTools: boolean) => {
     // Use the selected AI model/provider's native defaults instead of overriding
@@ -612,11 +625,17 @@ export async function runConversationAIPipeline(
       temperature?: number;
       maxOutputTokens?: number;
       timeoutMs: number;
+      attemptTimeoutsMs: number[];
+      fastMode: boolean;
+      signal?: AbortSignal;
     } = {
       model: activeModel,
       messages: msgs,
       tools: withTools && allowToolsOnMessage ? tools : undefined,
       timeoutMs: effectiveTimeoutMs,
+      attemptTimeoutsMs: progressiveAttemptTimeouts,
+      fastMode,
+      signal: params.signal,
     };
 
     if (!resolvedPrimary) {

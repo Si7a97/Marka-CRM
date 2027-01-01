@@ -27,7 +27,7 @@ import { isAgentEligibleForChannel } from './conversationEngine.ts';
 const META_AUTO_REPLY_QUEUE = 'autorebh_ai_autoreply_queue_v1';
 const MAX_STORED_JOBS = 1500;
 const MAX_IDEMPOTENCY_KEYS = 5000;
-const DEFAULT_LEASE_MS = 90_000;
+const DEFAULT_LEASE_MS = 135_000;
 const DEFAULT_MAX_ATTEMPTS = 3;
 
 const instanceId = `aiw_${crypto.randomBytes(6).toString('hex')}`;
@@ -379,6 +379,7 @@ export interface ProcessAIAutoReplyRunnerDeps {
     skipped?: boolean;
     skipReason?: string;
     error?: string;
+    retryable?: boolean;
   }>;
 }
 
@@ -563,7 +564,8 @@ export async function processDueAIAutoReplyJobs(
         } else if (result.error) {
           job.lastError = result.error;
           recordTenantAIError(job.tenantId, result.error, endIso);
-          if (job.attempts < job.maxAttempts) {
+          const shouldRetryJob = result.retryable !== false && job.attempts < job.maxAttempts;
+          if (shouldRetryJob) {
             job.status = 'pending';
             job.nextRunAt = new Date(
               Date.now() + Math.min(30_000, 1_500 * Math.pow(2, job.attempts - 1))

@@ -678,6 +678,9 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
               aiRes.log.status === 'failed'
                 ? aiRes.log.errorMessage || 'AI generation failed.'
                 : undefined,
+            // executeChatCompletion already completed up to 4 progressive retry attempts;
+            // avoid re-running the entire AI pipeline 3x in the outer queue.
+            retryable: false,
           };
         },
       },
@@ -764,7 +767,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
         auditLogger,
         outgoingDispatcher,
         isTenantConnected: (tid) => wa.isLiveSocketConnected(tid),
-        executeJob: async ({ job, agent, conversation, config, quotedTarget }) => {
+        executeJob: async ({ job, agent, conversation, config, quotedTarget, signal }) => {
           const sess = store.sessions.find((s) => s.tenantId === job.tenantId);
           const aiRes = await runConversationAIPipeline({
             store,
@@ -796,6 +799,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
             quotedTarget,
             maxGroupContextMessages: config.maxGroupContextMessages,
             bypassPolicyCheck: true,
+            signal,
             saveStore: storeSaver,
             auditLogger,
             outgoingDispatcher,
@@ -815,6 +819,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
             skipped: aiRes.skipped,
             skipReason: aiRes.skipReason,
             error: aiRes.log.status === 'failed' ? aiRes.log.errorMessage || 'AI generation failed.' : undefined,
+            retryable: false,
             totalDurationMs: aiRes.log.totalDurationMs,
           };
         },
@@ -2218,7 +2223,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
                     auditLogger,
                     outgoingDispatcher,
                     isTenantConnected: (tid) => wa.isLiveSocketConnected(tid),
-                    executeJob: async ({ job, agent, conversation, config, quotedTarget }) => {
+                    executeJob: async ({ job, agent, conversation, config, quotedTarget, signal }) => {
                       const aiRes = await runConversationAIPipeline({
                         store,
                         tenantId: job.tenantId,
@@ -2249,6 +2254,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
                         quotedTarget,
                         maxGroupContextMessages: config.maxGroupContextMessages,
                         bypassPolicyCheck: true,
+                        signal,
                         saveStore: storeSaver,
                         auditLogger,
                         outgoingDispatcher,
@@ -2268,6 +2274,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
                         skipped: aiRes.skipped,
                         skipReason: aiRes.skipReason,
                         error: aiRes.log.status === 'failed' ? aiRes.log.errorMessage || 'AI generation failed.' : undefined,
+                        retryable: false,
                         totalDurationMs: aiRes.log.totalDurationMs,
                       };
                     },

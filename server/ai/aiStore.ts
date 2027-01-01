@@ -571,7 +571,7 @@ export const DEFAULT_LIVE_REPLY_CONFIG = {
   minDelayBetweenResponsesMs: 1500,
   maxConcurrentPerGroup: 1,
   maxGroupContextMessages: 24,
-  maxProcessingDurationMs: 30_000,
+  maxProcessingDurationMs: 105_000,
   cooldownSeconds: 0,
   quoteOriginalMessage: true,
 };

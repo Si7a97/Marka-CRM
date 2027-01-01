@@ -12,10 +12,59 @@ function getAIClient(): GoogleGenAI {
   if (!clientInstance) {
     clientInstance = new GoogleGenAI({
       apiKey: process.env.GEMINI_API_KEY,
-      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+      httpOptions: {
+        headers: { 'User-Agent': 'aistudio-build' },
+        retryOptions: { attempts: 1 },
+      },
     });
   }
   return clientInstance;
+}
+
+const GEMINI_HELPER_PROGRESSIVE_TIMEOUTS_MS = [7_000, 12_000, 18_000, 25_000] as const;
+
+async function createInteractionWithProgressiveRetry(
+  ai: GoogleGenAI,
+  payload: Record<string, any>
+): Promise<any> {
+  let lastErr: unknown;
+  for (let i = 0; i < GEMINI_HELPER_PROGRESSIVE_TIMEOUTS_MS.length; i++) {
+    const timeoutMs = GEMINI_HELPER_PROGRESSIVE_TIMEOUTS_MS[i];
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    try {
+      return await ai.interactions.create(
+        payload as any,
+        {
+          timeout_ms: timeoutMs,
+          retries: { strategy: 'none' },
+          fetch_options: { signal: ctrl.signal },
+        } as any
+      );
+    } catch (err: any) {
+      lastErr = err;
+      const status = Number(err?.status || err?.statusCode || 0);
+      const msg = String(err?.message || '').toLowerCase();
+      const isTimeout =
+        err?.name === 'AbortError' ||
+        err?.name === 'RequestTimeoutError' ||
+        err?.name === 'RequestAbortedError' ||
+        msg.includes('timeout') ||
+        msg.includes('timed out') ||
+        msg.includes('aborted');
+      const isRetryable =
+        isTimeout || status === 408 || status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+      if (!isRetryable || i >= GEMINI_HELPER_PROGRESSIVE_TIMEOUTS_MS.length - 1) {
+        throw err;
+      }
+      const backoff = status === 429 ? [1_500, 3_500, 7_000][i] : [400, 1_200, 2_500][i];
+      await new Promise((r) => setTimeout(r, backoff));
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  throw lastErr;
 }
 
 function selectRelevantKnowledge(query: string, docs: KnowledgeDocument[]): string {
@@ -57,7 +106,7 @@ export async function generateSuggestedReply(params: {
   const lastText = params.messages[params.messages.length - 1]?.content ?? '';
   const kbContext = selectRelevantKnowledge(lastText, params.docs);
 
-  const interaction = await ai.interactions.create({
+  const interaction = await createInteractionWithProgressiveRetry(ai, {
     model: 'gemini-helium',
     system_instruction: `${params.agent.systemPrompt}
 
@@ -120,7 +169,7 @@ export async function analyzeConversation(params: {
   const ai = getAIClient();
   const transcript = formatConversation(params.messages);
 
-  const interaction = await ai.interactions.create({
+  const interaction = await createInteractionWithProgressiveRetry(ai, {
     model: 'gemini-helium',
     system_instruction:
       'You are a senior CRM sales analyst. Produce crisp, practical Arabic or English insights matching the dominant language of the conversation. Do not fabricate facts not present in the messages.',
@@ -167,7 +216,7 @@ export async function runAgentSandboxTest(params: {
   const kbContext = selectRelevantKnowledge(params.userMessage, params.docs);
   const matchedSources = params.docs.slice(0, 3).map((d) => d.name);
 
-  const interaction = await ai.interactions.create({
+  const interaction = await createInteractionWithProgressiveRetry(ai, {
     model: 'gemini-helium',
     system_instruction: `${params.agent.systemPrompt}
 
@@ -245,7 +294,7 @@ export async function extractContactFieldsFromConversation(params: {
     };
   }
 
-  const interaction = await ai.interactions.create({
+  const interaction = await createInteractionWithProgressiveRetry(ai, {
     model: 'gemini-helium',
     system_instruction:
       'You extract factual CRM contact data from WhatsApp conversations. Extract ONLY facts clearly stated or directly implied in the conversation. Return empty string "" for any field not mentioned. Never guess or invent data.',

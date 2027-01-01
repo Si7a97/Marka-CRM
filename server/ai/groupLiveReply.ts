@@ -528,7 +528,7 @@ export function enqueueGroupLiveReplyJob(input: EnqueueLiveReplyInput): {
     sequenceNumber: seq,
     status: 'pending',
     attempts: 0,
-    maxAttempts: 5,
+    maxAttempts: 2,
     nextRunAt: nowIso,
     createdAt: nowIso,
     updatedAt: nowIso,
@@ -552,6 +552,7 @@ export interface ProcessLiveReplyRunnerDeps {
     conversation: Conversation;
     config: GroupLiveReplyConfig;
     quotedTarget?: GroupReplyQuoteTarget;
+    signal?: AbortSignal;
   }) => Promise<{
     reply: string;
     model?: string;
@@ -563,6 +564,7 @@ export interface ProcessLiveReplyRunnerDeps {
     skipped?: boolean;
     skipReason?: string;
     error?: string;
+    retryable?: boolean;
     totalDurationMs: number;
   }>;
 }
@@ -741,14 +743,15 @@ export async function processDueGroupLiveReplyJobs(
 
       const tStart = Date.now();
       let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+      const jobAbort = new AbortController();
       try {
         const result = await Promise.race([
-          deps.executeJob({ job, agent, conversation: conv, config, quotedTarget }),
+          deps.executeJob({ job, agent, conversation: conv, config, quotedTarget, signal: jobAbort.signal }),
           new Promise<never>((_, reject) => {
-            timeoutHandle = setTimeout(
-              () => reject(new Error(`Live Reply processing exceeded maxProcessingDurationMs (${config.maxProcessingDurationMs}ms).`)),
-              config.maxProcessingDurationMs
-            );
+            timeoutHandle = setTimeout(() => {
+              jobAbort.abort();
+              reject(new Error(`Live Reply processing exceeded maxProcessingDurationMs (${config.maxProcessingDurationMs}ms).`));
+            }, config.maxProcessingDurationMs);
             if (typeof timeoutHandle.unref === 'function') timeoutHandle.unref();
           }),
         ]);
@@ -761,7 +764,8 @@ export async function processDueGroupLiveReplyJobs(
           job.completedAt = job.updatedAt;
           summary.skipped += 1;
         } else if (result.error) {
-          if (job.attempts < job.maxAttempts) {
+          const shouldRetryJob = result.retryable !== false && job.attempts < job.maxAttempts;
+          if (shouldRetryJob) {
             job.status = 'pending';
             job.lastError = result.error;
             job.nextRunAt = new Date(nowEnd + Math.min(30_000, 1_500 * Math.pow(2, job.attempts - 1))).toISOString();

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
 import type {
   AIActionParameterSchema,
@@ -13,22 +14,30 @@ import {
   supportsCustomSamplingParameters,
 } from '../../src/lib/aiModelPricing.ts';
 
+export const DEFAULT_PROGRESSIVE_ATTEMPT_TIMEOUTS_MS = [8_000, 15_000, 25_000, 40_000] as const;
+export const INTERACTIVE_PROGRESSIVE_ATTEMPT_TIMEOUTS_MS = [7_000, 12_000, 18_000, 25_000] as const;
+
 export interface NormalizedAIError extends Error {
   category: AIErrorCategory;
   statusCode?: number;
   retryable: boolean;
+  retryAfterMs?: number;
 }
 
 export function createAIError(
   message: string,
   category: AIErrorCategory,
   statusCode?: number,
-  retryable = false
+  retryable = false,
+  retryAfterMs?: number
 ): NormalizedAIError {
   const err = new Error(message) as NormalizedAIError;
   err.category = category;
   err.statusCode = statusCode;
   err.retryable = retryable;
+  if (typeof retryAfterMs === 'number' && Number.isFinite(retryAfterMs) && retryAfterMs > 0) {
+    err.retryAfterMs = retryAfterMs;
+  }
   return err;
 }
 
@@ -69,6 +78,15 @@ export interface ChatCompletionRequest {
   topK?: number;
   maxOutputTokens?: number;
   timeoutMs?: number;
+  /**
+   * Optional progressive per-attempt timeout schedule (fastest -> slowest), up to 4 attempts.
+   * Example: [8_000, 15_000, 25_000, 40_000].
+   */
+  attemptTimeoutsMs?: number[];
+  /** Override maximum retry attempts (1..4). Defaults to 4 with progressive timeouts. */
+  maxAttempts?: number;
+  /** Hints low-latency conversational mode (e.g. minimal thinking on Gemini Helium). */
+  fastMode?: boolean;
   stream?: boolean;
   onDelta?: (chunk: string) => void;
   signal?: AbortSignal;
@@ -85,6 +103,7 @@ export interface ChatCompletionResponse {
   };
   latencyMs: number;
   model: string;
+  attemptsUsed?: number;
 }
 
 export function normalizeBaseUrl(raw: string | undefined, fallback: string): string {
@@ -148,18 +167,99 @@ function sanitizeErrorSnippet(bodyText: string): string {
     .slice(0, 220);
 }
 
-function classifyHttpError(status: number, bodyText: string, providerLabel: string): NormalizedAIError {
+function parseRetryAfterHeader(headers?: Headers | Record<string, unknown> | null): number | undefined {
+  if (!headers) return undefined;
+  let raw: string | null = null;
+  if (typeof (headers as Headers).get === 'function') {
+    raw = (headers as Headers).get('retry-after');
+  } else if (typeof headers === 'object') {
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === 'retry-after' && v !== undefined && v !== null) {
+        raw = String(v);
+        break;
+      }
+    }
+  }
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  const sec = Number(trimmed);
+  if (Number.isFinite(sec) && sec > 0) {
+    return Math.min(15_000, Math.max(500, Math.round(sec * 1000)));
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    const delta = dateMs - Date.now();
+    if (delta > 0) return Math.min(15_000, Math.max(500, Math.round(delta)));
+  }
+  return undefined;
+}
+
+function parseRetryAfterFromMessage(text: string): number | undefined {
+  if (!text) return undefined;
+  const match =
+    text.match(/retry\s+(?:in|after)\s+(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds?)/i) ||
+    text.match(/retryDelay["']?\s*[:=]\s*["']?(\d+(?:\.\d+)?)\s*(ms|s)/i);
+  if (!match) return undefined;
+  const val = Number(match[1]);
+  if (!Number.isFinite(val) || val <= 0) return undefined;
+  const unit = (match[2] || 's').toLowerCase();
+  const ms = unit === 'ms' ? val : val * 1000;
+  return Math.min(15_000, Math.max(500, Math.round(ms)));
+}
+
+function isPermanentQuotaError(lowerText: string): boolean {
+  return (
+    lowerText.includes('insufficient_quota') ||
+    lowerText.includes('credit balance is too low') ||
+    lowerText.includes('billing') ||
+    /limit:\s*0\b/.test(lowerText) ||
+    lowerText.includes('free_tier_requests') && lowerText.includes('limit: 0') ||
+    lowerText.includes('per_day') && lowerText.includes('exceeded')
+  );
+}
+
+function classifyHttpError(
+  status: number,
+  bodyText: string,
+  providerLabel: string,
+  retryAfterMs?: number
+): NormalizedAIError {
   const safeSnippet = sanitizeErrorSnippet(bodyText);
   const lower = (safeSnippet || bodyText || '').toLowerCase();
+  const hintRetryAfter = retryAfterMs ?? parseRetryAfterFromMessage(bodyText || safeSnippet);
 
+  if (
+    status === 408 ||
+    status === 504 ||
+    lower.includes('timed out') ||
+    lower.includes('timeout') ||
+    lower.includes('deadline exceeded') ||
+    lower.includes('requestaborted')
+  ) {
+    return createAIError(
+      `${providerLabel} request timed out (${status || 408})${safeSnippet ? `: ${safeSnippet}` : '.'}`,
+      'timeout',
+      status || 408,
+      true
+    );
+  }
   if (
     status === 429 ||
     lower.includes('rate limit') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('too many requests') ||
     lower.includes('insufficient_quota') ||
     lower.includes('exceeded your current quota') ||
     (status === 403 && (lower.includes('quota') || lower.includes('billing') || lower.includes('balance')))
   ) {
-    return createAIError(`${providerLabel} rate limit or quota reached (${status})${safeSnippet ? `: ${safeSnippet}` : '.'}`, 'rate_limit', status, true);
+    const permanent = isPermanentQuotaError(lower);
+    return createAIError(
+      `${providerLabel} rate limit or quota reached (${status || 429})${safeSnippet ? `: ${safeSnippet}` : '.'}`,
+      'rate_limit',
+      status || 429,
+      !permanent,
+      hintRetryAfter
+    );
   }
   if (
     status === 401 ||
@@ -179,11 +279,14 @@ function classifyHttpError(status: number, bodyText: string, providerLabel: stri
   if (status === 404 || lower.includes('model_not_found') || lower.includes('does not exist') || lower.includes('not found')) {
     return createAIError(`${providerLabel} model unavailable (${status}): ${safeSnippet}`, 'model_unavailable', status, false);
   }
-  if (status === 408 || status === 504) {
-    return createAIError(`${providerLabel} request timed out (${status}).`, 'timeout', status, true);
-  }
-  if (status >= 500) {
-    return createAIError(`${providerLabel} server error (${status})${safeSnippet ? `: ${safeSnippet}` : '.'}`, 'unknown_error', status, true);
+  if (status >= 500 || lower.includes('overloaded') || lower.includes('unavailable') || lower.includes('internal error')) {
+    return createAIError(
+      `${providerLabel} server error (${status || 503})${safeSnippet ? `: ${safeSnippet}` : '.'}`,
+      'unknown_error',
+      status || 503,
+      true,
+      hintRetryAfter
+    );
   }
   return createAIError(`${providerLabel} error (${status}): ${safeSnippet}`, 'unknown_error', status, false);
 }
@@ -778,18 +881,404 @@ function safeParseArgs(raw: unknown): Record<string, unknown> {
   return {};
 }
 
+const GEMINI_CLIENT_CACHE = new Map<string, GoogleGenAI>();
+const MAX_CACHED_GEMINI_CLIENTS = 32;
+
+function getProviderKeyFingerprint(creds: ProviderCredentials): string {
+  const hash = crypto
+    .createHash('sha256')
+    .update(`${creds.adapterType}:${creds.apiKey}:${creds.baseUrl || ''}`)
+    .digest('hex')
+    .slice(0, 16);
+  return `${creds.adapterType}:${hash}`;
+}
+
+function getCachedGeminiClient(creds: ProviderCredentials): GoogleGenAI {
+  const cleanCustomBase = creds.baseUrl ? normalizeBaseUrl(creds.baseUrl, '') : '';
+  if (cleanCustomBase) {
+    validateSafeProviderUrl(cleanCustomBase);
+  }
+  const cacheKey = getProviderKeyFingerprint(creds);
+  const existing = GEMINI_CLIENT_CACHE.get(cacheKey);
+  if (existing) return existing;
+
+  // Disable hidden SDK internal retries (`attempts: 1`) so our progressive 4-attempt
+  // retry controller owns exact per-attempt timeouts and backoff windows.
+  const client = new GoogleGenAI({
+    apiKey: creds.apiKey,
+    httpOptions: {
+      headers: { 'User-Agent': 'aistudio-build' },
+      ...(cleanCustomBase ? { baseUrl: cleanCustomBase } : {}),
+      retryOptions: { attempts: 1 },
+    },
+  });
+
+  if (GEMINI_CLIENT_CACHE.size >= MAX_CACHED_GEMINI_CLIENTS) {
+    const oldestKey = GEMINI_CLIENT_CACHE.keys().next().value;
+    if (oldestKey) GEMINI_CLIENT_CACHE.delete(oldestKey);
+  }
+  GEMINI_CLIENT_CACHE.set(cacheKey, client);
+  return client;
+}
+
+// Per-provider-key lightweight rate-limit cooldown + concurrency semaphore
+// Prevents rapid burst messages from slamming the same API key concurrently into 429 storms.
+const PROVIDER_RATE_LIMIT_UNTIL = new Map<string, number>();
+const PROVIDER_ACTIVE_SLOTS = new Map<string, number>();
+const PROVIDER_WAIT_QUEUES = new Map<string, Array<() => void>>();
+const MAX_CONCURRENT_REQUESTS_PER_KEY = 3;
+
+function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  if (signal?.aborted) {
+    return Promise.reject(createAIError('Request aborted by caller.', 'timeout', 408, false));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAIError('Request aborted by caller.', 'timeout', 408, false));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    if (typeof timer.unref === 'function') timer.unref();
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+async function acquireProviderSlot(keyFp: string, signal?: AbortSignal): Promise<() => void> {
+  const active = PROVIDER_ACTIVE_SLOTS.get(keyFp) || 0;
+  if (active >= MAX_CONCURRENT_REQUESTS_PER_KEY) {
+    await new Promise<void>((resolve, reject) => {
+      const queue = PROVIDER_WAIT_QUEUES.get(keyFp) || [];
+      const onAbort = () => {
+        const idx = queue.indexOf(wake);
+        if (idx >= 0) queue.splice(idx, 1);
+        reject(createAIError('Request aborted while waiting for provider slot.', 'timeout', 408, false));
+      };
+      const wake = () => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      };
+      if (signal?.aborted) {
+        reject(createAIError('Request aborted while waiting for provider slot.', 'timeout', 408, false));
+        return;
+      }
+      signal?.addEventListener('abort', onAbort, { once: true });
+      queue.push(wake);
+      PROVIDER_WAIT_QUEUES.set(keyFp, queue);
+    });
+  }
+  PROVIDER_ACTIVE_SLOTS.set(keyFp, (PROVIDER_ACTIVE_SLOTS.get(keyFp) || 0) + 1);
+
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const cur = PROVIDER_ACTIVE_SLOTS.get(keyFp) || 1;
+    if (cur <= 1) PROVIDER_ACTIVE_SLOTS.delete(keyFp);
+    else PROVIDER_ACTIVE_SLOTS.set(keyFp, cur - 1);
+
+    const queue = PROVIDER_WAIT_QUEUES.get(keyFp);
+    if (queue && queue.length > 0) {
+      const next = queue.shift();
+      if (queue.length === 0) PROVIDER_WAIT_QUEUES.delete(keyFp);
+      next?.();
+    }
+  };
+}
+
+function recordProviderCooldown(keyFp: string, cooldownMs: number): void {
+  const clamped = Math.min(10_000, Math.max(500, Math.round(cooldownMs)));
+  const until = Date.now() + clamped;
+  const prev = PROVIDER_RATE_LIMIT_UNTIL.get(keyFp) || 0;
+  if (until > prev) {
+    PROVIDER_RATE_LIMIT_UNTIL.set(keyFp, until);
+  }
+}
+
+function isGeminiInteractionsModel(modelId: string): boolean {
+  const m = String(modelId || '').trim().toLowerCase();
+  // Standard /v1beta/models aliases (`-latest`) and legacy 2.0 / gemma models belong on generateContent
+  if (/-latest$/i.test(m) || /^gemma-/i.test(m) || /^gemini-2\.0-/i.test(m)) {
+    return false;
+  }
+  return true;
+}
+
+function isGeminiNextGenThinkingModel(modelId: string): boolean {
+  const m = String(modelId || '').trim().toLowerCase();
+  return /^gemini-(?:helium|hydrogen|4(?:[.-]|$)|3(?:[.-]|$))/.test(m);
+}
+
+function isGeminiTimeoutError(err: any): boolean {
+  if (!err) return false;
+  const name = String(err?.name || '');
+  if (
+    name === 'AbortError' ||
+    name === 'RequestTimeoutError' ||
+    name === 'RequestAbortedError' ||
+    name === 'APIConnectionTimeoutError' ||
+    name === 'ContinuationTimeoutError' ||
+    name === 'APIUserAbortError'
+  ) {
+    return true;
+  }
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    msg.includes('timed out') ||
+    msg.includes('timeout') ||
+    msg.includes('operation was aborted') ||
+    msg.includes('aborted') ||
+    msg.includes('deadline exceeded')
+  );
+}
+
+function classifyGeminiError(err: any, timeoutMs: number, model: string): NormalizedAIError {
+  if (err && typeof err === 'object' && typeof err.category === 'string' && typeof err.retryable === 'boolean') {
+    return err as NormalizedAIError;
+  }
+  if (isGeminiTimeoutError(err)) {
+    return createAIError(
+      `Google Gemini request timed out after ${timeoutMs}ms (model: ${model}).`,
+      'timeout',
+      408,
+      true
+    );
+  }
+  const rawBody =
+    typeof err?.body === 'string'
+      ? err.body
+      : typeof err?.error?.message === 'string'
+        ? err.error.message
+        : err instanceof Error
+          ? err.message
+          : String(err || '');
+
+  let status = Number(
+    err?.status ||
+      err?.statusCode ||
+      err?.response?.status ||
+      err?.rawResponse?.status ||
+      err?.error?.code ||
+      0
+  );
+  if (!Number.isFinite(status) || status <= 0) {
+    const codeMatch = rawBody.match(/\b(400|401|403|404|408|429|500|502|503|504)\b/);
+    if (codeMatch) status = Number(codeMatch[1]);
+  }
+  const retryAfterMs =
+    parseRetryAfterHeader(err?.headers) ??
+    parseRetryAfterHeader(err?.rawResponse?.headers) ??
+    parseRetryAfterFromMessage(rawBody);
+
+  return classifyHttpError(status || 500, rawBody, 'Google Gemini', retryAfterMs);
+}
+
+function createAttemptAbortController(timeoutMs: number, externalSignal?: AbortSignal) {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, Math.max(1_000, timeoutMs));
+  if (typeof timer.unref === 'function') timer.unref();
+
+  const onExtAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener('abort', onExtAbort, { once: true });
+  }
+
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut,
+    dispose: () => {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', onExtAbort);
+    },
+  };
+}
+
+async function withHardTimeoutRace<T>(
+  work: Promise<T>,
+  timeoutMs: number,
+  model: string,
+  externalSignal?: AbortSignal
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let onAbort: (() => void) | null = null;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(
+            createAIError(
+              `Google Gemini request timed out after ${timeoutMs}ms (model: ${model}).`,
+              'timeout',
+              408,
+              true
+            )
+          );
+        }, Math.max(1_000, timeoutMs) + 250);
+        if (typeof timer.unref === 'function') timer.unref();
+        if (externalSignal) {
+          onAbort = () =>
+            reject(createAIError('Google Gemini request aborted by caller.', 'timeout', 408, false));
+          if (externalSignal.aborted) onAbort();
+          else externalSignal.addEventListener('abort', onAbort, { once: true });
+        }
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (externalSignal && onAbort) externalSignal.removeEventListener('abort', onAbort);
+  }
+}
+
+async function runGeminiGenerateContentCompletion(
+  ai: GoogleGenAI,
+  req: ChatCompletionRequest,
+  timeoutMs: number,
+  started: number
+): Promise<ChatCompletionResponse> {
+  const systemText = req.messages
+    .filter((m) => m.role === 'system')
+    .map((m) => m.content)
+    .join('\n\n');
+
+  const contents: Array<{ role: 'user' | 'model'; parts: Array<Record<string, unknown>> }> = [];
+  for (const m of req.messages) {
+    if (m.role === 'system') continue;
+    if (m.role === 'tool') {
+      contents.push({
+        role: 'user',
+        parts: [{ text: `[Tool Result ${m.name || ''}]\n${m.content}` }],
+      });
+    } else if (m.role === 'assistant') {
+      const parts: Array<Record<string, unknown>> = [];
+      if (m.content?.trim()) parts.push({ text: m.content });
+      if (m.toolCalls?.length) {
+        for (const tc of m.toolCalls) {
+          parts.push({ functionCall: { name: tc.name, args: tc.arguments } });
+        }
+      }
+      if (parts.length > 0) contents.push({ role: 'model', parts });
+    } else {
+      contents.push({ role: 'user', parts: [{ text: m.content || 'Hello' }] });
+    }
+  }
+  if (contents.length === 0) {
+    contents.push({ role: 'user', parts: [{ text: 'Hello' }] });
+  }
+
+  const attemptAbort = createAttemptAbortController(timeoutMs, req.signal);
+  try {
+    const config: Record<string, any> = {
+      abortSignal: attemptAbort.signal,
+    };
+    if (systemText) config.systemInstruction = systemText;
+    if (supportsCustomSamplingParameters(req.model)) {
+      if (typeof req.temperature === 'number' && Number.isFinite(req.temperature)) {
+        config.temperature = req.temperature;
+      }
+      if (typeof req.topP === 'number' && Number.isFinite(req.topP)) {
+        config.topP = req.topP;
+      }
+      if (typeof req.topK === 'number' && Number.isFinite(req.topK)) {
+        config.topK = req.topK;
+      }
+    }
+    if (typeof req.maxOutputTokens === 'number' && Number.isFinite(req.maxOutputTokens)) {
+      config.maxOutputTokens = req.maxOutputTokens;
+    }
+    if (req.tools && req.tools.length > 0) {
+      config.tools = [
+        {
+          functionDeclarations: req.tools.map((t) => ({
+            name: t.name,
+            description: t.description,
+            parameters: t.parameters,
+          })),
+        },
+      ];
+    }
+    // Keep Gemini 2.5 Flash / flash-latest fast for direct chat turns by capping thinking budget
+    if (/gemini-2\.5-flash|gemini-flash-latest|gemini-flash-lite/i.test(req.model)) {
+      config.thinkingConfig = { thinkingBudget: req.fastMode ? 0 : 256 };
+    }
+
+    const response: any = await withHardTimeoutRace(
+      ai.models.generateContent({
+        model: req.model,
+        contents: contents as any,
+        config: config as any,
+      }),
+      timeoutMs,
+      req.model,
+      req.signal
+    );
+
+    const toolCalls: ChatToolCall[] = [];
+    if (Array.isArray(response?.functionCalls)) {
+      for (const fc of response.functionCalls) {
+        if (fc?.name) {
+          toolCalls.push({
+            id: fc.id || `tc_${Date.now()}_${toolCalls.length}`,
+            name: String(fc.name),
+            arguments: safeParseArgs(fc.args ?? fc.arguments),
+          });
+        }
+      }
+    }
+    const text = String(response?.text || '').trim();
+    if (text && req.onDelta) req.onDelta(text);
+
+    const meta = response?.usageMetadata || {};
+    return {
+      text,
+      toolCalls,
+      tokenUsage:
+        meta.totalTokenCount || meta.promptTokenCount || meta.candidatesTokenCount
+          ? {
+              promptTokens: meta.promptTokenCount,
+              completionTokens: meta.candidatesTokenCount,
+              totalTokens: meta.totalTokenCount,
+            }
+          : undefined,
+      latencyMs: Date.now() - started,
+      model: req.model,
+    };
+  } catch (err: any) {
+    if (attemptAbort.didTimeout()) {
+      throw createAIError(
+        `Google Gemini request timed out after ${timeoutMs}ms (model: ${req.model}).`,
+        'timeout',
+        408,
+        true
+      );
+    }
+    throw classifyGeminiError(err, timeoutMs, req.model);
+  } finally {
+    attemptAbort.dispose();
+  }
+}
+
 async function runGeminiCompletion(
   creds: ProviderCredentials,
   req: ChatCompletionRequest
 ): Promise<ChatCompletionResponse> {
   const started = Date.now();
-  const ai = new GoogleGenAI({
-    apiKey: creds.apiKey,
-    httpOptions: {
-      headers: { 'User-Agent': 'marka-crm' },
-      timeout: req.timeoutMs || 45_000,
-    },
-  });
+  const timeoutMs = Math.max(2_000, req.timeoutMs || DEFAULT_PROGRESSIVE_ATTEMPT_TIMEOUTS_MS[0]);
+  const ai = getCachedGeminiClient(creds);
+
+  // Models discovered from /v1beta/models as `-latest` aliases or legacy 2.0/gemma models
+  // run cleanly on ai.models.generateContent instead of failing with 500/unknown_error on /interactions.
+  if (!isGeminiInteractionsModel(req.model)) {
+    return await runGeminiGenerateContentCompletion(ai, req, timeoutMs, started);
+  }
 
   const systemText = req.messages
     .filter((m) => m.role === 'system')
@@ -806,12 +1295,21 @@ async function runGeminiCompletion(
     .join('\n\n');
 
   const generationConfig: Record<string, any> = {};
-  if (typeof req.temperature === 'number' && Number.isFinite(req.temperature)) {
-    generationConfig.temperature = req.temperature;
+  if (supportsCustomSamplingParameters(req.model)) {
+    if (typeof req.temperature === 'number' && Number.isFinite(req.temperature)) {
+      generationConfig.temperature = req.temperature;
+    }
   }
   if (typeof req.maxOutputTokens === 'number' && Number.isFinite(req.maxOutputTokens)) {
     generationConfig.max_output_tokens = req.maxOutputTokens;
   }
+  // Gemini Helium / 4 / 3 models default to thinking_level="high", causing 10-30s latency on chat turns.
+  // Use "minimal" for fast/casual turns without tools, and "low" for normal CRM turns.
+  if (isGeminiNextGenThinkingModel(req.model)) {
+    generationConfig.thinking_level =
+      req.fastMode && (!req.tools || req.tools.length === 0) ? 'minimal' : 'low';
+  }
+
   const interactionPayload: Record<string, any> = {
     model: req.model,
     system_instruction: systemText || undefined,
@@ -829,12 +1327,51 @@ async function runGeminiCompletion(
     }));
   }
 
+  const attemptAbort = createAttemptAbortController(timeoutMs, req.signal);
   try {
-    const interaction: any = await ai.interactions.create(interactionPayload as any);
-    const toolCalls: ChatToolCall[] = [];
-    let text = String(interaction.output_text || '').trim();
+    const interaction: any = await withHardTimeoutRace(
+      ai.interactions.create(
+        interactionPayload as any,
+        {
+          timeout_ms: timeoutMs,
+          retries: { strategy: 'none' },
+          fetch_options: { signal: attemptAbort.signal },
+        } as any
+      ),
+      timeoutMs,
+      req.model,
+      req.signal
+    );
 
-    if (Array.isArray(interaction.outputs)) {
+    const toolCalls: ChatToolCall[] = [];
+    let text = String(interaction?.output_text || '').trim();
+
+    // Support both modern `interaction.steps` and legacy `interaction.outputs`
+    if (Array.isArray(interaction?.steps)) {
+      for (const step of interaction.steps) {
+        if (step?.type === 'function_call' && step.name) {
+          toolCalls.push({
+            id: step.id || `tc_${Date.now()}_${toolCalls.length}`,
+            name: String(step.name),
+            arguments: safeParseArgs(step.arguments ?? step.args),
+          });
+        } else if (step?.type === 'model_output' && Array.isArray(step.content)) {
+          for (const item of step.content) {
+            if (item?.type === 'function_call' && item.name) {
+              toolCalls.push({
+                id: item.id || `tc_${Date.now()}_${toolCalls.length}`,
+                name: String(item.name),
+                arguments: safeParseArgs(item.arguments ?? item.args),
+              });
+            } else if (!text && item?.type === 'text' && item.text) {
+              text = String(item.text).trim();
+            }
+          }
+        }
+      }
+    }
+
+    if (Array.isArray(interaction?.outputs)) {
       for (const out of interaction.outputs) {
         if (out?.type === 'function_call' && out.name) {
           toolCalls.push({
@@ -850,7 +1387,7 @@ async function runGeminiCompletion(
 
     if (text && req.onDelta) req.onDelta(text);
 
-    const usage = interaction.usage || {};
+    const usage = interaction?.usage || {};
     return {
       text,
       toolCalls,
@@ -866,9 +1403,32 @@ async function runGeminiCompletion(
       model: req.model,
     };
   } catch (err: any) {
-    const status = Number(err?.status || err?.statusCode || 0);
-    const msg = err instanceof Error ? err.message : String(err);
-    throw classifyHttpError(status || 500, msg, 'Google Gemini');
+    if (attemptAbort.didTimeout()) {
+      throw createAIError(
+        `Google Gemini request timed out after ${timeoutMs}ms (model: ${req.model}).`,
+        'timeout',
+        408,
+        true
+      );
+    }
+    const norm = classifyGeminiError(err, timeoutMs, req.model);
+    // If a non-Helium model is rejected as unsupported by the Interactions endpoint (400/404),
+    // retry the exact same model on ai.models.generateContent without switching models.
+    const errLower = String(norm.message || '').toLowerCase();
+    const canTryGenerateContentProtocol =
+      !isGeminiNextGenThinkingModel(req.model) &&
+      (norm.statusCode === 400 || norm.statusCode === 404) &&
+      (errLower.includes('interaction') ||
+        errLower.includes('unsupported') ||
+        errLower.includes('not found') ||
+        errLower.includes('invalid argument'));
+    if (canTryGenerateContentProtocol) {
+      attemptAbort.dispose();
+      return await runGeminiGenerateContentCompletion(ai, req, timeoutMs, started);
+    }
+    throw norm;
+  } finally {
+    attemptAbort.dispose();
   }
 }
 
@@ -949,7 +1509,12 @@ async function runAnthropicCompletion(
   );
 
   if (!res.ok) {
-    throw classifyHttpError(res.status, await res.text().catch(() => ''), 'Anthropic');
+    throw classifyHttpError(
+      res.status,
+      await res.text().catch(() => ''),
+      'Anthropic',
+      parseRetryAfterHeader(res.headers)
+    );
   }
 
   const data = (await res.json()) as {
@@ -1059,7 +1624,12 @@ async function runOpenAICompatibleCompletion(
   );
 
   if (!res.ok) {
-    throw classifyHttpError(res.status, await res.text().catch(() => ''), 'OpenAI-Compatible');
+    throw classifyHttpError(
+      res.status,
+      await res.text().catch(() => ''),
+      'OpenAI-Compatible',
+      parseRetryAfterHeader(res.headers)
+    );
   }
 
   const data = (await res.json()) as {
@@ -1106,7 +1676,49 @@ async function runOpenAICompatibleCompletion(
 }
 
 /**
- * Unified provider execution with bounded transient retry (max 2 attempts for 429/5xx/network).
+ * Builds a progressive escalating timeout schedule (fastest -> slower -> slower -> slowest)
+ * for up to 4 attempts.
+ */
+export function resolveProgressiveAttemptTimeouts(req: ChatCompletionRequest): number[] {
+  const maxAttempts = Math.max(1, Math.min(4, req.maxAttempts ?? 4));
+  if (Array.isArray(req.attemptTimeoutsMs) && req.attemptTimeoutsMs.length > 0) {
+    const sanitized = req.attemptTimeoutsMs
+      .slice(0, maxAttempts)
+      .map((t) => Math.max(1_500, Math.min(90_000, Math.round(Number(t)))));
+    if (sanitized.length > 0 && sanitized.every((t) => Number.isFinite(t))) {
+      return sanitized;
+    }
+  }
+  if (typeof req.timeoutMs === 'number' && Number.isFinite(req.timeoutMs) && req.timeoutMs > 0) {
+    const cap = Math.max(2_000, Math.min(90_000, Math.round(req.timeoutMs)));
+    if (maxAttempts === 1) return [cap];
+    const ratios = [0.22, 0.40, 0.65, 1.0].slice(0, maxAttempts);
+    const schedule = ratios.map((r, idx) => {
+      if (idx === ratios.length - 1) return cap;
+      return Math.max(2_500, Math.min(cap, Math.round(cap * r)));
+    });
+    // Guarantee strictly non-decreasing (faster -> slower -> slower -> slowest)
+    for (let i = 1; i < schedule.length; i++) {
+      if (schedule[i] < schedule[i - 1]) schedule[i] = schedule[i - 1];
+    }
+    return schedule;
+  }
+  return Array.from(DEFAULT_PROGRESSIVE_ATTEMPT_TIMEOUTS_MS.slice(0, maxAttempts));
+}
+
+function computeProgressiveBackoffMs(attemptIndex: number, norm?: NormalizedAIError): number {
+  // Progressive backoff delays between attempts: faster -> slower -> slower
+  const isRateLimit = norm?.category === 'rate_limit';
+  const baseSteps = isRateLimit ? [1_500, 3_500, 7_000] : [400, 1_200, 2_500];
+  const base = baseSteps[Math.min(attemptIndex, baseSteps.length - 1)];
+  const hinted = norm?.retryAfterMs && norm.retryAfterMs > 0 ? Math.max(base, norm.retryAfterMs) : base;
+  const jitter = Math.round(Math.random() * (isRateLimit ? 400 : 200));
+  return Math.min(12_000, hinted + jitter);
+}
+
+/**
+ * Unified provider execution with progressive escalating timeout retries (up to 4 attempts:
+ * fastest -> slower -> slower -> slowest), per-key rate-limit pacing, and fail-fast on non-retryable errors.
  * Never silently falls back to a different model/provider.
  */
 export async function executeChatCompletion(
@@ -1121,6 +1733,7 @@ export async function executeChatCompletion(
     throw createAIError('No model selected for this provider.', 'model_unavailable', 400, false);
   }
   const cleanCreds: ProviderCredentials = { ...creds, apiKey: cleanKey };
+  const keyFp = getProviderKeyFingerprint(cleanCreds);
 
   const runner =
     cleanCreds.adapterType === 'google_gemini'
@@ -1129,27 +1742,55 @@ export async function executeChatCompletion(
         ? runAnthropicCompletion
         : runOpenAICompatibleCompletion;
 
-  const maxAttempts = 2;
+  const attemptTimeouts = resolveProgressiveAttemptTimeouts(req);
+  const maxAttempts = attemptTimeouts.length;
   let lastErr: unknown;
+
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const attemptTimeoutMs = attemptTimeouts[attempt - 1];
+
+    // Honor short per-key cooldown if a recent 429 was observed on this API key
+    const cooldownUntil = PROVIDER_RATE_LIMIT_UNTIL.get(keyFp) || 0;
+    const waitCooldownMs = cooldownUntil - Date.now();
+    if (waitCooldownMs > 0) {
+      await abortableSleep(Math.min(waitCooldownMs, 8_000), req.signal);
+    }
+
+    const releaseSlot = await acquireProviderSlot(keyFp, req.signal);
     try {
-      return await runner(cleanCreds, req);
+      const response = await runner(cleanCreds, {
+        ...req,
+        timeoutMs: attemptTimeoutMs,
+      });
+      return {
+        ...response,
+        attemptsUsed: attempt,
+      };
     } catch (err) {
       lastErr = err;
       const norm = err as NormalizedAIError;
-      // Never double-wait on multi-second request timeouts (avoids 50s–90s stalls / 504s)
-      if (norm?.category === 'timeout' && (req.timeoutMs || 45_000) >= 15_000) {
-        throw createAIError(
-          `Provider request timed out after ${req.timeoutMs || 45_000}ms (model: ${req.model}).`,
-          'timeout',
-          408,
-          false
-        );
+
+      if (norm?.category === 'rate_limit' && norm.retryable) {
+        const cooldownMs = computeProgressiveBackoffMs(attempt - 1, norm);
+        recordProviderCooldown(keyFp, cooldownMs);
       }
+
       if (!norm?.retryable || attempt >= maxAttempts || req.signal?.aborted) {
+        if (norm?.category === 'timeout') {
+          throw createAIError(
+            `Provider request timed out after ${attempt} progressive attempt(s) [${attemptTimeouts.join('ms -> ')}ms] (model: ${req.model}).`,
+            'timeout',
+            408,
+            false
+          );
+        }
         throw err;
       }
-      await new Promise((r) => setTimeout(r, 400 * attempt));
+
+      const backoffMs = computeProgressiveBackoffMs(attempt - 1, norm);
+      await abortableSleep(backoffMs, req.signal);
+    } finally {
+      releaseSlot();
     }
   }
   throw lastErr;
