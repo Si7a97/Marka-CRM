@@ -5,10 +5,9 @@ import {
   CheckCircle2,
   Copy,
   FolderInput,
+  FolderOpen,
   History,
   Loader2,
-  PanelLeftClose,
-  PanelLeftOpen,
   Pause,
   Pencil,
   Play,
@@ -64,11 +63,13 @@ import {
   VersionHistoryModal,
 } from '../components/workflows/WorkflowModals.tsx';
 import {
+  type ExplorerLocation,
+  WorkflowExplorer,
+} from '../components/workflows/WorkflowExplorer.tsx';
+import {
   DeleteWorkflowModal,
-  type FolderSelection,
   MoveWorkflowModal,
   RenameWorkflowModal,
-  WorkflowOrganizerSidebar,
 } from '../components/workflows/WorkflowOrganizerSidebar.tsx';
 import {
   AutomationTemplatesPanel,
@@ -115,14 +116,13 @@ export function AutomationPage({
   onToast,
 }: AutomationPageProps) {
   const isAr = lang === 'ar';
-  const [section, setSection] = useState<'builder' | 'templates' | 'executions' | 'triggers' | 'webhooks'>('builder');
+  const [section, setSection] = useState<'explorer' | 'builder' | 'templates' | 'executions' | 'triggers' | 'webhooks'>('explorer');
   const [selectedWorkflowId, setSelectedWorkflowId] = useState(workflows[0]?.id || '');
   const [explainWorkflowId, setExplainWorkflowId] = useState<string | null>(null);
   const [retryingExecId, setRetryingExecId] = useState<string | null>(null);
   // Workflow folders & organization state
   const [folders, setFolders] = useState<WorkflowFolder[]>([]);
-  const [selectedFolder, setSelectedFolder] = useState<FolderSelection>('all');
-  const [showOrganizer, setShowOrganizer] = useState(true);
+  const [selectedFolder, setSelectedFolder] = useState<ExplorerLocation>('all');
   const [renameTarget, setRenameTarget] = useState<Workflow | null>(null);
   const [moveTarget, setMoveTarget] = useState<Workflow | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Workflow | null>(null);
@@ -197,6 +197,7 @@ export function AutomationPage({
     const res = await api.createWorkflowFolder(tenantId, data);
     setFolders((prev) => [...prev, res.folder]);
     toast(isAr ? `تم إنشاء المجلد "${res.folder.name}"` : `Created folder "${res.folder.name}"`);
+    return res.folder;
   };
 
   const handleUpdateFolder = async (
@@ -614,6 +615,7 @@ export function AutomationPage({
           <div className="flex items-center gap-1 p-0.5 rounded-lg" style={{ backgroundColor: 'var(--ar-surface-muted)' }}>
             {(
               [
+                ['explorer', isAr ? 'المجلدات والملفات' : 'Explorer', FolderOpen],
                 ['builder', isAr ? 'مصمم المخططات' : 'Visual Builder', WorkflowIcon],
                 ['templates', isAr ? 'القوالب والاقتراحات' : 'Templates & Ideas', Sparkles],
                 ['executions', isAr ? `السجلات (${durableExecutions.length})` : `Executions (${durableExecutions.length})`, Activity],
@@ -642,12 +644,13 @@ export function AutomationPage({
             <>
               <button
                 type="button"
-                onClick={() => setShowOrganizer((v) => !v)}
-                className="p-1.5 rounded-lg border cursor-pointer"
+                onClick={() => setSection('explorer')}
+                className="px-2.5 py-1.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
                 style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-text-secondary)' }}
-                title={showOrganizer ? (isAr ? 'إخفاء المجلدات' : 'Hide Folders') : (isAr ? 'إظهار المجلدات' : 'Show Folders')}
+                title={isAr ? 'العودة إلى مستكشف المجلدات' : 'Back to Explorer'}
               >
-                {showOrganizer ? <PanelLeftClose className="w-3.5 h-3.5" /> : <PanelLeftOpen className="w-3.5 h-3.5" />}
+                <FolderOpen className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">{isAr ? 'المجلدات' : 'Explorer'}</span>
               </button>
               <select
                 value={activeWorkflow?.id || ''}
@@ -762,27 +765,41 @@ export function AutomationPage({
 
       {/* Main Content */}
       <div className="flex-1 min-h-0 overflow-hidden flex">
-        {section === 'builder' && showOrganizer && (
-          <WorkflowOrganizerSidebar
-            lang={lang}
-            folders={folders}
-            workflows={workflows}
-            selectedFolder={selectedFolder}
-            selectedWorkflowId={activeWorkflow?.id || ''}
-            onSelectFolder={setSelectedFolder}
-            onSelectWorkflow={setSelectedWorkflowId}
-            onCreateFolder={handleCreateFolder}
-            onUpdateFolder={handleUpdateFolder}
-            onDeleteFolder={handleDeleteFolder}
-            onMoveWorkflow={handleMoveWorkflow}
-            onRequestRenameWorkflow={setRenameTarget}
-            onRequestMoveWorkflow={setMoveTarget}
-            onDuplicateWorkflow={onDuplicateWorkflow}
-            onArchiveWorkflow={handleArchiveWorkflow}
-            onRestoreWorkflow={handleRestoreWorkflow}
-            onRequestDeleteWorkflow={setDeleteTarget}
-          />
-        )}
+        {section === 'explorer' ? (
+          <div className="flex-1 min-w-0 min-h-0 overflow-hidden p-3 flex flex-col">
+            <WorkflowExplorer
+              lang={lang}
+              folders={folders}
+              workflows={workflows}
+              location={selectedFolder}
+              onChangeLocation={setSelectedFolder}
+              onRefresh={async () => {
+                await Promise.all([loadFolders(), loadRegistries()]);
+              }}
+              onOpenWorkflow={(id) => {
+                setSelectedWorkflowId(id);
+                setSection('builder');
+              }}
+              onCreateFolder={handleCreateFolder}
+              onUpdateFolder={handleUpdateFolder}
+              onDeleteFolder={handleDeleteFolder}
+              onCreateWorkflow={async (folderId) => {
+                await onCreateWorkflow({
+                  name: `Workflow ${workflows.length + 1}`,
+                  triggerType: 'message.incoming.received',
+                  folderId,
+                });
+              }}
+              onRenameWorkflow={handleRenameWorkflow}
+              onMoveWorkflow={handleMoveWorkflow}
+              onRequestMoveWorkflow={setMoveTarget}
+              onDuplicateWorkflow={onDuplicateWorkflow}
+              onArchiveWorkflow={handleArchiveWorkflow}
+              onRestoreWorkflow={handleRestoreWorkflow}
+              onRequestDeleteWorkflow={setDeleteTarget}
+            />
+          </div>
+        ) : (
         <div className="flex-1 min-w-0 min-h-0 overflow-hidden p-3 flex flex-col gap-2">
         {section === 'builder' && (
           <>
@@ -1081,6 +1098,7 @@ export function AutomationPage({
           </div>
         )}
         </div>
+        )}
       </div>
 
       {validationResult && (
