@@ -339,7 +339,7 @@ reg({
     { key: 'confirmed', label: 'Confirm Permanent Delete', type: 'boolean', required: true },
   ],
   outputSchema: [{ key: 'deleted', label: 'Deleted', type: 'boolean' }],
-  requiredPermissions: ['contacts:delete'],
+  requiredPermissions: ['contacts:write'],
   sensitive: true,
   requiresConfirmation: true,
   execute: (p, ctx) => {
@@ -897,7 +897,7 @@ reg({
     { key: 'duplicateContactId', label: 'Duplicate Contact ID', type: 'string', required: true, supportsVariables: true },
   ],
   outputSchema: [{ key: 'merged_into', label: 'Primary Contact ID', type: 'string' }],
-  requiredPermissions: ['contacts:write', 'contacts:delete'],
+  requiredPermissions: ['contacts:write'],
   sensitive: true,
   execute: (p, ctx) => {
     const primary = findContact(ctx, p.primaryContactId);
@@ -1329,7 +1329,7 @@ reg({
     { key: 'connected', label: 'Connected', type: 'boolean' },
     { key: 'status', label: 'Session Status', type: 'string' },
   ],
-  requiredPermissions: ['whatsapp:read'],
+  requiredPermissions: ['whatsapp:view_status'],
   execute: (_p, ctx) => {
     const sess = ctx.store.sessions.find((s) => s.tenantId === ctx.tenantId);
     const connected = isLiveSocketConnected(ctx.tenantId);
@@ -1347,7 +1347,7 @@ reg({
     { key: 'phone_number', label: 'Phone Number', type: 'string' },
     { key: 'status', label: 'Status', type: 'string' },
   ],
-  requiredPermissions: ['whatsapp:read'],
+  requiredPermissions: ['whatsapp:view_status'],
   execute: (_p, ctx) => {
     const sess = ctx.store.sessions.find((s) => s.tenantId === ctx.tenantId);
     return {
@@ -1409,7 +1409,7 @@ reg({
     { key: 'opportunity_id', label: 'Opportunity ID', type: 'string' },
     { key: 'stage_id', label: 'Stage ID', type: 'string' },
   ],
-  requiredPermissions: ['pipelines:write'],
+  requiredPermissions: ['opportunities:write'],
   idempotencyPolicy: 'required',
   execute: (p, ctx) => {
     const pipeline =
@@ -1457,7 +1457,7 @@ reg({
     { key: 'opportunity_id', label: 'First Opportunity ID', type: 'string' },
     { key: 'count', label: 'Count', type: 'number' },
   ],
-  requiredPermissions: ['pipelines:read'],
+  requiredPermissions: ['opportunities:read'],
   execute: (p, ctx) => {
     const cid = String(p.contactId || ctx.contactId || '');
     const list = ctx.store.opportunities.filter((o) => o.tenantId === ctx.tenantId && (!cid || o.contactId === cid));
@@ -1475,7 +1475,7 @@ reg({
     { key: 'stageId', label: 'Target Stage ID', type: 'string', required: true, dynamicSource: 'stages' },
   ],
   outputSchema: [{ key: 'stage_id', label: 'New Stage ID', type: 'string' }],
-  requiredPermissions: ['pipelines:write'],
+  requiredPermissions: ['opportunities:write'],
   execute: (p, ctx) => {
     const opp = p.opportunityId
       ? ctx.store.opportunities.find((o) => o.id === String(p.opportunityId) && o.tenantId === ctx.tenantId)
@@ -1500,7 +1500,7 @@ reg({
     { key: 'value', label: 'New Value', type: 'number', required: true },
   ],
   outputSchema: [{ key: 'value', label: 'Value', type: 'number' }],
-  requiredPermissions: ['pipelines:write'],
+  requiredPermissions: ['opportunities:write'],
   execute: (p, ctx) => {
     const opp = p.opportunityId
       ? ctx.store.opportunities.find((o) => o.id === String(p.opportunityId) && o.tenantId === ctx.tenantId)
@@ -1527,7 +1527,7 @@ for (const [id, label, targetStatus] of [
     description: `Set opportunity status to ${targetStatus}.`,
     inputFields: [{ key: 'opportunityId', label: 'Opportunity ID (optional)', type: 'string', supportsVariables: true }],
     outputSchema: [{ key: 'status', label: 'Status', type: 'string' }],
-    requiredPermissions: ['pipelines:write'],
+    requiredPermissions: ['opportunities:write'],
     execute: (p, ctx) => {
       const opp = p.opportunityId
         ? ctx.store.opportunities.find((o) => o.id === String(p.opportunityId) && o.tenantId === ctx.tenantId)
@@ -1553,7 +1553,7 @@ reg({
     { key: 'confirmed', label: 'Confirm Delete', type: 'boolean', required: true },
   ],
   outputSchema: [{ key: 'deleted', label: 'Deleted', type: 'boolean' }],
-  requiredPermissions: ['pipelines:write'],
+  requiredPermissions: ['opportunities:write'],
   sensitive: true,
   requiresConfirmation: true,
   execute: (p, ctx) => {
@@ -2277,7 +2277,7 @@ reg({
     { key: 'mediaType', label: 'Media Type', type: 'string' },
     { key: 'reason', label: 'Reason', type: 'string' },
   ],
-  requiredPermissions: ['social:read'],
+  requiredPermissions: ['workflows:read'],
   execute: (p) => {
     const mime = String(p.mimeType || '').trim().toLowerCase();
     const platform = String(p.platform || 'instagram').trim().toLowerCase();
@@ -2321,7 +2321,7 @@ reg({
     { key: 'caption', label: 'Generated Caption', type: 'string' },
     { key: 'hashtags', label: 'Hashtags', type: 'string' },
   ],
-  requiredPermissions: ['social:write'],
+  requiredPermissions: ['workflows:manage'],
   execute: async (p, ctx) => {
     const topic = String(p.topic || '').trim();
     if (!topic) return { ok: false, error: 'Topic / file name is required.' };
@@ -2372,7 +2372,7 @@ reg({
     { key: 'contentId', label: 'Content Item ID', type: 'string' },
     { key: 'status', label: 'Status', type: 'string' },
   ],
-  requiredPermissions: ['social:write'],
+  requiredPermissions: ['workflows:manage'],
   execute: async (p, ctx) => {
     const accountId = String(p.accountId || '').trim();
     const driveFileId = String(p.driveFileId || '').trim();
@@ -2434,7 +2434,7 @@ reg({
     { key: 'contentId', label: 'Content Item ID', type: 'string' },
     { key: 'status', label: 'Status', type: 'string' },
   ],
-  requiredPermissions: ['social:write'],
+  requiredPermissions: ['workflows:manage'],
   execute: (p, ctx) => {
     const item = findContentItemById(String(p.contentId || '').trim());
     if (!item || item.tenantId !== ctx.tenantId) return { ok: false, error: 'Content item not found in this workspace.' };
@@ -2464,7 +2464,7 @@ reg({
     { key: 'note', label: 'Approval Note', type: 'string', supportsVariables: true },
   ],
   outputSchema: [{ key: 'status', label: 'Status', type: 'string' }],
-  requiredPermissions: ['social:write'],
+  requiredPermissions: ['workflows:manage'],
   execute: (p, ctx) => {
     const item = findContentItemById(String(p.contentId || '').trim());
     if (!item || item.tenantId !== ctx.tenantId) return { ok: false, error: 'Content item not found in this workspace.' };
@@ -2495,7 +2495,7 @@ reg({
     { key: 'note', label: 'Rejection Reason', type: 'string', supportsVariables: true },
   ],
   outputSchema: [{ key: 'status', label: 'Status', type: 'string' }],
-  requiredPermissions: ['social:write'],
+  requiredPermissions: ['workflows:manage'],
   execute: (p, ctx) => {
     const item = findContentItemById(String(p.contentId || '').trim());
     if (!item || item.tenantId !== ctx.tenantId) return { ok: false, error: 'Content item not found in this workspace.' };
@@ -2527,7 +2527,7 @@ reg({
     { key: 'message', label: 'Message', type: 'text', supportsVariables: true },
   ],
   outputSchema: [{ key: 'notifiedCount', label: 'Notified Count', type: 'number' }],
-  requiredPermissions: ['social:write'],
+  requiredPermissions: ['workflows:manage'],
   execute: (p, ctx) => {
     const contentId = String(p.contentId || '').trim();
     const msg = String(p.message || `Social post ${contentId} is waiting for your approval.`).trim();
@@ -2563,7 +2563,7 @@ reg({
     { key: 'contentId', label: 'Content Item ID', type: 'string', required: true, supportsVariables: true },
   ],
   outputSchema: [{ key: 'status', label: 'Status', type: 'string' }],
-  requiredPermissions: ['social:write'],
+  requiredPermissions: ['workflows:manage'],
   execute: async (p, ctx) => {
     const item = findContentItemById(String(p.contentId || '').trim());
     if (!item || item.tenantId !== ctx.tenantId) return { ok: false, error: 'Content item not found in this workspace.' };
@@ -2587,7 +2587,7 @@ reg({
     { key: 'contentId', label: 'Content Item ID', type: 'string', required: true, supportsVariables: true },
   ],
   outputSchema: [{ key: 'status', label: 'Status', type: 'string' }],
-  requiredPermissions: ['social:write'],
+  requiredPermissions: ['workflows:manage'],
   execute: async (p, ctx) => {
     const item = findContentItemById(String(p.contentId || '').trim());
     if (!item || item.tenantId !== ctx.tenantId) return { ok: false, error: 'Content item not found in this workspace.' };
@@ -2610,7 +2610,7 @@ reg({
     { key: 'message', label: 'Message', type: 'text', required: true, supportsVariables: true },
   ],
   outputSchema: [{ key: 'notifiedCount', label: 'Notified Count', type: 'number' }],
-  requiredPermissions: ['social:read'],
+  requiredPermissions: ['workflows:read'],
   execute: (p, ctx) => {
     const contentId = String(p.contentId || '').trim();
     if (ctx.testMode) return { ok: true, simulated: true, output: { notifiedCount: 1 } };

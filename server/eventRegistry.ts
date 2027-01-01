@@ -1213,7 +1213,7 @@ const BUILT_IN_EVENTS: RegisteredEventDefinition[] = [
     available: true,
     availabilityStatus: 'implemented',
     source: 'whatsapp',
-    requiredPermissions: ['whatsapp:read'],
+    requiredPermissions: ['whatsapp:view_status'],
     examplePayload: { messageType: 'image', contactName: 'Sara', channel: 'whatsapp_private' },
   }),
   makeEvent({
@@ -1232,7 +1232,7 @@ const BUILT_IN_EVENTS: RegisteredEventDefinition[] = [
     available: true,
     availabilityStatus: 'implemented',
     source: 'whatsapp',
-    requiredPermissions: ['whatsapp:read'],
+    requiredPermissions: ['whatsapp:view_status'],
     examplePayload: { messageId: 'm_101', deliveryStatus: 'delivered', channel: 'whatsapp_private' },
   }),
   makeEvent({
@@ -1251,7 +1251,7 @@ const BUILT_IN_EVENTS: RegisteredEventDefinition[] = [
     available: true,
     availabilityStatus: 'implemented',
     source: 'whatsapp',
-    requiredPermissions: ['whatsapp:read'],
+    requiredPermissions: ['whatsapp:view_status'],
     examplePayload: { messageId: 'm_101', deliveryStatus: 'read', channel: 'whatsapp_private' },
   }),
   makeEvent({
@@ -1270,7 +1270,7 @@ const BUILT_IN_EVENTS: RegisteredEventDefinition[] = [
     available: true,
     availabilityStatus: 'implemented',
     source: 'whatsapp',
-    requiredPermissions: ['whatsapp:read'],
+    requiredPermissions: ['whatsapp:view_status'],
     examplePayload: { messageType: 'image', senderName: 'Ali', channel: 'whatsapp_group' },
   }),
 
@@ -2261,7 +2261,7 @@ const BUILT_IN_EVENTS: RegisteredEventDefinition[] = [
     available: true,
     availabilityStatus: 'implemented',
     source: 'crm',
-    requiredPermissions: ['conversations:read'],
+    requiredPermissions: ['conversations:private_read'],
     examplePayload: { conversationId: 'conv_501', messageText: 'Hi', direction: 'incoming' },
   }),
   makeEvent({
@@ -2275,7 +2275,7 @@ const BUILT_IN_EVENTS: RegisteredEventDefinition[] = [
     available: true,
     availabilityStatus: 'implemented',
     source: 'crm',
-    requiredPermissions: ['conversations:read'],
+    requiredPermissions: ['conversations:private_read'],
     examplePayload: { conversationId: 'conv_501', messageText: 'Hello!', direction: 'outgoing' },
   }),
   makeEvent({
@@ -2289,7 +2289,7 @@ const BUILT_IN_EVENTS: RegisteredEventDefinition[] = [
     available: true,
     availabilityStatus: 'implemented',
     source: 'crm',
-    requiredPermissions: ['conversations:read'],
+    requiredPermissions: ['conversations:private_read'],
     examplePayload: { conversationId: 'conv_501', messageText: 'Thanks, confirmed', senderType: 'customer' },
   }),
   // WhatsApp
@@ -2305,7 +2305,7 @@ const BUILT_IN_EVENTS: RegisteredEventDefinition[] = [
     available: true,
     availabilityStatus: 'implemented',
     source: 'whatsapp',
-    requiredPermissions: ['conversations:read'],
+    requiredPermissions: ['conversations:private_read'],
     examplePayload: { channel: 'whatsapp_private', direction: 'outgoing', messageText: 'Order confirmed' },
   }),
   makeEvent({
@@ -2320,7 +2320,7 @@ const BUILT_IN_EVENTS: RegisteredEventDefinition[] = [
     available: true,
     availabilityStatus: 'implemented',
     source: 'whatsapp',
-    requiredPermissions: ['conversations:read'],
+    requiredPermissions: ['conversations:group_read'],
     examplePayload: { channel: 'whatsapp_group', groupId: '12036304@g.us', messageText: 'Update please' },
   }),
   makeEvent({
