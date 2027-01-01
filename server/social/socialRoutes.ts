@@ -186,6 +186,19 @@ import {
 } from '../storage/driveContentRoutes.ts';
 import { formatLimitBytes, PLATFORM_MEDIA_LIMITS } from '../../src/lib/socialMediaLimits.ts';
 import {
+  cleanupOrphanedSocialTempFiles,
+  ensureTenantMediaDir,
+  EXT_TO_SOCIAL_MIME,
+  generateTempStorageKey,
+  normalizeImageForPlatform,
+  normalizeVideoForPlatform,
+  probeMediaFile,
+  resolveSafeTenantFilePath,
+  safeDeleteTempMediaFile,
+  sanitizeAndClassifySocialUpload,
+  TEMP_SOCIAL_MEDIA_MAX_BYTES,
+} from './mediaNormalizer.ts';
+import {
   decryptSocialToken,
   deleteContentItem,
   deleteSocialAccountRecord,
@@ -2741,26 +2754,8 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
   };
 
   const SOCIAL_MEDIA_MIME_EXT_CONTENT_TYPE: Record<string, string> = {
-    jpg: 'image/jpeg',
-    jpeg: 'image/jpeg',
-    png: 'image/png',
-    webp: 'image/webp',
-    gif: 'image/gif',
-    mp4: 'video/mp4',
-    mov: 'video/quicktime',
-    webm: 'video/webm',
+    ...EXT_TO_SOCIAL_MIME,
   };
-
-  const ALLOWED_SOCIAL_UPLOAD_MIMES = new Set([
-    'image/jpeg',
-    'image/jpg',
-    'image/png',
-    'image/webp',
-    'image/gif',
-    'video/mp4',
-    'video/quicktime',
-    'video/webm',
-  ]);
 
   const resolvePublicBaseOrigin = (): string | null => {
     const raw = (process.env.PUBLIC_APP_URL || process.env.APP_URL || '').trim().replace(/\/+$/, '');
@@ -2789,6 +2784,32 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     return url;
   };
 
+  const buildUploadedAttachmentPayload = (params: {
+    tenantId: string;
+    id: string;
+    storageKey: string;
+    mediaType: 'image' | 'video';
+    mimeType: string;
+    fileName: string;
+    sizeBytes: number;
+  }): SocialMediaAttachment => {
+    const exp = Math.floor(Date.now() / 1000) + 30 * 24 * 60 * 60; // 30 days for scheduled posts
+    const sig = signSocialMediaUrl(params.tenantId, params.storageKey, exp);
+    const relativePath = `/api/v1/social/media/${encodeURIComponent(params.tenantId)}/${encodeURIComponent(params.storageKey)}?exp=${exp}&sig=${sig}`;
+    const publicOrigin = resolvePublicBaseOrigin();
+    return {
+      id: params.id,
+      type: params.mediaType,
+      url: publicOrigin ? `${publicOrigin}${relativePath}` : relativePath,
+      previewUrl: relativePath,
+      storageKey: params.storageKey,
+      mimeType: params.mimeType,
+      fileName: params.fileName,
+      sizeBytes: params.sizeBytes,
+      source: 'upload',
+    };
+  };
+
   app.post(
     '/api/v1/social/media/upload',
     express.json({ limit: '38mb' }),
@@ -2801,11 +2822,9 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         mimeType?: string;
         dataBase64?: string;
       };
-      const cleanMime = String(mimeType || '').split(';')[0].trim().toLowerCase();
-      if (!ALLOWED_SOCIAL_UPLOAD_MIMES.has(cleanMime)) {
-        return res.status(400).json({
-          error: 'Unsupported media format. Upload JPEG, PNG, WebP, GIF images or MP4, MOV, WebM videos.',
-        });
+      const classified = sanitizeAndClassifySocialUpload(fileName, mimeType);
+      if (!classified.ok) {
+        return res.status(400).json({ error: classified.error });
       }
       if (typeof dataBase64 !== 'string' || !dataBase64.trim()) {
         return res.status(400).json({ error: 'Missing file data.' });
@@ -2813,7 +2832,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       const stripped = dataBase64.replace(/^data:[^;]+;base64,/, '').trim();
       const maxEncodedLen = Math.ceil((25 * 1024 * 1024 * 4) / 3) + 128;
       if (stripped.length > maxEncodedLen) {
-        return res.status(413).json({ error: 'Media file exceeds maximum allowed size (25 MB).' });
+        return res.status(413).json({ error: 'Media file exceeds maximum allowed size (25 MB) for base64 upload. Use direct streaming upload instead.' });
       }
       let buffer: Buffer;
       try {
@@ -2826,32 +2845,20 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       }
 
       try {
-        const asset = socialMediaStorage.saveBuffer({
+        const tenantDir = ensureTenantMediaDir(socialMediaStorage.baseDir, auth.tenantId);
+        const storageKey = generateTempStorageKey('soc', classified.ext);
+        const filePath = path.join(tenantDir, storageKey);
+        fs.writeFileSync(filePath, buffer);
+        const attachment = buildUploadedAttachmentPayload({
           tenantId: auth.tenantId,
-          buffer,
-          mimeType: cleanMime,
-          originalFileName: typeof fileName === 'string' ? fileName : undefined,
-          kind: 'message_media',
-          validateStrict: true,
+          id: `soc_${crypto.randomBytes(6).toString('hex')}`,
+          storageKey,
+          mediaType: classified.mediaType,
+          mimeType: classified.mimeType,
+          fileName: classified.fileName,
+          sizeBytes: buffer.length,
         });
-        const exp = Math.floor(Date.now() / 1000) + 30 * 24 * 60 * 60; // 30 days for scheduled posts
-        const sig = signSocialMediaUrl(auth.tenantId, asset.storageKey, exp);
-        const relativePath = `/api/v1/social/media/${encodeURIComponent(auth.tenantId)}/${encodeURIComponent(asset.storageKey)}?exp=${exp}&sig=${sig}`;
-        const publicOrigin = resolvePublicBaseOrigin();
-        const mediaType: 'image' | 'video' = cleanMime.startsWith('video/') ? 'video' : 'image';
-        return res.status(201).json({
-          attachment: {
-            id: asset.id,
-            type: mediaType,
-            url: publicOrigin ? `${publicOrigin}${relativePath}` : relativePath,
-            previewUrl: relativePath,
-            storageKey: asset.storageKey,
-            mimeType: cleanMime,
-            fileName: asset.fileName,
-            sizeBytes: asset.sizeBytes,
-            source: 'upload' as const,
-          } satisfies SocialMediaAttachment,
-        });
+        return res.status(201).json({ attachment });
       } catch (err) {
         return res.status(400).json({
           error: err instanceof Error ? err.message : 'Failed to store uploaded media.',
@@ -2860,10 +2867,163 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     }
   );
 
-  app.get('/api/v1/social/media/:tenantId/:storageKey', (req, res) => {
+  // Direct raw binary streaming upload for temporary server storage (up to 5 GB, any image/video format).
+  // Files are normalized automatically at publish time and immediately deleted after publishing succeeds.
+  app.post(
+    '/api/v1/social/media/upload-stream',
+    requireAuth,
+    requireSocialOperations,
+    async (req, res) => {
+      // Disable default HTTP timeouts so multi-GB video uploads can stream to completion
+      req.setTimeout(0);
+      res.setTimeout(0);
+      const auth = req.auth!;
+      const rawNameHeader = String(req.headers['x-file-name'] || '');
+      let decodedName = 'upload';
+      try {
+        decodedName = rawNameHeader ? decodeURIComponent(rawNameHeader) : 'upload';
+      } catch {
+        decodedName = rawNameHeader || 'upload';
+      }
+      const rawMimeHeader = String(req.headers['x-file-mime'] || req.headers['content-type'] || '');
+      const classified = sanitizeAndClassifySocialUpload(decodedName, rawMimeHeader);
+      if (!classified.ok) {
+        req.resume();
+        return res.status(400).json({ error: classified.error });
+      }
+
+      const contentLengthHeader = Number(req.headers['content-length'] || 0);
+      if (Number.isFinite(contentLengthHeader) && contentLengthHeader > TEMP_SOCIAL_MEDIA_MAX_BYTES) {
+        req.resume();
+        return res.status(413).json({
+          error: `Media file exceeds the temporary upload limit (${formatLimitBytes(TEMP_SOCIAL_MEDIA_MAX_BYTES)}).`,
+        });
+      }
+
+      let tenantDir: string;
+      try {
+        tenantDir = ensureTenantMediaDir(socialMediaStorage.baseDir, auth.tenantId);
+      } catch (err) {
+        req.resume();
+        return res.status(400).json({ error: err instanceof Error ? err.message : 'Invalid tenant storage.' });
+      }
+
+      const storageKey = generateTempStorageKey('soc', classified.ext);
+      const filePath = path.join(tenantDir, storageKey);
+      let bytesWritten = 0;
+      let finished = false;
+      let aborted = false;
+
+      const unlinkSafely = () => {
+        try {
+          if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+        } catch {
+          // ignore
+        }
+      };
+
+      const writeStream = fs.createWriteStream(filePath);
+
+      const failAndRespond = (status: number, message: string) => {
+        if (finished) return;
+        finished = true;
+        aborted = true;
+        writeStream.destroy();
+        unlinkSafely();
+        if (!res.headersSent) {
+          res.status(status).json({ error: message });
+        }
+      };
+
+      req.on('aborted', () => {
+        if (!finished) {
+          aborted = true;
+          writeStream.destroy();
+          unlinkSafely();
+        }
+      });
+
+      writeStream.on('error', () => {
+        failAndRespond(500, 'Failed to write temporary media file.');
+      });
+
+      req.on('data', (chunk: Buffer) => {
+        if (aborted || finished) return;
+        bytesWritten += chunk.length;
+        if (bytesWritten > TEMP_SOCIAL_MEDIA_MAX_BYTES) {
+          req.unpipe(writeStream);
+          req.resume();
+          failAndRespond(
+            413,
+            `Media file exceeds the temporary upload limit (${formatLimitBytes(TEMP_SOCIAL_MEDIA_MAX_BYTES)}).`
+          );
+        }
+      });
+
+      req.on('error', () => {
+        failAndRespond(400, 'Upload stream was interrupted.');
+      });
+
+      writeStream.on('finish', () => {
+        void (async () => {
+          if (aborted || finished) return;
+          if (bytesWritten <= 0) {
+            failAndRespond(400, 'Uploaded file is empty.');
+            return;
+          }
+          try {
+            const probed = await probeMediaFile(filePath);
+            // Reject obviously spoofed non-media binaries when neither ffprobe nor ImageMagick recognizes them
+            if (probed.kind === 'unknown') {
+              // Double-check magic bytes for exotic images/videos before rejecting
+              const fd = fs.openSync(filePath, 'r');
+              const head = Buffer.alloc(16);
+              fs.readSync(fd, head, 0, 16, 0);
+              fs.closeSync(fd);
+              const hex = head.toString('hex');
+              const textHead = head.toString('utf8').toLowerCase();
+              const looksLikeScriptOrHtml =
+                textHead.startsWith('<html') ||
+                textHead.startsWith('<!doc') ||
+                textHead.startsWith('<svg') ||
+                textHead.startsWith('<?xml') ||
+                textHead.startsWith('<?php') ||
+                textHead.startsWith('#!') ||
+                hex.startsWith('4d5a') || // MZ executable
+                hex.startsWith('7f454c46'); // ELF executable
+              if (looksLikeScriptOrHtml) {
+                failAndRespond(400, 'Uploaded file is not a valid image or video.');
+                return;
+              }
+            }
+            const detectedType: 'image' | 'video' =
+              probed.kind === 'video' ? 'video' : probed.kind === 'image' ? 'image' : classified.mediaType;
+            finished = true;
+            const attachment = buildUploadedAttachmentPayload({
+              tenantId: auth.tenantId,
+              id: `soc_${crypto.randomBytes(6).toString('hex')}`,
+              storageKey,
+              mediaType: detectedType,
+              mimeType: classified.mimeType,
+              fileName: classified.fileName,
+              sizeBytes: bytesWritten,
+            });
+            return res.status(201).json({ attachment });
+          } catch {
+            failAndRespond(500, 'Failed to process uploaded media.');
+          }
+        })();
+      });
+
+      req.pipe(writeStream);
+    }
+  );
+
+  const handleServeSocialMedia = (req: Request, res: Response) => {
     const rawTenant = String(req.params.tenantId || '');
     const rawKey = String(req.params.storageKey || '');
-    if (!/^[a-zA-Z0-9_-]+$/.test(rawTenant) || !/^[a-zA-Z0-9_-]+\.[a-z0-9]{1,8}$/i.test(rawKey)) {
+    const resolved = resolveSafeTenantFilePath(socialMediaStorage.baseDir, rawTenant, rawKey);
+    if (!resolved) {
       return res.status(400).json({ error: 'Invalid media identifier.' });
     }
     const ext = path.extname(rawKey).replace(/^\./, '').toLowerCase();
@@ -2877,18 +3037,45 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     const sigValid = exp && sig ? verifySocialMediaSignature(rawTenant, rawKey, exp, sig) : false;
 
     const serveFile = () => {
-      const tenantDir = path.resolve(socialMediaStorage.baseDir, rawTenant);
-      const resolved = path.resolve(tenantDir, path.basename(rawKey));
-      if (!resolved.startsWith(tenantDir + path.sep)) {
-        return res.status(403).json({ error: 'Forbidden.' });
-      }
       if (!fs.existsSync(resolved)) {
         return res.status(404).json({ error: 'Media file not found.' });
       }
+      const stat = fs.statSync(resolved);
+      const total = stat.size;
       res.setHeader('Content-Type', contentType);
       res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader('Cache-Control', 'public, max-age=86400');
-      return res.sendFile(resolved);
+
+      const rangeHeader = String(req.headers.range || '');
+      if (rangeHeader && /^bytes=/i.test(rangeHeader)) {
+        const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+        if (match) {
+          const start = match[1] ? Number(match[1]) : 0;
+          const end = match[2] ? Math.min(Number(match[2]), total - 1) : total - 1;
+          if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && start <= end && start < total) {
+            res.status(206);
+            res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+            res.setHeader('Content-Length', String(end - start + 1));
+            if (req.method === 'HEAD') return res.end();
+            const stream = fs.createReadStream(resolved, { start, end });
+            stream.on('error', () => {
+              if (!res.headersSent) res.status(500).end();
+            });
+            return stream.pipe(res);
+          }
+          res.setHeader('Content-Range', `bytes */${total}`);
+          return res.status(416).end();
+        }
+      }
+
+      res.setHeader('Content-Length', String(total));
+      if (req.method === 'HEAD') return res.end();
+      const stream = fs.createReadStream(resolved);
+      stream.on('error', () => {
+        if (!res.headersSent) res.status(500).end();
+      });
+      return stream.pipe(res);
     };
 
     if (sigValid) {
@@ -2901,7 +3088,10 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       }
       return serveFile();
     });
-  });
+  };
+
+  app.get('/api/v1/social/media/:tenantId/:storageKey', handleServeSocialMedia);
+  app.head('/api/v1/social/media/:tenantId/:storageKey', handleServeSocialMedia);
 
   // ==================== POSTS / PUBLISHING / COMMENTS / INSIGHTS ====================
 
@@ -3740,11 +3930,17 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       }
 
       const url = String(obj.url || '').trim();
-      if (!url) continue;
+      const hasSafeStorageKey =
+        typeof obj.storageKey === 'string' && /^[a-zA-Z0-9_-]+\.[a-z0-9]{1,8}$/i.test(obj.storageKey);
+      if (!url && !(obj.source === 'upload' && hasSafeStorageKey)) continue;
       const isStorageUrl = url.startsWith('/api/v1/storage/signed/');
-      const isInternalUpload = url.startsWith('/api/v1/social/media/') || isStorageUrl;
-      if (!isInternalUpload && !isValidPublicHttpsUrl(url)) {
+      const isExplicitUpload = obj.source === 'upload' && hasSafeStorageKey;
+      const isInternalUpload = url.startsWith('/api/v1/social/media/') || isStorageUrl || isExplicitUpload;
+      if (url && !isInternalUpload && !isValidPublicHttpsUrl(url)) {
         return { ok: false, error: `Invalid media URL: ${url.slice(0, 80)}. Use a Google Drive file, uploaded file, or public HTTP/HTTPS URL.` };
+      }
+      if (url && isExplicitUpload && !url.startsWith('/api/v1/social/media/') && !isValidPublicHttpsUrl(url)) {
+        return { ok: false, error: `Invalid media URL: ${url.slice(0, 80)}.` };
       }
       const previewUrl =
         typeof obj.previewUrl === 'string' &&
@@ -3752,20 +3948,20 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
           obj.previewUrl.startsWith('/api/v1/storage/signed/') ||
           obj.previewUrl.startsWith('/api/v1/drive/preview/'))
           ? obj.previewUrl
-          : isInternalUpload
+          : isInternalUpload && url
             ? url
             : undefined;
       cleaned.push({
         id: typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : `med_${crypto.randomBytes(6).toString('hex')}`,
         type,
-        url,
+        url: url || previewUrl || '',
         ...(previewUrl ? { previewUrl } : {}),
-        ...(typeof obj.storageKey === 'string' ? { storageKey: obj.storageKey } : {}),
+        ...(hasSafeStorageKey ? { storageKey: String(obj.storageKey) } : {}),
         ...(typeof obj.storageFileId === 'string' && obj.storageFileId.trim() ? { storageFileId: obj.storageFileId.trim() } : {}),
         ...(typeof obj.mimeType === 'string' ? { mimeType: obj.mimeType } : {}),
         ...(typeof obj.fileName === 'string' ? { fileName: obj.fileName.slice(0, 140) } : {}),
         ...(typeof obj.sizeBytes === 'number' && Number.isFinite(obj.sizeBytes) ? { sizeBytes: obj.sizeBytes } : {}),
-        source: obj.source === 'storage' || isStorageUrl ? 'storage' : obj.source === 'upload' || isInternalUpload ? 'upload' : 'url',
+        source: obj.source === 'storage' || isStorageUrl ? 'storage' : isExplicitUpload || isInternalUpload ? 'upload' : 'url',
       });
     }
     return { ok: true, media: cleaned };
@@ -3858,11 +4054,229 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     return 'failed';
   };
 
+  const isPrivateOrLocalHost = (urlStr: string): boolean => {
+    try {
+      const parsed = new URL(urlStr);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return true;
+      const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+      if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) return true;
+      if (host === '::1' || host === '0.0.0.0' || host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80:')) return true;
+      const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+      if (ipv4) {
+        const a = Number(ipv4[1]);
+        const b = Number(ipv4[2]);
+        if (a === 10 || a === 127 || a === 0) return true;
+        if (a === 169 && b === 254) return true;
+        if (a === 172 && b >= 16 && b <= 31) return true;
+        if (a === 192 && b === 168) return true;
+      }
+      return false;
+    } catch {
+      return true;
+    }
+  };
+
+  const trackNormTempKey = (runTempKeys: string[], storageKey: string | undefined) => {
+    if (storageKey && /^norm_[0-9]+_[a-f0-9]+\.[a-z0-9]+$/i.test(storageKey)) {
+      runTempKeys.push(storageKey);
+    }
+  };
+
+  const buildSignedTempMediaUrl = (tenantId: string, storageKey: string): string => {
+    const exp = Math.floor(Date.now() / 1000) + 2 * 60 * 60; // 2 hours for Meta crawler
+    const sig = signSocialMediaUrl(tenantId, storageKey, exp);
+    const relativePath = `/api/v1/social/media/${encodeURIComponent(tenantId)}/${encodeURIComponent(storageKey)}?exp=${exp}&sig=${sig}`;
+    return resolveAbsoluteMediaUrlForProvider(relativePath);
+  };
+
+  const createLocalFileChunkReader = (filePath: string) => {
+    return async (start: number, endInclusive: number): Promise<Buffer> => {
+      const len = endInclusive - start + 1;
+      if (len <= 0) return Buffer.alloc(0);
+      const fd = fs.openSync(filePath, 'r');
+      try {
+        const buf = Buffer.allocUnsafe(len);
+        const bytesRead = fs.readSync(fd, buf, 0, len, start);
+        return bytesRead === len ? buf : buf.subarray(0, bytesRead);
+      } finally {
+        fs.closeSync(fd);
+      }
+    };
+  };
+
+  const downloadSafeUrlToTempFile = async (params: {
+    url: string;
+    tenantId: string;
+    maxBytes: number;
+    fallbackExt: string;
+    runTempKeys: string[];
+  }): Promise<{ filePath: string; storageKey: string; sizeBytes: number; mimeType: string }> => {
+    let currentUrl = params.url;
+    let res: globalThis.Response | null = null;
+    for (let hop = 0; hop < 4; hop++) {
+      if (!isValidPublicHttpsUrl(currentUrl) || isPrivateOrLocalHost(currentUrl)) {
+        throw new Error('Blocked unsafe or private media URL.');
+      }
+      const attempt = await fetchFn(currentUrl, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(45_000),
+      });
+      if (attempt.status >= 300 && attempt.status < 400) {
+        const location = attempt.headers.get('location');
+        if (!location) throw new Error('Invalid redirect while fetching media.');
+        currentUrl = new URL(location, currentUrl).toString();
+        continue;
+      }
+      res = attempt;
+      break;
+    }
+    if (!res || !res.ok) {
+      throw new Error(`Failed to fetch remote media (${res ? `HTTP ${res.status}` : 'too many redirects'}).`);
+    }
+    const contentType = (res.headers.get('content-type') || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+    const extFromMime = Object.entries(EXT_TO_SOCIAL_MIME).find(([, m]) => m === contentType)?.[0];
+    const tenantDir = ensureTenantMediaDir(socialMediaStorage.baseDir, params.tenantId);
+    const storageKey = generateTempStorageKey('norm', extFromMime || params.fallbackExt);
+    const filePath = path.join(tenantDir, storageKey);
+    trackNormTempKey(params.runTempKeys, storageKey);
+
+    let total = 0;
+    const ws = fs.createWriteStream(filePath);
+    try {
+      const reader = res.body?.getReader();
+      if (reader) {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > params.maxBytes) {
+            void reader.cancel();
+            throw new Error(`Remote media exceeds limit (${formatLimitBytes(params.maxBytes)}).`);
+          }
+          if (!ws.write(Buffer.from(value))) {
+            await new Promise<void>((resolve) => ws.once('drain', resolve));
+          }
+        }
+      } else {
+        const arr = Buffer.from(await res.arrayBuffer());
+        if (arr.length > params.maxBytes) {
+          throw new Error(`Remote media exceeds limit (${formatLimitBytes(params.maxBytes)}).`);
+        }
+        total = arr.length;
+        if (total > 0) {
+          ws.write(arr);
+        }
+      }
+      await new Promise<void>((resolve, reject) => {
+        ws.end(() => resolve());
+        ws.once('error', reject);
+      });
+      if (total === 0) throw new Error('Fetched remote media file is empty.');
+    } catch (err) {
+      ws.destroy();
+      safeDeleteTempMediaFile(socialMediaStorage.baseDir, params.tenantId, storageKey);
+      throw err;
+    }
+    return { filePath, storageKey, sizeBytes: total, mimeType: contentType };
+  };
+
+  const materializeAttachmentToTempFile = async (params: {
+    item: SocialContentItemRecord;
+    att: SocialMediaAttachment;
+    headerAccessToken?: string;
+    maxBytes: number;
+    platformLabel: string;
+    mediaLabel: string;
+    runTempKeys: string[];
+  }): Promise<{ filePath: string; mimeType: string; fileName: string; sizeBytes: number }> => {
+    const { item, att, headerAccessToken, maxBytes, platformLabel, mediaLabel, runTempKeys } = params;
+    // 1. Direct local temporary upload
+    if (att.source === 'upload' && att.storageKey) {
+      const localPath = resolveSafeTenantFilePath(socialMediaStorage.baseDir, item.tenantId, att.storageKey);
+      if (localPath && fs.existsSync(localPath)) {
+        const stat = fs.statSync(localPath);
+        if (stat.size <= 0) throw new Error('Uploaded temporary media file is empty.');
+        return {
+          filePath: localPath,
+          mimeType: (att.mimeType || (att.type === 'video' ? 'video/mp4' : 'image/jpeg')).toLowerCase(),
+          fileName: att.fileName || path.basename(localPath),
+          sizeBytes: stat.size,
+        };
+      }
+      throw new Error('Temporary uploaded media file is no longer available on the server. Please re-upload the file and try again.');
+    }
+
+    // 2. Google Drive attachment → stream into per-run norm_* temp file
+    if (att.source === 'google_drive' && att.driveFileId) {
+      const driveRef = await resolveDriveFileForExecution({
+        tenantId: item.tenantId,
+        driveFileId: att.driveFileId,
+        driveOwnerUserId: att.driveOwnerUserId,
+        fallbackUserId: item.createdByUserId,
+        headerAccessToken,
+        maxBytes,
+        platformLabel,
+        mediaLabel,
+      });
+      const extFromMime = Object.entries(EXT_TO_SOCIAL_MIME).find(([, m]) => m === driveRef.mimeType)?.[0];
+      const extFromName = path.extname(driveRef.fileName || '').replace(/^\./, '').toLowerCase();
+      const ext = extFromMime || (extFromName && EXT_TO_SOCIAL_MIME[extFromName] ? extFromName : att.type === 'video' ? 'mp4' : 'jpg');
+      const tenantDir = ensureTenantMediaDir(socialMediaStorage.baseDir, item.tenantId);
+      const storageKey = generateTempStorageKey('norm', ext);
+      const filePath = path.join(tenantDir, storageKey);
+      trackNormTempKey(runTempKeys, storageKey);
+
+      const ws = fs.createWriteStream(filePath);
+      const chunkSize = 4 * 1024 * 1024;
+      try {
+        for (let offset = 0; offset < driveRef.sizeBytes; offset += chunkSize) {
+          const end = Math.min(driveRef.sizeBytes - 1, offset + chunkSize - 1);
+          const buf = await driveRef.readChunk(offset, end);
+          if (!ws.write(buf)) {
+            await new Promise<void>((resolve) => ws.once('drain', resolve));
+          }
+        }
+        await new Promise<void>((resolve, reject) => {
+          ws.end(() => resolve());
+          ws.once('error', reject);
+        });
+      } catch (err) {
+        ws.destroy();
+        safeDeleteTempMediaFile(socialMediaStorage.baseDir, item.tenantId, storageKey);
+        throw err;
+      }
+      return {
+        filePath,
+        mimeType: driveRef.mimeType,
+        fileName: driveRef.fileName,
+        sizeBytes: driveRef.sizeBytes,
+      };
+    }
+
+    // 3. External URL (SSRF-safe fetch into per-run norm_* temp file)
+    const fallbackExt = att.type === 'video' ? 'mp4' : 'jpg';
+    const fetched = await downloadSafeUrlToTempFile({
+      url: att.url,
+      tenantId: item.tenantId,
+      maxBytes: Math.min(maxBytes, TEMP_SOCIAL_MEDIA_MAX_BYTES),
+      fallbackExt,
+      runTempKeys,
+    });
+    return {
+      filePath: fetched.filePath,
+      mimeType: fetched.mimeType,
+      fileName: att.fileName || path.basename(fetched.filePath),
+      sizeBytes: fetched.sizeBytes,
+    };
+  };
+
   const publishSingleTarget = async (
     item: SocialContentItemRecord,
     target: SocialPublishTarget,
     account: SocialAccountRecord,
-    headerAccessToken?: string
+    headerAccessToken?: string,
+    runTempKeys: string[] = []
   ): Promise<{ id: string; permalink?: string }> => {
     if (account.enabled === false) {
       throw new Error('Account is disabled in Social Media Settings. Re-enable it before publishing.');
@@ -3902,7 +4316,13 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     if (account.platform === 'facebook') {
       const videoItem = videos[0];
       if (videoItem) {
-        if (videoItem.source === 'google_drive' && videoItem.driveFileId) {
+        // Large Google Drive MP4s (>250 MB) stream directly via resumable chunks to avoid huge temp copies
+        if (
+          videoItem.source === 'google_drive' &&
+          videoItem.driveFileId &&
+          (videoItem.mimeType || '').toLowerCase() === 'video/mp4' &&
+          (videoItem.sizeBytes || 0) > 250 * 1024 * 1024
+        ) {
           const driveVideo = await resolveDriveFileForExecution({
             tenantId: item.tenantId,
             driveFileId: videoItem.driveFileId,
@@ -3927,26 +4347,72 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
           );
           return { id: created.id };
         }
-        const resolvedVideo = resolveAbsoluteMediaUrlForProvider(videoItem.url);
-        const created = await publishFacebookPageVideo(
+        // Normalize & upload directly via binary resumable chunks (works for ALL formats & without PUBLIC_APP_URL)
+        const src = await materializeAttachmentToTempFile({
+          item,
+          att: videoItem,
+          headerAccessToken,
+          maxBytes: TEMP_SOCIAL_MEDIA_MAX_BYTES,
+          platformLabel: 'Facebook',
+          mediaLabel: 'video',
+          runTempKeys,
+        });
+        const norm = await normalizeVideoForPlatform({
+          inputPath: src.filePath,
+          baseDir: socialMediaStorage.baseDir,
+          tenantId: item.tenantId,
+          platform: 'facebook',
+          maxBytes: TEMP_SOCIAL_MEDIA_MAX_BYTES,
+        });
+        if (norm.converted) trackNormTempKey(runTempKeys, norm.storageKey);
+        const created = await publishFacebookPageVideoResumable(
           account.providerAccountId,
           token,
-          { videoUrl: resolvedVideo, description: text || undefined },
+          {
+            totalBytes: norm.sizeBytes,
+            mimeType: 'video/mp4',
+            fileName: `${path.parse(src.fileName || 'video').name}.mp4`,
+            description: text || undefined,
+            readChunk: createLocalFileChunkReader(norm.filePath),
+          },
           fetchFn
         );
         return { id: created.id };
       }
       if (images.length > 0) {
-        const resolvedImages = await Promise.all(
-          images.slice(0, 10).map((img) =>
-            resolveImageUrlForPlatform(img, 'Facebook', PLATFORM_MEDIA_LIMITS.facebook.imageMaxBytes!)
-          )
-        );
-        if (resolvedImages.length > 1) {
+        // Normalize every image to guaranteed sRGB JPEG (<= 10 MB) and upload directly as multipart binary!
+        // Fixes Facebook "Invalid parameter" errors and removes PUBLIC_APP_URL dependency.
+        const preparedFiles: Array<{ buffer: Buffer; mimeType: string; fileName: string }> = [];
+        for (let i = 0; i < Math.min(images.length, 10); i++) {
+          const img = images[i];
+          const src = await materializeAttachmentToTempFile({
+            item,
+            att: img,
+            headerAccessToken,
+            maxBytes: 60 * 1024 * 1024, // allow oversized originals and compress down to <= 10 MB
+            platformLabel: 'Facebook',
+            mediaLabel: 'image',
+            runTempKeys,
+          });
+          const norm = await normalizeImageForPlatform({
+            inputPath: src.filePath,
+            baseDir: socialMediaStorage.baseDir,
+            tenantId: item.tenantId,
+            platform: 'facebook',
+            maxBytes: PLATFORM_MEDIA_LIMITS.facebook.imageMaxBytes,
+          });
+          trackNormTempKey(runTempKeys, norm.storageKey);
+          preparedFiles.push({
+            buffer: fs.readFileSync(norm.filePath),
+            mimeType: 'image/jpeg',
+            fileName: `${path.parse(src.fileName || `photo_${i + 1}`).name}.jpg`,
+          });
+        }
+        if (preparedFiles.length > 1) {
           const created = await publishFacebookPageMultiPhoto(
             account.providerAccountId,
             token,
-            { imageUrls: resolvedImages, message: text || undefined },
+            { imageFiles: preparedFiles, message: text || undefined },
             fetchFn
           );
           return { id: created.id };
@@ -3954,7 +4420,12 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         const created = await publishFacebookPagePost(
           account.providerAccountId,
           token,
-          { imageUrl: resolvedImages[0], message: text || undefined },
+          {
+            imageBuffer: preparedFiles[0].buffer,
+            imageMimeType: preparedFiles[0].mimeType,
+            imageFileName: preparedFiles[0].fileName,
+            message: text || undefined,
+          },
           fetchFn
         );
         return { id: created.id };
@@ -3977,7 +4448,12 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
 
       let resolvedVideo: string | undefined;
       if (videoItem) {
-        if (videoItem.source === 'google_drive' && videoItem.driveFileId) {
+        if (
+          videoItem.source === 'google_drive' &&
+          videoItem.driveFileId &&
+          (videoItem.mimeType || '').toLowerCase() === 'video/mp4' &&
+          (videoItem.sizeBytes || 0) > 250 * 1024 * 1024
+        ) {
           const driveVideo = await resolveDriveFileForExecution({
             tenantId: item.tenantId,
             driveFileId: videoItem.driveFileId,
@@ -3990,13 +4466,50 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
           });
           resolvedVideo = resolveAbsoluteMediaUrlForProvider(driveVideo.publishStreamPath);
         } else {
-          resolvedVideo = resolveAbsoluteMediaUrlForProvider(videoItem.url);
+          const src = await materializeAttachmentToTempFile({
+            item,
+            att: videoItem,
+            headerAccessToken,
+            maxBytes: TEMP_SOCIAL_MEDIA_MAX_BYTES,
+            platformLabel: 'Instagram',
+            mediaLabel: 'video',
+            runTempKeys,
+          });
+          const norm = await normalizeVideoForPlatform({
+            inputPath: src.filePath,
+            baseDir: socialMediaStorage.baseDir,
+            tenantId: item.tenantId,
+            platform: 'instagram',
+            maxBytes: Math.min(TEMP_SOCIAL_MEDIA_MAX_BYTES, PLATFORM_MEDIA_LIMITS.instagram.videoMaxBytes!),
+          });
+          if (norm.converted) trackNormTempKey(runTempKeys, norm.storageKey);
+          resolvedVideo = buildSignedTempMediaUrl(item.tenantId, norm.storageKey);
         }
       }
 
-      const resolvedImage = firstImage
-        ? await resolveImageUrlForPlatform(firstImage, 'Instagram', PLATFORM_MEDIA_LIMITS.instagram.imageMaxBytes!)
-        : undefined;
+      // Always normalize Instagram images to sRGB JPEG, aspect ratio [0.8, 1.91], <= 1440px, <= 8 MB.
+      // Fixes Instagram "The image format is not supported." across PNG/WebP/HEIC/AVIF/GIF/BMP/TIFF/weird ratios!
+      let resolvedImage: string | undefined;
+      if (firstImage) {
+        const src = await materializeAttachmentToTempFile({
+          item,
+          att: firstImage,
+          headerAccessToken,
+          maxBytes: 60 * 1024 * 1024,
+          platformLabel: 'Instagram',
+          mediaLabel: 'image',
+          runTempKeys,
+        });
+        const norm = await normalizeImageForPlatform({
+          inputPath: src.filePath,
+          baseDir: socialMediaStorage.baseDir,
+          tenantId: item.tenantId,
+          platform: 'instagram',
+          maxBytes: PLATFORM_MEDIA_LIMITS.instagram.imageMaxBytes,
+        });
+        trackNormTempKey(runTempKeys, norm.storageKey);
+        resolvedImage = buildSignedTempMediaUrl(item.tenantId, norm.storageKey);
+      }
 
       if (isInstagramLoginAccount(account)) {
         if (!resolvedImage && !resolvedVideo) {
@@ -4063,6 +4576,28 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
             totalBytes: driveVideo.sizeBytes,
             readChunk: driveVideo.readChunk,
             mimeType: driveVideo.mimeType,
+            title: videoTitle,
+            description: videoDesc,
+            tags,
+            categoryId,
+            privacyStatus,
+            publishAt,
+          },
+          undefined,
+          fetchFn
+        );
+      } else if (videoItem.source === 'upload' && videoItem.storageKey) {
+        const localPath = resolveSafeTenantFilePath(socialMediaStorage.baseDir, item.tenantId, videoItem.storageKey);
+        if (!localPath || !fs.existsSync(localPath)) {
+          throw new Error('Temporary uploaded video file is no longer available. Please re-upload and try again.');
+        }
+        const stat = fs.statSync(localPath);
+        uploaded = await uploadYouTubeVideoFromChunkReader(
+          ytToken,
+          {
+            totalBytes: stat.size,
+            readChunk: createLocalFileChunkReader(localPath),
+            mimeType: videoItem.mimeType || 'video/mp4',
             title: videoTitle,
             description: videoDesc,
             tags,
@@ -4188,6 +4723,38 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         );
         return { id: created.publishId };
       }
+      if (videoItem.source === 'upload' && videoItem.storageKey) {
+        const src = await materializeAttachmentToTempFile({
+          item,
+          att: videoItem,
+          headerAccessToken,
+          maxBytes: TEMP_SOCIAL_MEDIA_MAX_BYTES,
+          platformLabel: 'TikTok',
+          mediaLabel: 'video',
+          runTempKeys,
+        });
+        const norm = await normalizeVideoForPlatform({
+          inputPath: src.filePath,
+          baseDir: socialMediaStorage.baseDir,
+          tenantId: item.tenantId,
+          platform: 'tiktok',
+          maxBytes: Math.min(TEMP_SOCIAL_MEDIA_MAX_BYTES, PLATFORM_MEDIA_LIMITS.tiktok.videoMaxBytes!),
+        });
+        if (norm.converted) trackNormTempKey(runTempKeys, norm.storageKey);
+        const created = await publishTikTokVideoFileUpload(
+          ttToken,
+          {
+            totalBytes: norm.sizeBytes,
+            mimeType: 'video/mp4',
+            readChunk: createLocalFileChunkReader(norm.filePath),
+            title: text || undefined,
+            mode: ttMode,
+            privacyLevel: ttPrivacy,
+          },
+          fetchFn
+        );
+        return { id: created.publishId };
+      }
       const resolvedVideo = resolveAbsoluteMediaUrlForProvider(videoItem.url);
       const created = await initTikTokVideoPublish(
         ttToken,
@@ -4202,11 +4769,33 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       return { id: created.publishId };
     }
     if (images.length > 0) {
-      const resolvedImages = await Promise.all(
-        images.slice(0, 10).map((img) =>
-          resolveImageUrlForPlatform(img, 'TikTok', PLATFORM_MEDIA_LIMITS.tiktok.imageMaxBytes!)
-        )
-      );
+      const resolvedImages: string[] = [];
+      for (const img of images.slice(0, 10)) {
+        if (img.source === 'upload' && img.storageKey) {
+          const src = await materializeAttachmentToTempFile({
+            item,
+            att: img,
+            headerAccessToken,
+            maxBytes: 60 * 1024 * 1024,
+            platformLabel: 'TikTok',
+            mediaLabel: 'image',
+            runTempKeys,
+          });
+          const norm = await normalizeImageForPlatform({
+            inputPath: src.filePath,
+            baseDir: socialMediaStorage.baseDir,
+            tenantId: item.tenantId,
+            platform: 'facebook', // sRGB JPEG without Instagram 4:5 padding
+            maxBytes: PLATFORM_MEDIA_LIMITS.tiktok.imageMaxBytes,
+          });
+          trackNormTempKey(runTempKeys, norm.storageKey);
+          resolvedImages.push(buildSignedTempMediaUrl(item.tenantId, norm.storageKey));
+        } else {
+          resolvedImages.push(
+            await resolveImageUrlForPlatform(img, 'TikTok', PLATFORM_MEDIA_LIMITS.tiktok.imageMaxBytes!)
+          );
+        }
+      }
       const created = await initTikTokPhotoPublish(
         ttToken,
         {
@@ -4235,6 +4824,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     if (!item) return undefined;
 
     runningContentIds.add(itemId);
+    const runTempKeys: string[] = [];
     try {
       const prevStatus = item.status;
       const newlyPublishedTargets: Array<{ accountId: string; platform: string; externalPostId?: string; permalink?: string }> = [];
@@ -4251,6 +4841,12 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
           : item.link
             ? 'link'
             : 'text';
+
+      const firstMedia = item.media[0];
+      const safePublishedMediaUrl =
+        firstMedia?.source === 'upload' && (!firstMedia.url || firstMedia.url.includes('/api/v1/social/media/'))
+          ? undefined
+          : firstMedia?.url;
 
       for (const target of item.targets) {
         // Strict per-target idempotency: never republish an already succeeded target.
@@ -4273,7 +4869,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         }
 
         try {
-          const result = await publishSingleTarget(item, target, account, headerAccessToken);
+          const result = await publishSingleTarget(item, target, account, headerAccessToken, runTempKeys);
           target.status = 'published';
           target.externalPostId = result.id;
           target.permalink = result.permalink;
@@ -4300,7 +4896,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
             accountType: account.accountType,
             mediaType,
             caption: (target.captionOverride ?? item.caption) || undefined,
-            mediaUrl: item.media[0]?.url,
+            mediaUrl: safePublishedMediaUrl,
             link: target.linkOverride ?? item.link,
             externalPostId: result.id,
             permalink: result.permalink,
@@ -4336,7 +4932,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
             accountType: account.accountType,
             mediaType,
             caption: (target.captionOverride ?? item.caption) || undefined,
-            mediaUrl: item.media[0]?.url,
+            mediaUrl: safePublishedMediaUrl,
             link: target.linkOverride ?? item.link,
             status: 'failed',
             error: msg,
@@ -4412,15 +5008,47 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
       }
       return item;
     } finally {
+      // 1. Always delete per-run normalized/materialized temp derivatives immediately
+      for (const tempKey of new Set(runTempKeys)) {
+        safeDeleteTempMediaFile(socialMediaStorage.baseDir, item.tenantId, tempKey);
+      }
+      // 2. When all targets have published, immediately delete original temporary device uploads
+      if (item.status === 'published') {
+        let clearedAny = false;
+        for (const att of item.media) {
+          if (att.source === 'upload' && att.storageKey) {
+            safeDeleteTempMediaFile(socialMediaStorage.baseDir, item.tenantId, att.storageKey);
+            att.storageKey = undefined;
+            if (!att.url || att.url.includes('/api/v1/social/media/')) {
+              att.url = '';
+            }
+            if (att.previewUrl && att.previewUrl.includes('/api/v1/social/media/')) {
+              att.previewUrl = undefined;
+            }
+            clearedAny = true;
+          }
+        }
+        if (clearedAny) {
+          saveContentItem(item);
+        }
+      }
       runningContentIds.delete(itemId);
     }
   };
 
   registerSocialContentExecutor(executeContentItem);
 
+  // Clean up any orphaned temporary social media files (>48h old) at boot and hourly
+  cleanupOrphanedSocialTempFiles(socialMediaStorage.baseDir);
+  let lastTempCleanupAt = Date.now();
+
   // Real server-side scheduler for scheduled social posts (persisted in app_meta)
   const schedulerInterval = setInterval(() => {
     if (!isSocialStoreHydrated()) return;
+    if (Date.now() - lastTempCleanupAt > 60 * 60 * 1000) {
+      lastTempCleanupAt = Date.now();
+      cleanupOrphanedSocialTempFiles(socialMediaStorage.baseDir);
+    }
     const due = listDueScheduledContentItems(Date.now());
     for (const item of due) {
       if (!runningContentIds.has(item.id)) {

@@ -101,15 +101,18 @@ export function validateMediaForDestinations(params: {
       if (spec.imageMaxBytes && typeof params.sizeBytes === 'number' && params.sizeBytes > spec.imageMaxBytes) {
         issues.push({
           platform,
-          level: 'error',
-          message: `${spec.label}: "${labelName}" (${formatLimitBytes(params.sizeBytes)}) exceeds ${spec.label}'s image limit of ${formatLimitBytes(spec.imageMaxBytes)}.`,
+          level: platform === 'facebook' || platform === 'instagram' ? 'warn' : 'error',
+          message:
+            platform === 'facebook' || platform === 'instagram'
+              ? `${spec.label}: "${labelName}" (${formatLimitBytes(params.sizeBytes)}) will be automatically compressed to fit ${spec.label}'s ${formatLimitBytes(spec.imageMaxBytes)} limit on publish.`
+              : `${spec.label}: "${labelName}" (${formatLimitBytes(params.sizeBytes)}) exceeds ${spec.label}'s image limit of ${formatLimitBytes(spec.imageMaxBytes)}.`,
         });
       }
       if (cleanMime && spec.allowedImageMimes.length > 0 && !spec.allowedImageMimes.includes(cleanMime)) {
         issues.push({
           platform,
-          level: platform === 'tiktok' ? 'warn' : 'warn',
-          message: `${spec.label}: "${labelName}" (${cleanMime}) may not be accepted. Recommended: ${spec.allowedImageMimes.join(', ')}.`,
+          level: 'warn',
+          message: `${spec.label}: "${labelName}" (${cleanMime}) will be automatically converted to JPEG on publish.`,
         });
       }
     } else {
@@ -124,7 +127,7 @@ export function validateMediaForDestinations(params: {
         issues.push({
           platform,
           level: 'warn',
-          message: `${spec.label}: "${labelName}" (${cleanMime}) may not be supported. Recommended: ${spec.allowedVideoMimes.join(', ')}.`,
+          message: `${spec.label}: "${labelName}" (${cleanMime}) will be automatically converted to MP4 (H.264/AAC) on publish.`,
         });
       }
     }

@@ -225,6 +225,45 @@ export const socialApi = {
       body: JSON.stringify(body),
     }),
 
+  uploadMediaStream: (file: File, options?: { onProgress?: (percent: number) => void }): Promise<SocialMediaAttachment> =>
+    new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/v1/social/media/upload-stream', true);
+      xhr.withCredentials = true;
+      xhr.setRequestHeader('X-Requested-With', 'Marka-SPA');
+      xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name || 'upload'));
+      xhr.setRequestHeader('X-File-Mime', file.type || 'application/octet-stream');
+      xhr.setRequestHeader('Content-Type', file.type || 'application/octet-stream');
+      const token = getAuthToken();
+      if (token) xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+
+      if (options?.onProgress) {
+        xhr.upload.onprogress = (ev) => {
+          if (ev.lengthComputable && ev.total > 0) {
+            options.onProgress!(Math.min(100, Math.round((ev.loaded / ev.total) * 100)));
+          }
+        };
+      }
+
+      xhr.onerror = () => reject(new Error('Network error while uploading file.'));
+      xhr.onabort = () => reject(new Error('Upload was cancelled.'));
+      xhr.onload = () => {
+        let parsed: Record<string, unknown> = {};
+        try {
+          parsed = JSON.parse(xhr.responseText || '{}') as Record<string, unknown>;
+        } catch {
+          // ignore
+        }
+        if (xhr.status >= 200 && xhr.status < 300 && parsed.attachment) {
+          resolve(parsed.attachment as SocialMediaAttachment);
+          return;
+        }
+        reject(new Error(String(parsed.error || `Upload failed (${xhr.status})`)));
+      };
+
+      xhr.send(file);
+    }),
+
   getPosts: (id: string, limit = 12) =>
     socialRequest<{ platform: SocialPlatform; posts: SocialPostItem[] }>(
       `/social/accounts/${encodeURIComponent(id)}/posts?limit=${limit}`

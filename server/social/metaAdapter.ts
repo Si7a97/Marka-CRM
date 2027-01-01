@@ -385,9 +385,32 @@ export async function listFacebookPagePosts(
 export async function publishFacebookPagePost(
   pageId: string,
   pageAccessToken: string,
-  input: { message?: string; imageUrl?: string; link?: string },
+  input: {
+    message?: string;
+    imageUrl?: string;
+    imageBuffer?: Buffer;
+    imageMimeType?: string;
+    imageFileName?: string;
+    link?: string;
+  },
   fetchFn: typeof fetch = fetch
 ): Promise<{ id: string }> {
+  if (input.imageBuffer && input.imageBuffer.length > 0) {
+    const url = graphUrl(`/${encodeURIComponent(pageId)}/photos`, { access_token: pageAccessToken });
+    const form = new FormData();
+    form.append(
+      'source',
+      new Blob([new Uint8Array(input.imageBuffer)], { type: input.imageMimeType || 'image/jpeg' }),
+      input.imageFileName || 'photo.jpg'
+    );
+    if (input.message) form.append('caption', input.message);
+    const data = await metaFetchJson<{ id: string; post_id?: string }>(
+      url,
+      { method: 'POST', body: form },
+      fetchFn
+    );
+    return { id: data.post_id || data.id };
+  }
   if (input.imageUrl) {
     const url = graphUrl(`/${encodeURIComponent(pageId)}/photos`, { access_token: pageAccessToken });
     const data = await metaFetchJson<{ id: string; post_id?: string }>(
@@ -566,33 +589,71 @@ export async function publishFacebookPageVideoResumable(
 export async function publishFacebookPageMultiPhoto(
   pageId: string,
   pageAccessToken: string,
-  input: { imageUrls: string[]; message?: string },
+  input: {
+    imageUrls?: string[];
+    imageFiles?: Array<{ buffer: Buffer; mimeType?: string; fileName?: string }>;
+    message?: string;
+  },
   fetchFn: typeof fetch = fetch
 ): Promise<{ id: string }> {
-  if (input.imageUrls.length === 0) {
-    throw new Error('At least one image URL is required.');
+  const files = input.imageFiles && input.imageFiles.length > 0 ? input.imageFiles.slice(0, 10) : [];
+  const urls = input.imageUrls && input.imageUrls.length > 0 ? input.imageUrls.slice(0, 10) : [];
+  if (files.length === 0 && urls.length === 0) {
+    throw new Error('At least one image is required.');
   }
-  if (input.imageUrls.length === 1) {
+  if (files.length === 1 && urls.length === 0) {
     return publishFacebookPagePost(
       pageId,
       pageAccessToken,
-      { message: input.message, imageUrl: input.imageUrls[0] },
+      {
+        message: input.message,
+        imageBuffer: files[0].buffer,
+        imageMimeType: files[0].mimeType,
+        imageFileName: files[0].fileName,
+      },
+      fetchFn
+    );
+  }
+  if (urls.length === 1 && files.length === 0) {
+    return publishFacebookPagePost(
+      pageId,
+      pageAccessToken,
+      { message: input.message, imageUrl: urls[0] },
       fetchFn
     );
   }
   const uploadedIds: string[] = [];
-  for (const imgUrl of input.imageUrls.slice(0, 10)) {
-    const uploadUrl = graphUrl(`/${encodeURIComponent(pageId)}/photos`, { access_token: pageAccessToken });
-    const uploaded = await metaFetchJson<{ id: string }>(
-      uploadUrl,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: imgUrl, published: false }),
-      },
-      fetchFn
-    );
-    uploadedIds.push(uploaded.id);
+  if (files.length > 0) {
+    for (const f of files) {
+      const uploadUrl = graphUrl(`/${encodeURIComponent(pageId)}/photos`, { access_token: pageAccessToken });
+      const form = new FormData();
+      form.append(
+        'source',
+        new Blob([new Uint8Array(f.buffer)], { type: f.mimeType || 'image/jpeg' }),
+        f.fileName || 'photo.jpg'
+      );
+      form.append('published', 'false');
+      const uploaded = await metaFetchJson<{ id: string }>(
+        uploadUrl,
+        { method: 'POST', body: form },
+        fetchFn
+      );
+      uploadedIds.push(uploaded.id);
+    }
+  } else {
+    for (const imgUrl of urls) {
+      const uploadUrl = graphUrl(`/${encodeURIComponent(pageId)}/photos`, { access_token: pageAccessToken });
+      const uploaded = await metaFetchJson<{ id: string }>(
+        uploadUrl,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: imgUrl, published: false }),
+        },
+        fetchFn
+      );
+      uploadedIds.push(uploaded.id);
+    }
   }
   const feedUrl = graphUrl(`/${encodeURIComponent(pageId)}/feed`, { access_token: pageAccessToken });
   return metaFetchJson<{ id: string }>(

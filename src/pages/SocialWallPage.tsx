@@ -107,6 +107,8 @@ export function SocialWallPage({ tenantId, lang, onNavigate, onToast }: SocialWa
   // Expandable inline comments per post
   const [expandedPostIds, setExpandedPostIds] = useState<Record<string, boolean>>({});
   const [expandedCaptions, setExpandedCaptions] = useState<Record<string, boolean>>({});
+  const [failedAvatars, setFailedAvatars] = useState<Record<string, boolean>>({});
+  const [failedPreviews, setFailedPreviews] = useState<Record<string, boolean>>({});
   const [showYouTubeUpload, setShowYouTubeUpload] = useState(false);
 
   // Debounce search input
@@ -548,13 +550,14 @@ export function SocialWallPage({ tenantId, lang, onNavigate, onToast }: SocialWa
                 <div className="px-4 sm:px-5 pt-4 pb-3 flex items-start justify-between gap-3">
                   <div className="flex items-center gap-3 min-w-0">
                     <div className="relative shrink-0">
-                      {isSafeDisplayUrl(post.accountAvatarUrl) ? (
+                      {isSafeDisplayUrl(post.accountAvatarUrl) && !failedAvatars[post.id] ? (
                         <img
                           src={post.accountAvatarUrl}
                           alt={post.accountName}
                           className="w-10 h-10 rounded-full object-cover border"
                           style={{ borderColor: 'var(--ar-border)' }}
                           loading="lazy"
+                          onError={() => setFailedAvatars((prev) => ({ ...prev, [post.id]: true }))}
                         />
                       ) : (
                         <div
@@ -685,7 +688,7 @@ export function SocialWallPage({ tenantId, lang, onNavigate, onToast }: SocialWa
                 )}
 
                 {/* Media Preview */}
-                {previewImg && (
+                {previewImg && !failedPreviews[post.id] && (
                   <div
                     className="relative w-full overflow-hidden border-y"
                     style={{ borderColor: 'var(--ar-border-subtle)', backgroundColor: '#0E0D1A' }}
@@ -695,6 +698,7 @@ export function SocialWallPage({ tenantId, lang, onNavigate, onToast }: SocialWa
                       alt={post.title || post.accountName}
                       className="w-full max-h-[420px] object-contain mx-auto"
                       loading="lazy"
+                      onError={() => setFailedPreviews((prev) => ({ ...prev, [post.id]: true }))}
                     />
                     {post.mediaType === 'video' && (
                       <div
