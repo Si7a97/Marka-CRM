@@ -1429,10 +1429,18 @@ export default function App() {
               }}
               onCreateTenant={async (body) => {
                 const res = await api.createTenant(tenantId, body);
-                setWorkspace((prev) =>
-                  prev ? { ...prev, tenants: [...prev.tenants, res.tenant] } : prev
-                );
-                showToast(`Created isolated workspace "${res.tenant.name}"`);
+                if (res.canEnter !== false) {
+                  setWorkspace((prev) =>
+                    prev ? { ...prev, tenants: [...prev.tenants, res.tenant] } : prev
+                  );
+                  showToast(`Created isolated workspace "${res.tenant.name}"`);
+                } else {
+                  showToast(
+                    lang === 'ar'
+                      ? `تم إنشاء وتجهيز شركة "${res.tenant.name}". لن تظهر لك أو يمكنك الدخول إليها إلا بعد منحك دور Admin بداخلها.`
+                      : `Created and set up "${res.tenant.name}". It remains hidden until you are assigned an Admin role inside it.`
+                  );
+                }
               }}
               onSelectTenant={handleSelectTenant}
               onTenantDeleted={async (deletedTenantId, nextTenantId) => {
@@ -1988,14 +1996,22 @@ export default function App() {
               }}
               onCreateBusiness={async (body) => {
                 const res = await api.createTenant(tenantId, body);
-                setWorkspace((prev) =>
-                  prev ? { ...prev, tenants: [...prev.tenants, res.tenant] } : prev
-                );
-                showToast(
-                  lang === 'ar'
-                    ? `تم إنشاء شركة "${res.tenant.name}".`
-                    : `Created business "${res.tenant.name}".`
-                );
+                if (res.canEnter !== false) {
+                  setWorkspace((prev) =>
+                    prev ? { ...prev, tenants: [...prev.tenants, res.tenant] } : prev
+                  );
+                  showToast(
+                    lang === 'ar'
+                      ? `تم إنشاء شركة "${res.tenant.name}".`
+                      : `Created business "${res.tenant.name}".`
+                  );
+                } else {
+                  showToast(
+                    lang === 'ar'
+                      ? `تم إنشاء وتجهيز شركة "${res.tenant.name}". لن تظهر لك أو يمكنك الدخول إليها إلا بعد منحك دور Admin بداخلها.`
+                      : `Created and set up "${res.tenant.name}". It remains hidden until you are assigned an Admin role inside it.`
+                  );
+                }
               }}
               onToast={showToast}
             />

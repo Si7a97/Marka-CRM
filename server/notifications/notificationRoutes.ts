@@ -252,16 +252,26 @@ export function registerNotificationRoutes(app: Express, deps: NotificationRoute
     if (!isPlatformSuperAdmin(req)) {
       return res.status(403).json({ error: 'Platform super-admin access required.' });
     }
+    const auth = req.auth!;
     const store = storeGetter();
-    const tenants = (store.tenants || []).map((t) => ({
-      id: t.id,
-      name: t.name,
-      plan: t.plan,
-      status: t.status,
-    }));
+    const isRoot = auth.hierarchyRole === 'root_owner';
+    const allowedSet = new Set(auth.allowedTenantIds);
+    const tenants = (store.tenants || [])
+      .filter((t) => isRoot || allowedSet.has(t.id))
+      .map((t) => ({
+        id: t.id,
+        name: t.name,
+        plan: t.plan,
+        status: t.status,
+      }));
     const plans = Array.from(new Set(tenants.map((t) => t.plan).filter(Boolean)));
     const users = (store.authUsers || [])
-      .filter((u) => u.status === 'active')
+      .filter((u) => {
+        if (u.status !== 'active') return false;
+        if (isRoot) return true;
+        if (u.tenantId && allowedSet.has(u.tenantId)) return true;
+        return (u.allowedTenantIds || []).some((tid) => allowedSet.has(tid));
+      })
       .map((u) => ({
         id: u.id,
         name: u.name,
@@ -297,6 +307,36 @@ export function registerNotificationRoutes(app: Express, deps: NotificationRoute
       : [];
     if (targetType !== 'all_tenants' && targetIds.length === 0) {
       return res.status(400).json({ error: 'Select at least one target tenant, user, or plan.' });
+    }
+    const auth = req.auth!;
+    if (auth.hierarchyRole !== 'root_owner') {
+      const allowedSet = new Set(auth.allowedTenantIds);
+      if (targetType === 'all_tenants' || targetType === 'plans') {
+        return res.status(403).json({
+          error: 'Only the Root Owner can broadcast to all client workspaces or subscription plans.',
+        });
+      }
+      if (targetType === 'tenants' && targetIds.some((tid: string) => !allowedSet.has(tid))) {
+        return res.status(403).json({
+          error: 'Forbidden: cannot send announcements to workspaces outside your assigned access.',
+        });
+      }
+      if (targetType === 'users') {
+        const store = storeGetter();
+        const forbiddenUser = targetIds.some((uid: string) => {
+          const u = (store.authUsers || []).find((acc) => acc.id === uid);
+          if (!u) return true;
+          return !(
+            (u.tenantId && allowedSet.has(u.tenantId)) ||
+            (u.allowedTenantIds || []).some((tid) => allowedSet.has(tid))
+          );
+        });
+        if (forbiddenUser) {
+          return res.status(403).json({
+            error: 'Forbidden: cannot target users outside your assigned workspaces.',
+          });
+        }
+      }
     }
     const category: NotificationCategory = VALID_CATEGORIES.includes(b.category) ? b.category : 'updates';
     const priority: NotificationPriority = VALID_PRIORITIES.includes(b.priority) ? b.priority : 'normal';

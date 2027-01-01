@@ -1315,20 +1315,34 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     };
   }
 
-  function buildAssignablePlatformUsers(store: AppStoreData): AssignablePlatformUser[] {
+  function buildAssignablePlatformUsers(
+    store: AppStoreData,
+    auth?: AuthenticatedContext
+  ): AssignablePlatformUser[] {
+    const isRestrictedOwnerAdmin = auth?.hierarchyRole === 'owner_admin';
+    const allowedSet = isRestrictedOwnerAdmin ? new Set(auth.allowedTenantIds) : null;
     return (store.authUsers || [])
-      .filter((u) => u.status !== 'disabled')
-      .map((u) => ({
-        id: u.id,
-        name: u.name,
-        email: u.email,
-        phone: u.phone,
-        role: u.role,
-        actorRole: u.actorRole,
-        hierarchyRole: resolveHierarchyRole(u.role, u.platformScope, u.actorRole),
-        allowedTenantIds: authService.resolveAllowedTenants(store, u),
-        avatarUrl: u.avatarUrl,
-      }))
+      .filter((u) => {
+        if (u.status === 'disabled') return false;
+        if (!allowedSet) return true;
+        if (u.platformScope === 'platform') return true;
+        if (u.tenantId && allowedSet.has(u.tenantId)) return true;
+        return (u.allowedTenantIds || []).some((tid) => allowedSet.has(tid));
+      })
+      .map((u) => {
+        const resolved = authService.resolveAllowedTenants(store, u);
+        return {
+          id: u.id,
+          name: u.name,
+          email: u.email,
+          phone: u.phone,
+          role: u.role,
+          actorRole: u.actorRole,
+          hierarchyRole: resolveHierarchyRole(u.role, u.platformScope, u.actorRole),
+          allowedTenantIds: allowedSet ? resolved.filter((tid) => allowedSet.has(tid)) : resolved,
+          avatarUrl: u.avatarUrl,
+        };
+      })
       .sort((a, b) => {
         const order = { root_owner: 0, owner_admin: 1, business_admin: 2, editor: 3 };
         return order[a.hierarchyRole] - order[b.hierarchyRole];
@@ -4038,16 +4052,23 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
           u.allowedTenantIds.includes(auth.tenantId) ||
           teamEmails.has(u.email.toLowerCase())
       )
-      .map((u) => ({
-        ...toPublicAuthUser(u, u.allowedTenantIds),
-        authProviders: getUserAuthProviders(store, u.id),
-        latestInvitation: getLatestInvitationForUser(store, u.id),
-      }));
+      .map((u) => {
+        const resolved = authService.resolveAllowedTenants(store, u);
+        const visibleAllowed =
+          auth.hierarchyRole === 'owner_admin'
+            ? resolved.filter((tid) => auth.allowedTenantIds.includes(tid))
+            : resolved;
+        return {
+          ...toPublicAuthUser(u, visibleAllowed),
+          authProviders: getUserAuthProviders(store, u.id),
+          latestInvitation: getLatestInvitationForUser(store, u.id),
+        };
+      });
     const emailStatus = getEmailProviderStatus();
     res.json({
       users: teamUsers,
       authAccounts,
-      assignableUsers: auth.platformScope === 'platform' ? buildAssignablePlatformUsers(store) : [],
+      assignableUsers: auth.platformScope === 'platform' ? buildAssignablePlatformUsers(store, auth) : [],
       emailDeliveryConfigured: emailStatus.configured,
       emailProvider: emailStatus.provider,
     });
@@ -4115,7 +4136,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
         existingAuth.platformScope = 'platform';
         existingAuth.actorRole = 'owner_admin';
         existingAuth.role = 'Owner';
-        existingAuth.allowedTenantIds = store.tenants.map((t) => t.id);
+        existingAuth.allowedTenantIds = authService.resolveAllowedTenants(store, existingAuth);
         existingAuth.updatedAt = new Date().toISOString();
       } else if (existingAuth.platformScope === 'tenant') {
         if (!existingAuth.allowedTenantIds.includes(auth.tenantId)) {
@@ -4220,14 +4241,15 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     let authAccount: ReturnType<typeof toPublicAuthUser> | undefined;
     if (password) {
       try {
+        const ownerCompanyId = getOwnerCompanyTenantId(store);
         const createdAuth = authService.registerAuthUser({
           email: emailNorm,
           name: teamUser.name,
           password,
           role: requestedRole,
           actorRole: derivedActorRole,
-          tenantId: auth.tenantId,
-          allowedTenantIds: isPlatformOwnerAdmin ? store.tenants.map((t) => t.id) : [auth.tenantId],
+          tenantId: isPlatformOwnerAdmin ? ownerCompanyId || auth.tenantId : auth.tenantId,
+          allowedTenantIds: isPlatformOwnerAdmin ? [ownerCompanyId || auth.tenantId] : [auth.tenantId],
           platformScope: isPlatformOwnerAdmin ? 'platform' : 'tenant',
           teamUserId: teamUser.id,
         });
@@ -4340,7 +4362,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
         if (target.role === 'Owner') {
           linkedAuth.actorRole = 'owner_admin';
           linkedAuth.platformScope = 'platform';
-          linkedAuth.allowedTenantIds = store.tenants.map((t) => t.id);
+          linkedAuth.allowedTenantIds = authService.resolveAllowedTenants(store, linkedAuth);
           const { accountAdmins } = ensureHierarchyData();
           if (!accountAdmins.some((a) => a.scopeType === 'owner' && a.email.toLowerCase() === targetEmailLower)) {
             accountAdmins.unshift({
@@ -4552,10 +4574,15 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     return next();
   };
 
-  app.get('/api/v1/tenants/archives', requireAuth, requireRootOwner, async (_req, res) => {
+  app.get('/api/v1/tenants/archives', requireAuth, requireRootOwner, async (req, res) => {
     try {
+      const auth = req.auth!;
       const usePg = !deps.getStore && isUsingPostgres();
-      const archives = await listTenantArchives(usePg);
+      const allArchives = await listTenantArchives(usePg);
+      const archives =
+        auth.actorRole === 'owner'
+          ? allArchives
+          : allArchives.filter((a) => authService.canAccessTenant(auth, a.tenantId));
       return res.json({ archives });
     } catch (err) {
       console.error('[TenantArchive] List failed:', err);
@@ -4565,11 +4592,15 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
 
   app.get('/api/v1/tenants/archives/:archiveId/download', requireAuth, requireRootOwner, async (req, res) => {
     try {
+      const auth = req.auth!;
       const archiveId = String(req.params.archiveId || '').trim();
       const usePg = !deps.getStore && isUsingPostgres();
       const loaded = await loadTenantArchivePayload(archiveId, usePg);
       if (!loaded) {
         return res.status(404).json({ error: 'Business archive not found.' });
+      }
+      if (auth.actorRole !== 'owner' && !authService.canAccessTenant(auth, loaded.metadata.tenantId)) {
+        return res.status(403).json({ error: 'Forbidden: you do not have access to this business archive.' });
       }
       const fileName = sanitizeArchiveFilename(loaded.metadata.tenantSlug, loaded.metadata.createdAt);
       const serialized = JSON.stringify(loaded.payload, null, 2);
@@ -4586,8 +4617,19 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
 
   app.delete('/api/v1/tenants/archives/:archiveId', requireAuth, requireRootOwner, async (req, res) => {
     try {
+      const auth = req.auth!;
       const archiveId = String(req.params.archiveId || '').trim();
       const usePg = !deps.getStore && isUsingPostgres();
+      if (auth.actorRole !== 'owner') {
+        const allArchives = await listTenantArchives(usePg);
+        const target = allArchives.find((a) => a.id === archiveId);
+        if (!target) {
+          return res.status(404).json({ error: 'Business archive not found.' });
+        }
+        if (!authService.canAccessTenant(auth, target.tenantId)) {
+          return res.status(403).json({ error: 'Forbidden: you do not have access to this business archive.' });
+        }
+      }
       const deleted = await deleteTenantArchive(archiveId, usePg);
       if (!deleted) {
         return res.status(404).json({ error: 'Business archive not found.' });
@@ -4603,6 +4645,9 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     try {
       const auth = req.auth!;
       const targetId = String(req.params.id || '').trim();
+      if (auth.actorRole !== 'owner' && !authService.canAccessTenant(auth, targetId)) {
+        return res.status(403).json({ error: 'Forbidden: you do not have access to this business profile.' });
+      }
       const store = storeGetter();
       const target = store.tenants.find((t) => t.id === targetId);
       if (!target) {
@@ -4631,6 +4676,9 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     try {
       const auth = req.auth!;
       const targetId = String(req.params.id || '').trim();
+      if (auth.actorRole !== 'owner' && !authService.canAccessTenant(auth, targetId)) {
+        return res.status(403).json({ error: 'Forbidden: you do not have access to this business profile.' });
+      }
       const store = storeGetter();
       const target = store.tenants.find((t) => t.id === targetId);
       if (!target) {
@@ -4709,12 +4757,45 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
         website,
         address,
         aiActionLimit,
-      } = req.body as Partial<Tenant>;
+        initialAdmin,
+      } = req.body as Partial<Tenant> & {
+        initialAdmin?: {
+          name?: string;
+          email?: string;
+          password?: string;
+          phone?: string;
+          title?: string;
+        };
+      };
       if (!name?.trim()) {
         return res.status(400).json({ error: 'Company name is required.' });
       }
       if (!isValidLogoUrl(logoUrl)) {
         return res.status(400).json({ error: 'Invalid logo URL. Use https://, http://, or a PNG/JPG/WebP image upload.' });
+      }
+
+      const initialAdminEmail = (initialAdmin?.email || '').trim().toLowerCase();
+      if (initialAdminEmail) {
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(initialAdminEmail)) {
+          return res.status(400).json({ error: 'Initial Business Admin email is invalid.' });
+        }
+        const existingCandidate = (store.authUsers || []).find(
+          (u) => u.email.toLowerCase() === initialAdminEmail
+        );
+        // Prevent an Owner Admin from bypassing workspace isolation by assigning themselves or another Owner Admin during creation.
+        if (
+          auth.hierarchyRole === 'owner_admin' &&
+          (initialAdminEmail === auth.email.toLowerCase() ||
+            (existingCandidate && existingCandidate.actorRole === 'owner_admin'))
+        ) {
+          return res.status(403).json({
+            error: 'Owner Admin cannot assign an Owner Admin account when creating a client workspace.',
+          });
+        }
+        if (!existingCandidate && initialAdmin?.password) {
+          const pwErr = validatePasswordStrength(initialAdmin.password);
+          if (pwErr) return res.status(400).json({ error: pwErr });
+        }
       }
 
       const id = `t_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
@@ -4790,6 +4871,87 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
         resolutionRate: 0,
         handoffs: 0,
       });
+      let initialAdminCreated = false;
+      if (initialAdminEmail) {
+        const { accountAdmins } = ensureHierarchyData();
+        const existingAdminAuth = (store.authUsers || []).find(
+          (u) => u.email.toLowerCase() === initialAdminEmail
+        );
+        const adminDisplayName =
+          initialAdmin?.name?.trim() || existingAdminAuth?.name || initialAdminEmail;
+        const adminPhone = initialAdmin?.phone?.trim() || existingAdminAuth?.phone || undefined;
+        const adminTitle = initialAdmin?.title?.trim() || 'Business Admin';
+
+        if (!existingAdminAuth && initialAdmin?.password) {
+          try {
+            authService.registerAuthUser({
+              email: initialAdminEmail,
+              name: adminDisplayName,
+              password: initialAdmin.password,
+              role: 'Admin',
+              actorRole: 'business_admin',
+              tenantId: id,
+              allowedTenantIds: [id],
+              platformScope: 'tenant',
+            });
+          } catch (err) {
+            store.tenants = store.tenants.filter((t) => t.id !== id);
+            store.sessions = store.sessions.filter((s) => s.tenantId !== id);
+            store.pipelines = store.pipelines.filter((p) => p.tenantId !== id);
+            store.aiAgents = store.aiAgents.filter((a) => a.tenantId !== id);
+            return res.status(400).json({
+              error: err instanceof Error ? err.message : 'Failed to create initial Business Admin credentials.',
+            });
+          }
+        } else if (existingAdminAuth && existingAdminAuth.platformScope === 'tenant') {
+          if (!existingAdminAuth.allowedTenantIds.includes(id)) {
+            existingAdminAuth.allowedTenantIds = Array.from(
+              new Set([...existingAdminAuth.allowedTenantIds, id])
+            );
+          }
+          if (existingAdminAuth.actorRole !== 'business_admin') {
+            existingAdminAuth.actorRole = 'business_admin';
+            existingAdminAuth.role = 'Admin';
+          }
+          existingAdminAuth.updatedAt = new Date().toISOString();
+        }
+
+        store.users.push({
+          id: `u_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+          tenantId: id,
+          name: adminDisplayName,
+          email: initialAdminEmail,
+          phone: adminPhone,
+          role: 'Admin',
+          title: adminTitle,
+          avatarUrl: existingAdminAuth?.avatarUrl,
+          status: existingAdminAuth
+            ? existingAdminAuth.status === 'active'
+              ? 'active'
+              : existingAdminAuth.status === 'disabled'
+                ? 'disabled'
+                : 'invited'
+            : initialAdmin?.password
+              ? 'active'
+              : 'invited',
+          activeConversations: 0,
+          avgResponseMinutes: 0,
+        });
+        accountAdmins.unshift({
+          id: `adm_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+          scopeType: 'business',
+          scopeId: id,
+          name: adminDisplayName,
+          email: initialAdminEmail,
+          phone: adminPhone,
+          title: adminTitle,
+          status: existingAdminAuth?.status === 'disabled' ? 'suspended' : 'active',
+          createdByName: auth.name,
+          createdAt: new Date().toISOString(),
+        });
+        initialAdminCreated = true;
+      }
+
       auditLogger(id, auth.name, `Created tenant ${tenant.name}`, 'tenant', id);
       storeSaver();
       if (!deps.getStore) {
@@ -4799,7 +4961,12 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
           return res.status(500).json({ error: `Failed to persist new business workspace: ${persistErr}` });
         }
       }
-      return res.status(201).json({ tenant: serializeTenantForStore(store, tenant, auth) });
+      const canEnter = authService.canAccessTenant(auth, tenant.id);
+      return res.status(201).json({
+        tenant: serializeTenantForStore(store, tenant, auth),
+        canEnter,
+        initialAdminCreated,
+      });
     } catch (err) {
       console.error('[Tenants] Create failed:', err);
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to create business workspace.' });
@@ -4845,6 +5012,12 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       return res.status(403).json({
         error: 'Forbidden: Only MARKA platform administrators can modify subscription plans.',
         code: 'PLATFORM_ADMIN_REQUIRED',
+      });
+    }
+    if (auth.actorRole !== 'owner' && !authService.canAccessTenant(auth, req.params.id)) {
+      return res.status(403).json({
+        error: 'Forbidden: you do not have access to this business workspace.',
+        code: 'TENANT_ACCESS_REQUIRED',
       });
     }
     const store = storeGetter();
@@ -4968,12 +5141,21 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     }
     const { ownerProfile, accountAdmins } = ensureHierarchyData();
     const store = storeGetter();
+    const visibleTenants = store.tenants
+      .filter((t) => authService.canAccessTenant(auth, t.id))
+      .map((t) => serializeTenantForStore(store, t, auth));
+    const visibleAdmins =
+      auth.hierarchyRole === 'owner_admin'
+        ? accountAdmins.filter(
+            (a) => a.scopeType === 'owner' || authService.canAccessTenant(auth, a.scopeId)
+          )
+        : accountAdmins;
 
     return res.json({
       ownerProfile: toPublicOwnerProfile(ownerProfile),
-      accountAdmins,
-      tenants: store.tenants.map((t) => serializeTenantForStore(store, t, auth)),
-      assignableUsers: buildAssignablePlatformUsers(store),
+      accountAdmins: visibleAdmins,
+      tenants: visibleTenants,
+      assignableUsers: buildAssignablePlatformUsers(store, auth),
     });
   });
 
@@ -5123,7 +5305,10 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
 
   // Assistant Admins (strictly scoped by authenticated hierarchy/tenant)
   function canManageAdminTarget(auth: AuthenticatedContext, scopeType: AdminScopeType, scopeId: string): boolean {
-    if (auth.platformScope === 'platform') return true;
+    if (auth.platformScope === 'platform' && auth.actorRole === 'owner') return true;
+    if (auth.platformScope === 'platform' && auth.actorRole === 'owner_admin') {
+      return scopeType === 'owner' || authService.canAccessTenant(auth, scopeId);
+    }
     return scopeType === 'business' && scopeId === auth.tenantId;
   }
 
@@ -5261,7 +5446,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
         existingAuth.platformScope = 'platform';
         existingAuth.actorRole = 'owner_admin';
         existingAuth.role = 'Owner';
-        existingAuth.allowedTenantIds = store.tenants.map((t) => t.id);
+        existingAuth.allowedTenantIds = authService.resolveAllowedTenants(store, existingAuth);
         existingAuth.updatedAt = new Date().toISOString();
       } else if (scopeType === 'business') {
         if (existingAuth.platformScope === 'tenant') {
@@ -5293,14 +5478,15 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       }
     } else if (body.password) {
       try {
+        const ownerCompanyId = getOwnerCompanyTenantId(store);
         authService.registerAuthUser({
           email: admin.email,
           name: admin.name,
           password: body.password,
           role: resolvedRole,
           actorRole: resolvedActorRole,
-          tenantId: scopeType === 'business' ? scopeId : auth.tenantId,
-          allowedTenantIds: scopeType === 'business' ? [scopeId] : store.tenants.map((t) => t.id),
+          tenantId: scopeType === 'business' ? scopeId : ownerCompanyId || auth.tenantId,
+          allowedTenantIds: scopeType === 'business' ? [scopeId] : [ownerCompanyId || auth.tenantId],
           platformScope: scopeType === 'owner' ? 'platform' : 'tenant',
         });
       } catch (err) {
@@ -5535,7 +5721,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
         ? accountAdmins.filter((a) => canManageAdminTarget(auth, a.scopeType, a.scopeId))
         : [],
       assignableUsers:
-        auth.platformScope === 'platform' && canSeeUsers ? buildAssignablePlatformUsers(store) : [],
+        auth.platformScope === 'platform' && canSeeUsers ? buildAssignablePlatformUsers(store, auth) : [],
       users: store.users.filter((u) => u.tenantId === tenantId),
       session,
       tags: store.tags.filter((t) => t.tenantId === tenantId),

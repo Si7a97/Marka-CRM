@@ -277,6 +277,31 @@ export function getOwnerCompanyTenantId(
   return store.tenants?.[0]?.id;
 }
 
+export function hasActiveAdminRoleInTenant(
+  store: Pick<AppStoreData, 'accountAdmins' | 'users'>,
+  email: string,
+  targetTenantId: string
+): boolean {
+  const emailNorm = email.trim().toLowerCase();
+  if (!emailNorm || !targetTenantId) return false;
+  const assignedInAdmins = (store.accountAdmins || []).some(
+    (a) =>
+      a.scopeType === 'business' &&
+      a.scopeId === targetTenantId &&
+      a.status === 'active' &&
+      a.email.toLowerCase() === emailNorm &&
+      (a.title.toLowerCase().includes('admin') || a.title.toLowerCase().includes('owner'))
+  );
+  const assignedInUsers = (store.users || []).some(
+    (u) =>
+      u.tenantId === targetTenantId &&
+      u.status !== 'disabled' &&
+      u.email.toLowerCase() === emailNorm &&
+      (u.role === 'Admin' || u.role === 'Owner')
+  );
+  return assignedInAdmins || assignedInUsers;
+}
+
 export function canManageBusinessWorkspace(
   auth: AuthenticatedContext | undefined,
   store: Pick<AppStoreData, 'authUsers' | 'authBootstrap' | 'tenants' | 'accountAdmins' | 'users'>,
@@ -299,22 +324,7 @@ export function canManageBusinessWorkspace(
     if (ownerCompanyId && effectiveTenantId === ownerCompanyId) {
       return true;
     }
-    const assignedInAdmins = (store.accountAdmins || []).some(
-      (a) =>
-        a.scopeType === 'business' &&
-        a.scopeId === effectiveTenantId &&
-        a.status === 'active' &&
-        a.email.toLowerCase() === emailNorm &&
-        (a.title.toLowerCase().includes('admin') || a.title.toLowerCase().includes('owner'))
-    );
-    const assignedInUsers = (store.users || []).some(
-      (u) =>
-        u.tenantId === effectiveTenantId &&
-        u.status !== 'disabled' &&
-        u.email.toLowerCase() === emailNorm &&
-        (u.role === 'Admin' || u.role === 'Owner')
-    );
-    return assignedInAdmins || assignedInUsers;
+    return hasActiveAdminRoleInTenant(store, emailNorm, effectiveTenantId);
   }
 
   return false;
@@ -579,7 +589,6 @@ export function createAuthService(deps: AuthServiceDeps = {}) {
         .filter((a) => a.scopeType === 'owner' && a.status === 'active')
         .map((a) => a.email.trim().toLowerCase())
     );
-    const allTenantIds = (store.tenants || []).map((t) => t.id);
     const rootId = store.authBootstrap?.rootOwnerUserId;
     let normalizedOwnerAdmin = false;
 
@@ -597,16 +606,27 @@ export function createAuthService(deps: AuthServiceDeps = {}) {
 
       if (!shouldBeOwnerAdmin) continue;
 
+      // Keep platform Owner Admin role/scope, but restrict allowedTenantIds to the owner company
+      // plus any client workspaces where this account explicitly holds an active Admin/Owner role.
+      const prevRole = u.role;
+      const prevActorRole = u.actorRole;
+      const prevScope = u.platformScope;
+      u.role = 'Owner';
+      u.actorRole = 'owner_admin';
+      u.platformScope = 'platform';
+      const nextAllowed = resolveAllowedTenants(store, u);
+      const prevAllowed = Array.isArray(u.allowedTenantIds) ? u.allowedTenantIds : [];
+      const allowedChanged =
+        prevAllowed.length !== nextAllowed.length ||
+        nextAllowed.some((tid) => !prevAllowed.includes(tid));
+
       if (
-        u.role !== 'Owner' ||
-        u.actorRole !== 'owner_admin' ||
-        u.platformScope !== 'platform' ||
-        allTenantIds.some((tid) => !u.allowedTenantIds.includes(tid))
+        prevRole !== 'Owner' ||
+        prevActorRole !== 'owner_admin' ||
+        prevScope !== 'platform' ||
+        allowedChanged
       ) {
-        u.role = 'Owner';
-        u.actorRole = 'owner_admin';
-        u.platformScope = 'platform';
-        u.allowedTenantIds = Array.from(new Set([...(u.allowedTenantIds || []), ...allTenantIds]));
+        u.allowedTenantIds = nextAllowed;
         u.updatedAt = new Date().toISOString();
         normalizedOwnerAdmin = true;
       }
@@ -624,8 +644,25 @@ export function createAuthService(deps: AuthServiceDeps = {}) {
   }
 
   function resolveAllowedTenants(store: AppStoreData, user: AuthUserRecord): string[] {
-    if (user.platformScope === 'platform') {
+    if (user.platformScope === 'platform' && user.actorRole === 'owner') {
       return store.tenants.map((t) => t.id);
+    }
+    if (user.platformScope === 'platform' && user.actorRole === 'owner_admin') {
+      const ownerCompanyId = getOwnerCompanyTenantId(store);
+      const allowed = new Set<string>();
+      for (const t of store.tenants) {
+        if (ownerCompanyId && t.id === ownerCompanyId) {
+          allowed.add(t.id);
+        } else if (hasActiveAdminRoleInTenant(store, user.email, t.id)) {
+          allowed.add(t.id);
+        }
+      }
+      if (allowed.size === 0 && ownerCompanyId && store.tenants.some((t) => t.id === ownerCompanyId)) {
+        allowed.add(ownerCompanyId);
+      } else if (allowed.size === 0 && store.tenants.some((t) => t.id === user.tenantId)) {
+        allowed.add(user.tenantId);
+      }
+      return Array.from(allowed);
     }
     const existingIds = new Set(store.tenants.map((t) => t.id));
     const explicitlyAllowed = user.allowedTenantIds.filter((id) => existingIds.has(id));

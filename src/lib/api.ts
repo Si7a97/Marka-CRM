@@ -477,8 +477,23 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
-  createTenant: (tenantId: string, body: Partial<Tenant>) =>
-    request<{ tenant: Tenant }>('/tenants', tenantId, { method: 'POST', body: JSON.stringify(body) }),
+  createTenant: (
+    tenantId: string,
+    body: Partial<Tenant> & {
+      initialAdmin?: {
+        name?: string;
+        email: string;
+        password?: string;
+        phone?: string;
+        title?: string;
+      };
+    }
+  ) =>
+    request<{ tenant: Tenant; canEnter?: boolean; initialAdminCreated?: boolean }>(
+      '/tenants',
+      tenantId,
+      { method: 'POST', body: JSON.stringify(body) }
+    ),
   updateTenant: (tenantId: string, body: Partial<Tenant>) =>
     request<{ tenant: Tenant }>('/tenants/current', tenantId, { method: 'PATCH', body: JSON.stringify(body) }),
   updateTenantPlan: (targetTenantId: string, body: { plan: string; aiActionLimit: 5 | 10 | 20; confirmed?: boolean }) =>

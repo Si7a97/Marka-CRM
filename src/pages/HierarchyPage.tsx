@@ -48,7 +48,17 @@ interface HierarchyPageProps {
   onDeleteAdmin: (id: string) => Promise<void>;
   onOpenBusinessBuild: (tenantId: string) => void;
   onOpenBusinessTeam: (tenantId: string) => void;
-  onCreateBusiness: (body: Partial<Tenant>) => Promise<void>;
+  onCreateBusiness: (
+    body: Partial<Tenant> & {
+      initialAdmin?: {
+        name?: string;
+        email: string;
+        password?: string;
+        phone?: string;
+        title?: string;
+      };
+    }
+  ) => Promise<void>;
   onToast: (msg: string, tone?: 'ok' | 'err') => void;
   initialTab?: 'owner' | 'businesses' | 'subscriptions';
   onReloadWorkspace?: () => Promise<void>;
@@ -112,6 +122,9 @@ export function HierarchyPage({
   const [showBizForm, setShowBizForm] = useState(false);
   const [bizName, setBizName] = useState('');
   const [bizIndustry, setBizIndustry] = useState('');
+  const [bizAdminName, setBizAdminName] = useState('');
+  const [bizAdminEmail, setBizAdminEmail] = useState('');
+  const [bizAdminPassword, setBizAdminPassword] = useState('');
 
   const ownerAdmins = accountAdmins.filter((a) => a.scopeType === 'owner');
 
@@ -460,8 +473,8 @@ export function HierarchyPage({
                 </h3>
                 <p className="text-xs mt-0.5" style={{ color: 'var(--ar-text-muted)' }}>
                   {isAr
-                    ? 'يمتلكون نسخة مطابقة لصلاحيات الأونر بالكامل في إدارة المنصة والشركات، باستثناء حذف أو تعديل حساب الأونر الرئيسي.'
-                    : 'Full copy of Owner permissions across the platform and workspaces, except removing or modifying the Root Owner.'}
+                    ? 'يمتلكون كل صلاحيات حساب الأونر ويمكنهم إنشاء وتجهيز حسابات العملاء، لكن لا يمكنهم رؤية أو دخول حسابات العملاء الأخرى إلا بعد منحهم دور Admin بداخلها.'
+                    : 'Full Owner permissions with ability to create and set up client workspaces, but cannot view or enter other client accounts unless assigned an Admin role inside them.'}
                 </p>
               </div>
               <button
@@ -615,40 +628,86 @@ export function HierarchyPage({
               onSubmit={async (e) => {
                 e.preventDefault();
                 if (!bizName.trim()) return;
+                const cleanAdminEmail = bizAdminEmail.trim();
                 await onCreateBusiness({
                   name: bizName.trim(),
                   industry: bizIndustry.trim() || 'General Business',
+                  ...(cleanAdminEmail
+                    ? {
+                        initialAdmin: {
+                          name: bizAdminName.trim() || undefined,
+                          email: cleanAdminEmail,
+                          password: bizAdminPassword.trim() || undefined,
+                        },
+                      }
+                    : {}),
                 });
                 setBizName('');
                 setBizIndustry('');
+                setBizAdminName('');
+                setBizAdminEmail('');
+                setBizAdminPassword('');
                 setShowBizForm(false);
               }}
-              className="ar-surface rounded-xl p-5 grid grid-cols-1 sm:grid-cols-3 gap-2"
+              className="ar-surface rounded-xl p-5 space-y-3"
             >
-              <input
-                required
-                value={bizName}
-                onChange={(e) => setBizName(e.target.value)}
-                placeholder={isAr ? 'اسم الشركة' : 'Business name'}
-                className="ar-input rounded-lg px-3 py-2 text-xs"
-              />
-              <input
-                value={bizIndustry}
-                onChange={(e) => setBizIndustry(e.target.value)}
-                placeholder={isAr ? 'النشاط / المجال' : 'Industry'}
-                className="ar-input rounded-lg px-3 py-2 text-xs"
-              />
-              <div className="flex items-center gap-1.5">
-                <button type="submit" className="ar-btn-primary flex-1 rounded-lg px-3 py-2 text-xs font-medium cursor-pointer">
-                  <Check className="w-3.5 h-3.5 inline me-1" />
-                  {isAr ? 'إنشاء' : 'Create'}
-                </button>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <input
+                  required
+                  value={bizName}
+                  onChange={(e) => setBizName(e.target.value)}
+                  placeholder={isAr ? 'اسم الشركة' : 'Business name'}
+                  className="ar-input rounded-lg px-3 py-2 text-xs"
+                />
+                <input
+                  value={bizIndustry}
+                  onChange={(e) => setBizIndustry(e.target.value)}
+                  placeholder={isAr ? 'النشاط / المجال' : 'Industry'}
+                  className="ar-input rounded-lg px-3 py-2 text-xs"
+                />
+              </div>
+              <div className="pt-2 border-t space-y-2" style={{ borderColor: 'var(--ar-border-subtle)' }}>
+                <div className="text-[11px] font-medium" style={{ color: 'var(--ar-text-secondary)' }}>
+                  {isAr
+                    ? 'إعداد أدمن العميل الأول (اختياري — لتجهيز الحساب بدون الدخول إليه)'
+                    : 'Initial Client Business Admin (optional — set up without entering workspace)'}
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  <input
+                    value={bizAdminName}
+                    onChange={(e) => setBizAdminName(e.target.value)}
+                    placeholder={isAr ? 'اسم أدمن الشركة' : 'Admin full name'}
+                    className="ar-input rounded-lg px-3 py-2 text-xs"
+                  />
+                  <input
+                    type="email"
+                    value={bizAdminEmail}
+                    onChange={(e) => setBizAdminEmail(e.target.value)}
+                    placeholder={isAr ? 'بريد أدمن الشركة' : 'Admin email'}
+                    className="ar-input rounded-lg px-3 py-2 text-xs"
+                  />
+                  <input
+                    type="password"
+                    minLength={8}
+                    value={bizAdminPassword}
+                    onChange={(e) => setBizAdminPassword(e.target.value)}
+                    placeholder={isAr ? 'كلمة مرور مؤقتة (اختياري)' : 'Initial password (optional)'}
+                    className="ar-input rounded-lg px-3 py-2 text-xs"
+                  />
+                </div>
+              </div>
+              <div className="flex items-center justify-end gap-1.5">
                 <button
                   type="button"
                   onClick={() => setShowBizForm(false)}
-                  className="ar-btn-secondary rounded-lg px-2.5 py-2 text-xs cursor-pointer"
+                  className="ar-btn-secondary rounded-lg px-3 py-2 text-xs cursor-pointer"
                 >
-                  <X className="w-3.5 h-3.5" />
+                  <X className="w-3.5 h-3.5 inline me-1" />
+                  {isAr ? 'إلغاء' : 'Cancel'}
+                </button>
+                <button type="submit" className="ar-btn-primary rounded-lg px-4 py-2 text-xs font-medium cursor-pointer">
+                  <Check className="w-3.5 h-3.5 inline me-1" />
+                  {isAr ? 'إنشاء وتجهيز' : 'Create & Set Up'}
                 </button>
               </div>
             </form>

@@ -41,6 +41,14 @@ function isPlatformSubscriptionAdmin(auth: AuthenticatedContext | undefined): bo
   );
 }
 
+function canAccessSubscriptionTenant(auth: AuthenticatedContext, tenantId: string): boolean {
+  if (auth.actorRole === 'owner') return true;
+  if (auth.actorRole === 'owner_admin') {
+    return auth.allowedTenantIds.includes(tenantId);
+  }
+  return false;
+}
+
 function requirePlatformSubscriptionAdmin(req: Request, res: Response, next: NextFunction): void {
   if (!req.auth) {
     res.status(401).json({ error: 'Authentication required.' });
@@ -50,6 +58,19 @@ function requirePlatformSubscriptionAdmin(req: Request, res: Response, next: Nex
     res.status(403).json({
       error: 'Forbidden: Only MARKA platform administrators can manage workspace subscriptions.',
       code: 'PLATFORM_ADMIN_REQUIRED',
+    });
+    return;
+  }
+  next();
+}
+
+function requireSubscriptionTenantAccess(req: Request, res: Response, next: NextFunction): void {
+  const auth = req.auth;
+  const tenantId = String(req.params.tenantId || '').trim();
+  if (!auth || !tenantId || !canAccessSubscriptionTenant(auth, tenantId)) {
+    res.status(403).json({
+      error: 'Forbidden: you do not have access to this workspace.',
+      code: 'TENANT_ACCESS_REQUIRED',
     });
     return;
   }
@@ -86,14 +107,22 @@ export function registerSubscriptionRoutes(deps: SubscriptionRouteDeps): void {
     requireAuth,
     requirePlatformSubscriptionAdmin,
     (req, res) => {
+      const auth = req.auth!;
       const store = storeGetter();
-      const snapshots = (store.tenants || []).map((t) =>
-        getTenantEntitlementSnapshot(store, t.id)
+      const visibleTenants = (store.tenants || []).filter((t) =>
+        canAccessSubscriptionTenant(auth, t.id)
       );
+      const allowedSet = new Set(visibleTenants.map((t) => t.id));
+      const snapshots = visibleTenants.map((t) => getTenantEntitlementSnapshot(store, t.id));
+      const rawLogs = listSubscriptionAuditLogs({ limit: 150 });
+      const auditLogs =
+        auth.actorRole === 'owner'
+          ? rawLogs
+          : rawLogs.filter((entry) => !entry.tenantId || allowedSet.has(entry.tenantId));
       res.json({
         plans: listAllPlanConfigs(),
         workspaces: snapshots,
-        auditLogs: listSubscriptionAuditLogs({ limit: 150 }),
+        auditLogs,
       });
     }
   );
@@ -102,6 +131,7 @@ export function registerSubscriptionRoutes(deps: SubscriptionRouteDeps): void {
     '/api/v1/admin/subscriptions/tenants/:tenantId',
     requireAuth,
     requirePlatformSubscriptionAdmin,
+    requireSubscriptionTenantAccess,
     (req, res) => {
       const store = storeGetter();
       const tenant = store.tenants.find((t) => t.id === req.params.tenantId);
@@ -117,6 +147,7 @@ export function registerSubscriptionRoutes(deps: SubscriptionRouteDeps): void {
     '/api/v1/admin/subscriptions/tenants/:tenantId/downgrade-check',
     requireAuth,
     requirePlatformSubscriptionAdmin,
+    requireSubscriptionTenantAccess,
     (req, res) => {
       const store = storeGetter();
       const tenant = store.tenants.find((t) => t.id === req.params.tenantId);
@@ -133,6 +164,7 @@ export function registerSubscriptionRoutes(deps: SubscriptionRouteDeps): void {
     '/api/v1/admin/subscriptions/tenants/:tenantId/assign',
     requireAuth,
     requirePlatformSubscriptionAdmin,
+    requireSubscriptionTenantAccess,
     (req, res) => {
       const auth = req.auth!;
       const store = storeGetter();
@@ -192,6 +224,7 @@ export function registerSubscriptionRoutes(deps: SubscriptionRouteDeps): void {
     '/api/v1/admin/subscriptions/tenants/:tenantId/dates',
     requireAuth,
     requirePlatformSubscriptionAdmin,
+    requireSubscriptionTenantAccess,
     (req, res) => {
       const auth = req.auth!;
       const store = storeGetter();
@@ -240,6 +273,7 @@ export function registerSubscriptionRoutes(deps: SubscriptionRouteDeps): void {
     '/api/v1/admin/subscriptions/tenants/:tenantId/extend',
     requireAuth,
     requirePlatformSubscriptionAdmin,
+    requireSubscriptionTenantAccess,
     (req, res) => {
       const auth = req.auth!;
       const store = storeGetter();
@@ -285,6 +319,7 @@ export function registerSubscriptionRoutes(deps: SubscriptionRouteDeps): void {
     '/api/v1/admin/subscriptions/tenants/:tenantId/suspend',
     requireAuth,
     requirePlatformSubscriptionAdmin,
+    requireSubscriptionTenantAccess,
     (req, res) => {
       const auth = req.auth!;
       const store = storeGetter();
@@ -315,6 +350,7 @@ export function registerSubscriptionRoutes(deps: SubscriptionRouteDeps): void {
     '/api/v1/admin/subscriptions/tenants/:tenantId/reactivate',
     requireAuth,
     requirePlatformSubscriptionAdmin,
+    requireSubscriptionTenantAccess,
     (req, res) => {
       const auth = req.auth!;
       const store = storeGetter();
@@ -349,6 +385,7 @@ export function registerSubscriptionRoutes(deps: SubscriptionRouteDeps): void {
     '/api/v1/admin/subscriptions/tenants/:tenantId/note',
     requireAuth,
     requirePlatformSubscriptionAdmin,
+    requireSubscriptionTenantAccess,
     (req, res) => {
       const auth = req.auth!;
       const store = storeGetter();
@@ -409,9 +446,21 @@ export function registerSubscriptionRoutes(deps: SubscriptionRouteDeps): void {
     requireAuth,
     requirePlatformSubscriptionAdmin,
     (req, res) => {
+      const auth = req.auth!;
       const tenantId = typeof req.query.tenantId === 'string' ? req.query.tenantId : undefined;
+      if (tenantId && !canAccessSubscriptionTenant(auth, tenantId)) {
+        return res.status(403).json({
+          error: 'Forbidden: you do not have access to this workspace.',
+          code: 'TENANT_ACCESS_REQUIRED',
+        });
+      }
       const limit = Number(req.query.limit) || 150;
-      res.json({ auditLogs: listSubscriptionAuditLogs({ tenantId, limit }) });
+      const rawLogs = listSubscriptionAuditLogs({ tenantId, limit });
+      const auditLogs =
+        auth.actorRole === 'owner'
+          ? rawLogs
+          : rawLogs.filter((entry) => !entry.tenantId || auth.allowedTenantIds.includes(entry.tenantId));
+      res.json({ auditLogs });
     }
   );
 }

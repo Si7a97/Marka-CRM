@@ -21,6 +21,7 @@ import {
 } from './postgresStore.ts';
 import {
   getHierarchyRank,
+  getOwnerCompanyTenantId,
   getTeamUserEffectiveRank,
   hashPassword,
   sha256Hex,
@@ -484,7 +485,7 @@ export function registerAuthOnboardingRoutes(app: Express, deps: AuthOnboardingD
         existingAuth.platformScope = 'platform';
         existingAuth.actorRole = 'owner_admin';
         existingAuth.role = 'Owner';
-        existingAuth.allowedTenantIds = store.tenants.map((t) => t.id);
+        existingAuth.allowedTenantIds = authService.resolveAllowedTenants(store, existingAuth);
         existingAuth.updatedAt = nowIso;
       } else if (existingAuth.platformScope === 'tenant') {
         if (!existingAuth.allowedTenantIds.includes(auth.tenantId)) {
@@ -669,6 +670,7 @@ export function registerAuthOnboardingRoutes(app: Express, deps: AuthOnboardingD
       avgResponseMinutes: 0,
     };
 
+    const ownerCompanyId = getOwnerCompanyTenantId(store);
     const newAuthUser: AuthUserRecord = {
       id: `auth_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
       email: emailNorm,
@@ -680,8 +682,8 @@ export function registerAuthOnboardingRoutes(app: Express, deps: AuthOnboardingD
       phoneVerified: false,
       role: requestedRole,
       actorRole: derivedActorRole,
-      tenantId: auth.tenantId,
-      allowedTenantIds: isPlatformOwnerAdminInvite ? store.tenants.map((t) => t.id) : [auth.tenantId],
+      tenantId: isPlatformOwnerAdminInvite ? ownerCompanyId || auth.tenantId : auth.tenantId,
+      allowedTenantIds: isPlatformOwnerAdminInvite ? [ownerCompanyId || auth.tenantId] : [auth.tenantId],
       platformScope: isPlatformOwnerAdminInvite ? 'platform' : 'tenant',
       teamUserId: teamUser.id,
       status: 'pending_activation',
