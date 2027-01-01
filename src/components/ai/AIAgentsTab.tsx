@@ -7,7 +7,6 @@ import {
   ChevronUp,
   Loader2,
   Pencil,
-  Play,
   Plus,
   RefreshCw,
   ShieldAlert,
@@ -31,8 +30,8 @@ import {
   MAX_HANDOFF_RULES_WORDS,
   countWords,
 } from '../../lib/aiCatalog.ts';
-import { isArabicText } from '../../lib/format.ts';
 import type { Lang } from '../../lib/i18n.ts';
+import { AgentSideChat } from './AgentSideChat.tsx';
 import { ModelDropdownPicker } from './ModelCostDots.tsx';
 
 interface AIAgentsTabProps {
@@ -135,21 +134,6 @@ export function AIAgentsTab({
   const [aiHealth, setAiHealth] = useState<AIHealthResponse | null>(null);
   const [loadingHealth, setLoadingHealth] = useState(false);
 
-  // Sandbox
-  const [testInput, setTestInput] = useState('مرحباً، ما هي الباقات والأسعار المتاحة؟');
-  const [testing, setTesting] = useState(false);
-  const [testError, setTestError] = useState('');
-  const [testResult, setTestResult] = useState<{
-    reply: string;
-    intent: string;
-    shouldHandoff: boolean;
-    matchedSources: string[];
-    actionsExecuted?: Array<{ actionId: string; status: string; durationMs: number; summary?: string }>;
-    latencyMs?: number;
-    model?: string;
-    providerName?: string;
-  } | null>(null);
-
   useEffect(() => {
     if (!agents.find((a) => a.id === selectedId)) {
       setSelectedId(agents[0]?.id || '');
@@ -164,8 +148,6 @@ export function AIAgentsTab({
     setLanguage(activeAgent.responseLanguage);
     setGroupPolicy(activeAgent.groupPolicy || 'live_reply');
     setConfirmDelete(false);
-    setTestResult(null);
-    setTestError('');
     setExpandedActionIds({});
     setActionErrors({});
     setNewRuleText('');
@@ -555,24 +537,6 @@ export function AIAgentsTab({
     }
   }
 
-  async function handleRunSandbox(e: React.FormEvent) {
-    e.preventDefault();
-    if (!activeAgent || !testInput.trim()) return;
-    setTesting(true);
-    setTestError('');
-    setTestResult(null);
-    try {
-      const res = await api.testAgent(tenantId, activeAgent.id, testInput.trim());
-      setTestResult(res);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'AI test failed.';
-      setTestError(msg);
-      onToast(msg, 'err');
-    } finally {
-      setTesting(false);
-    }
-  }
-
   return (
     <div className="grid grid-cols-1 lg:grid-cols-[240px_1fr] gap-4">
       {/* Agent sidebar */}
@@ -647,11 +611,12 @@ export function AIAgentsTab({
           {isAr ? 'أنشئ وكيلاً لبدء الإعداد.' : 'Create an AI agent to configure behavior and routing.'}
         </div>
       ) : (
-        <div className="space-y-4">
-          <div
-            className="rounded-xl border p-4 space-y-5"
-            style={{ backgroundColor: 'var(--ar-surface)', borderColor: 'var(--ar-border)' }}
-          >
+        <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_390px] gap-4 items-start">
+          <div className="space-y-4 min-w-0">
+            <div
+              className="rounded-xl border p-4 space-y-5"
+              style={{ backgroundColor: 'var(--ar-surface)', borderColor: 'var(--ar-border)' }}
+            >
             {/* Header */}
             <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-3" style={{ borderColor: 'var(--ar-border-subtle)' }}>
               <div>
@@ -1689,91 +1654,16 @@ export function AIAgentsTab({
               )}
             </div>
           </div>
+          </div>
 
-          {/* Live Sandbox */}
-          <form
-            onSubmit={handleRunSandbox}
-            className="rounded-xl border p-4 space-y-3"
-            style={{ backgroundColor: 'var(--ar-surface)', borderColor: 'var(--ar-border)' }}
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="space-y-0.5">
-                <h4 className="text-xs font-semibold" style={{ color: 'var(--ar-text)' }}>
-                  {isAr ? 'اختبار حي للمحرك (Live Sandbox)' : 'Live AI Engine Sandbox'}
-                </h4>
-                <div className="text-[11px] font-mono" style={{ color: 'var(--ar-text-muted)' }}>
-                  {selectedProvider
-                    ? `${selectedProvider.name} · ${runtime.model || selectedProvider.defaultModel || activeAgent.model || '—'}`
-                    : isAr
-                      ? 'لا يوجد مزود AI متصل أو افتراضي بعد'
-                      : 'No active or default AI provider connected yet'}
-                </div>
-              </div>
-              <span className="text-[10px] font-mono" style={{ color: 'var(--ar-text-muted)' }}>
-                {isAr ? 'يستدعي نفس خط المعالجة الفعلي بدون إرسال رسائل خارجية' : 'Runs real pipeline without sending external messages'}
-              </span>
-            </div>
-            <div className="flex gap-2">
-              <input
-                value={testInput}
-                onChange={(e) => setTestInput(e.target.value)}
-                dir="auto"
-                className="flex-1 px-3 py-2 rounded-lg border text-xs"
-                style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
-              />
-              <button
-                type="submit"
-                disabled={testing}
-                className="px-3.5 py-2 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
-                style={{ backgroundColor: 'var(--ar-primary)', color: 'var(--ar-primary-foreground)' }}
-              >
-                {testing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
-                {isAr ? 'اختبار' : 'Test'}
-              </button>
-            </div>
-            {testError && (
-              <div
-                className="rounded-lg border p-3 space-y-1.5 text-xs"
-                style={{
-                  borderColor: 'var(--ar-danger)',
-                  backgroundColor: 'var(--ar-bg)',
-                  color: 'var(--ar-danger)',
-                }}
-              >
-                <div className="flex items-center gap-1.5 font-medium">
-                  <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
-                  <span>{testError}</span>
-                </div>
-                {/timed out|timeout/i.test(testError) && (
-                  <p className="text-[11px] leading-relaxed" style={{ color: 'var(--ar-text-secondary)' }}>
-                    {isAr
-                      ? `انتهت مهلة انتظار ردّ مزود الذكاء الاصطناعي. غالباً يحدث ذلك بسبب كِبر حجم التعليمات (${promptWords.toLocaleString()} كلمة) مع ${customActions.filter((a) => a.enabled).length} إجراء مفعّل أو بطء استجابة الموديل/البروكسي. جرّب تعطيل الإجراءات غير الضرورية أو اختيار موديل أسرع.`
-                      : `The AI provider took too long to respond. Large payloads (${promptWords.toLocaleString()} prompt words + ${customActions.filter((a) => a.enabled).length} enabled actions) or slow relay proxies can exceed the request limit. Try disabling unused actions or selecting a faster model.`}
-                  </p>
-                )}
-              </div>
-            )}
-            {testResult && (
-              <div className="rounded-lg border p-3 space-y-2" style={{ borderColor: 'var(--ar-border)', backgroundColor: 'var(--ar-bg)' }}>
-                <div
-                  className="text-xs whitespace-pre-wrap leading-relaxed"
-                  dir={isArabicText(testResult.reply) ? 'rtl' : 'ltr'}
-                  style={{ color: 'var(--ar-text)' }}
-                >
-                  {testResult.reply}
-                </div>
-                <div className="flex flex-wrap gap-x-3 gap-y-1 text-[10px] font-mono pt-1 border-t" style={{ borderColor: 'var(--ar-border-subtle)', color: 'var(--ar-text-muted)' }}>
-                  <span>{testResult.providerName ? `${testResult.providerName} · ` : ''}{testResult.model || '—'}</span>
-                  {testResult.latencyMs != null && <span>{testResult.latencyMs}ms</span>}
-                  <span>KB: {testResult.matchedSources.length ? testResult.matchedSources.join(', ') : 'none'}</span>
-                  {testResult.actionsExecuted && testResult.actionsExecuted.length > 0 && (
-                    <span>Actions: {testResult.actionsExecuted.map((a) => `${a.actionId}(${a.status})`).join(', ')}</span>
-                  )}
-                  {testResult.shouldHandoff && <span style={{ color: 'var(--ar-danger)' }}>handoff</span>}
-                </div>
-              </div>
-            )}
-          </form>
+          <AgentSideChat
+            tenantId={tenantId}
+            agent={activeAgent}
+            providerName={selectedProvider?.name}
+            modelName={runtime.model || selectedProvider?.defaultModel || activeAgent.model || undefined}
+            lang={lang}
+            onToast={onToast}
+          />
         </div>
       )}
     </div>

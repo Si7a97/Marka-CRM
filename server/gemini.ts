@@ -21,47 +21,31 @@ function getAIClient(): GoogleGenAI {
   return clientInstance;
 }
 
-const GEMINI_HELPER_PROGRESSIVE_TIMEOUTS_MS = [7_000, 12_000, 18_000, 25_000] as const;
+const GEMINI_HELPER_MAX_ATTEMPTS = 4;
 
 async function createInteractionWithProgressiveRetry(
   ai: GoogleGenAI,
   payload: Record<string, any>
 ): Promise<any> {
   let lastErr: unknown;
-  for (let i = 0; i < GEMINI_HELPER_PROGRESSIVE_TIMEOUTS_MS.length; i++) {
-    const timeoutMs = GEMINI_HELPER_PROGRESSIVE_TIMEOUTS_MS[i];
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
-    if (typeof timer.unref === 'function') timer.unref();
+  for (let i = 0; i < GEMINI_HELPER_MAX_ATTEMPTS; i++) {
     try {
       return await ai.interactions.create(
         payload as any,
         {
-          timeout_ms: timeoutMs,
           retries: { strategy: 'none' },
-          fetch_options: { signal: ctrl.signal },
         } as any
       );
     } catch (err: any) {
       lastErr = err;
       const status = Number(err?.status || err?.statusCode || 0);
-      const msg = String(err?.message || '').toLowerCase();
-      const isTimeout =
-        err?.name === 'AbortError' ||
-        err?.name === 'RequestTimeoutError' ||
-        err?.name === 'RequestAbortedError' ||
-        msg.includes('timeout') ||
-        msg.includes('timed out') ||
-        msg.includes('aborted');
       const isRetryable =
-        isTimeout || status === 408 || status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
-      if (!isRetryable || i >= GEMINI_HELPER_PROGRESSIVE_TIMEOUTS_MS.length - 1) {
+        status === 408 || status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+      if (!isRetryable || i >= GEMINI_HELPER_MAX_ATTEMPTS - 1) {
         throw err;
       }
-      const backoff = status === 429 ? [1_500, 3_500, 7_000][i] : [400, 1_200, 2_500][i];
+      const backoff = status === 429 ? [1_500, 3_500, 7_000][i] : [500, 1_500, 3_000][i];
       await new Promise((r) => setTimeout(r, backoff));
-    } finally {
-      clearTimeout(timer);
     }
   }
   throw lastErr;

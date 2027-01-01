@@ -742,19 +742,8 @@ export async function processDueGroupLiveReplyJobs(
           : undefined;
 
       const tStart = Date.now();
-      let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
-      const jobAbort = new AbortController();
       try {
-        const result = await Promise.race([
-          deps.executeJob({ job, agent, conversation: conv, config, quotedTarget, signal: jobAbort.signal }),
-          new Promise<never>((_, reject) => {
-            timeoutHandle = setTimeout(() => {
-              jobAbort.abort();
-              reject(new Error(`Live Reply processing exceeded maxProcessingDurationMs (${config.maxProcessingDurationMs}ms).`));
-            }, config.maxProcessingDurationMs);
-            if (typeof timeoutHandle.unref === 'function') timeoutHandle.unref();
-          }),
-        ]);
+        const result = await deps.executeJob({ job, agent, conversation: conv, config, quotedTarget });
 
         const nowEnd = Date.now();
         job.updatedAt = new Date(nowEnd).toISOString();
@@ -877,7 +866,6 @@ export async function processDueGroupLiveReplyJobs(
           aiStatus: 'failed',
         });
       } finally {
-        if (timeoutHandle) clearTimeout(timeoutHandle);
         const cur = activeInFlightByGroup.get(gKey) || 1;
         if (cur <= 1) activeInFlightByGroup.delete(gKey);
         else activeInFlightByGroup.set(gKey, cur - 1);

@@ -937,7 +937,7 @@ describe('AI Engine v2 — Working Model Verification & 1-5 Cost Tiers', () => {
       model: 'gpt-4o-mini',
       timeoutMs: 95_000,
     });
-    let seenAsyncTimeout = 0;
+    let seenAsyncTimeout: number | undefined = 999;
     await runConversationAIPipeline({
       store,
       tenantId: 't1',
@@ -948,19 +948,19 @@ describe('AI Engine v2 — Working Model Verification & 1-5 Cost Tiers', () => {
       userMessageOverride: 'ما هي الباقات؟',
       dispatchReply: true,
       completionOverride: async (_creds, req) => {
-        seenAsyncTimeout = req.timeoutMs || 0;
+        seenAsyncTimeout = req.timeoutMs;
         return { text: 'الأسعار تبدأ من 49 دولار.', toolCalls: [], latencyMs: 50, model: req.model };
       },
     });
-    assert.equal(seenAsyncTimeout, 45_000);
+    assert.equal(seenAsyncTimeout, undefined, 'conversation pipeline must leave timeout open');
 
-    // Ensure executeChatCompletion retries up to 4 times with progressive escalating timeouts (fastest -> slowest)
+    // Ensure executeChatCompletion retries up to 4 times on transient 5xx/network errors without imposing artificial timeouts
     let attempts = 0;
-    globalThis.fetch = (async () => {
+    let sawSignal: AbortSignal | null | undefined;
+    globalThis.fetch = (async (_url: string | URL, init?: RequestInit) => {
       attempts += 1;
-      const abortErr = new Error('The operation was aborted');
-      abortErr.name = 'AbortError';
-      throw abortErr;
+      sawSignal = init?.signal;
+      return new Response('temporary server error', { status: 503 });
     }) as typeof fetch;
 
     await assert.rejects(
@@ -970,15 +970,15 @@ describe('AI Engine v2 — Working Model Verification & 1-5 Cost Tiers', () => {
           {
             model: 'gpt-4o-mini',
             messages: [{ role: 'user', content: 'hi' }],
-            attemptTimeoutsMs: [5_000, 10_000, 18_000, 25_000],
           }
         ),
-      (err: any) => err.category === 'timeout' && String(err.message).includes('4 progressive attempt(s)')
+      (err: any) => err.statusCode === 503
     );
-    assert.equal(attempts, 4, 'timeout should retry up to 4 progressive attempts');
+    assert.equal(attempts, 4, 'transient 503 should retry up to 4 attempts');
+    assert.equal(sawSignal, undefined, 'fetch must not attach a forced timeout abort signal');
   });
 
-  it('omits temperature, top_p, and top_k for Claude Haiku 5.5 while preserving temperature on other models', async () => {
+  it('omits temperature, top_p, and top_k across all models and probes so each provider uses its own default', async () => {
     const sentBodies: Array<{ url: string; body: Record<string, unknown> }> = [];
 
     globalThis.fetch = (async (url: string | URL, init?: RequestInit) => {
@@ -1076,9 +1076,9 @@ describe('AI Engine v2 — Working Model Verification & 1-5 Cost Tiers', () => {
     assert.equal('top_p' in haikuProbe!.body, false);
     assert.equal('top_k' in haikuProbe!.body, false);
     assert.ok(sonnetProbe, 'expected probe call for claude-sonnet-4');
-    assert.equal(sonnetProbe!.body.temperature, 0, 'Other Anthropic models keep probe temperature');
+    assert.equal('temperature' in sonnetProbe!.body, false, 'Probes must leave temperature automatic per provider');
 
-    // 4. Other models preserve temperature normally in chat completion
+    // 4. All models leave temperature, top_p, and top_k automatic per provider
     sentBodies.length = 0;
     await executeChatCompletion(
       { adapterType: 'anthropic', apiKey: 'sk-ant-test-123' },
@@ -1088,7 +1088,7 @@ describe('AI Engine v2 — Working Model Verification & 1-5 Cost Tiers', () => {
         temperature: 0.3,
       }
     );
-    assert.equal(sentBodies[0].body.temperature, 0.3);
+    assert.equal('temperature' in sentBodies[0].body, false);
 
     sentBodies.length = 0;
     await executeChatCompletion(
@@ -1099,7 +1099,7 @@ describe('AI Engine v2 — Working Model Verification & 1-5 Cost Tiers', () => {
         temperature: 0.25,
       }
     );
-    assert.equal(sentBodies[0].body.temperature, 0.25);
+    assert.equal('temperature' in sentBodies[0].body, false);
 
     // 5. Conversation pipeline does not inject provider/agent default temperature into Haiku 5.5 request
     const store = makeBaseStore();

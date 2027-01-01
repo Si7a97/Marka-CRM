@@ -20,7 +20,6 @@ import {
   executeAIAction,
   getToolDefinitionsForAgent,
 } from './actionRegistry.ts';
-import { supportsCustomSamplingParameters } from '../../src/lib/aiModelPricing.ts';
 import {
   backupAndMigrateLegacyAgentActions,
   getAgentRuntimeConfig,
@@ -35,8 +34,6 @@ import {
   recordGroupLiveReplyLog,
 } from './groupLiveReply.ts';
 import {
-  DEFAULT_PROGRESSIVE_ATTEMPT_TIMEOUTS_MS,
-  INTERACTIVE_PROGRESSIVE_ATTEMPT_TIMEOUTS_MS,
   executeChatCompletion,
   type ChatMessageInput,
   type NormalizedAIError,
@@ -604,36 +601,22 @@ export async function runConversationAIPipeline(
   let activeModel = targetModel;
   let finalReply = '';
 
-  const rawEffectiveTimeout = 45_000;
-  const effectiveTimeoutMs = params.dispatchReply ? Math.min(90_000, rawEffectiveTimeout) : 52_000;
-  const progressiveAttemptTimeouts = Array.from(
-    params.dispatchReply
-      ? DEFAULT_PROGRESSIVE_ATTEMPT_TIMEOUTS_MS
-      : INTERACTIVE_PROGRESSIVE_ATTEMPT_TIMEOUTS_MS
-  );
   const casualTurn = isCasualMessage(latestMessage);
   const allowToolsOnMessage = tools.length > 0 && !casualTurn;
   const fastMode = casualTurn || (!kbResult.contextText && !allowToolsOnMessage);
 
   const callModelWithExplicitFallback = async (msgs: ChatMessageInput[], withTools: boolean) => {
-    // Use the selected AI model/provider's native defaults instead of overriding
-    // temperature or maxOutputTokens with hardcoded values.
+    // Leave timeout open and temperature completely automatic per the model provider's native default.
     const req: {
       model: string;
       messages: ChatMessageInput[];
       tools?: typeof tools;
-      temperature?: number;
-      maxOutputTokens?: number;
-      timeoutMs: number;
-      attemptTimeoutsMs: number[];
       fastMode: boolean;
       signal?: AbortSignal;
     } = {
       model: activeModel,
       messages: msgs,
       tools: withTools && allowToolsOnMessage ? tools : undefined,
-      timeoutMs: effectiveTimeoutMs,
-      attemptTimeoutsMs: progressiveAttemptTimeouts,
       fastMode,
       signal: params.signal,
     };
@@ -664,9 +647,6 @@ export async function runConversationAIPipeline(
         ...req,
         model: fbModel,
       };
-      if (!supportsCustomSamplingParameters(fbModel)) {
-        delete fbReq.temperature;
-      }
       return await runner(fbResolved.credentials, fbReq);
     }
   };

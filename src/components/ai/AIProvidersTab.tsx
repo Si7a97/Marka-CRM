@@ -761,8 +761,8 @@ export function AIProvidersTab({
                 <div className="text-[11px] flex flex-wrap items-center justify-between gap-2 pt-0.5" style={{ color: 'var(--ar-text-secondary)' }}>
                   <span>
                     {isAr
-                      ? `الموديل المختار: ${defaultModel} — تم ضبط الإعدادات تلقائياً (Temp ${temperature} · ${maxOutputTokens} tokens · ${(timeoutMs / 1000).toFixed(0)}s)`
-                      : `Selected ${defaultModel} — auto-filled settings (Temp ${temperature} · ${maxOutputTokens} tokens · ${(timeoutMs / 1000).toFixed(0)}s)`}
+                      ? `الموديل المختار: ${defaultModel} — درجة الحرارة (Temperature) تلقائية من المزود ووقت الرد مفتوح بدون تايم أوت · ${maxOutputTokens} tokens`
+                      : `Selected ${defaultModel} — provider-default temperature & no timeout · ${maxOutputTokens} tokens`}
                   </span>
                 </div>
               )}

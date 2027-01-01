@@ -27,7 +27,7 @@ import { isAgentEligibleForChannel } from './conversationEngine.ts';
 const META_AUTO_REPLY_QUEUE = 'autorebh_ai_autoreply_queue_v1';
 const MAX_STORED_JOBS = 1500;
 const MAX_IDEMPOTENCY_KEYS = 5000;
-const DEFAULT_LEASE_MS = 135_000;
+const DEFAULT_LEASE_MS = 600_000;
 const DEFAULT_MAX_ATTEMPTS = 3;
 
 const instanceId = `aiw_${crypto.randomBytes(6).toString('hex')}`;

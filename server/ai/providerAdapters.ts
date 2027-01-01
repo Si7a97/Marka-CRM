@@ -11,11 +11,9 @@ import {
   estimateModelCostUsdPer1M,
   isChatModelCandidate,
   sanitizeApiKey,
-  supportsCustomSamplingParameters,
 } from '../../src/lib/aiModelPricing.ts';
 
-export const DEFAULT_PROGRESSIVE_ATTEMPT_TIMEOUTS_MS = [8_000, 15_000, 25_000, 40_000] as const;
-export const INTERACTIVE_PROGRESSIVE_ATTEMPT_TIMEOUTS_MS = [7_000, 12_000, 18_000, 25_000] as const;
+export const DEFAULT_MAX_RETRY_ATTEMPTS = 4;
 
 export interface NormalizedAIError extends Error {
   category: AIErrorCategory;
@@ -294,18 +292,33 @@ function classifyHttpError(
 async function fetchWithTimeout(
   url: string,
   init: RequestInit,
-  timeoutMs: number,
+  timeoutMs?: number,
   externalSignal?: AbortSignal
 ): Promise<Response> {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), Math.max(1000, timeoutMs));
-  const onExtAbort = () => ctrl.abort();
-  externalSignal?.addEventListener('abort', onExtAbort, { once: true });
+  const hasTimeout = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0;
+  const ctrl = hasTimeout || externalSignal ? new AbortController() : null;
+  const timer =
+    hasTimeout && ctrl
+      ? setTimeout(() => ctrl.abort(), Math.max(1000, timeoutMs))
+      : null;
+  if (timer && typeof timer.unref === 'function') timer.unref();
+  const onExtAbort = () => ctrl?.abort();
+  if (externalSignal && ctrl) {
+    if (externalSignal.aborted) ctrl.abort();
+    else externalSignal.addEventListener('abort', onExtAbort, { once: true });
+  }
   try {
-    return await fetch(url, { ...init, signal: ctrl.signal });
+    return await fetch(url, ctrl ? { ...init, signal: ctrl.signal } : init);
   } catch (err: any) {
     if (err?.name === 'AbortError') {
-      throw createAIError(`Provider request timed out after ${timeoutMs}ms.`, 'timeout', 408, true);
+      throw createAIError(
+        hasTimeout
+          ? `Provider request timed out after ${timeoutMs}ms.`
+          : 'Provider request was aborted.',
+        'timeout',
+        408,
+        hasTimeout
+      );
     }
     throw createAIError(
       `Network error reaching provider: ${err instanceof Error ? err.message : 'connection failed'}`,
@@ -314,8 +327,8 @@ async function fetchWithTimeout(
       true
     );
   } finally {
-    clearTimeout(timer);
-    externalSignal?.removeEventListener('abort', onExtAbort);
+    if (timer) clearTimeout(timer);
+    if (externalSignal && ctrl) externalSignal.removeEventListener('abort', onExtAbort);
   }
 }
 
@@ -338,7 +351,7 @@ async function fetchAnthropicWithAuthFallback(
   url: string,
   apiKey: string,
   init: Omit<RequestInit, 'headers'>,
-  timeoutMs: number,
+  timeoutMs?: number,
   externalSignal?: AbortSignal
 ): Promise<Response> {
   const primaryMode: 'x-api-key' | 'bearer' = apiKey.startsWith('sk-ant-oat') ? 'bearer' : 'x-api-key';
@@ -543,7 +556,7 @@ function modelProbePriority(id: string): number {
 async function runSingleProbeCompletion(
   creds: ProviderCredentials,
   modelId: string,
-  timeoutMs: number
+  timeoutMs?: number
 ): Promise<void> {
   if (creds.adapterType === 'google_gemini') {
     const base = normalizeBaseUrl(creds.baseUrl, 'https://generativelanguage.googleapis.com/v1beta');
@@ -557,7 +570,7 @@ async function runSingleProbeCompletion(
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
-          generationConfig: { maxOutputTokens: 4, temperature: 0 },
+          generationConfig: { maxOutputTokens: 4 },
         }),
       },
       timeoutMs
@@ -571,7 +584,6 @@ async function runSingleProbeCompletion(
   const req: ChatCompletionRequest = {
     model: modelId,
     messages: [{ role: 'user', content: 'hi' }],
-    ...(supportsCustomSamplingParameters(modelId) ? { temperature: 0 } : {}),
     maxOutputTokens: 4,
     timeoutMs,
   };
@@ -1035,13 +1047,15 @@ function isGeminiTimeoutError(err: any): boolean {
   );
 }
 
-function classifyGeminiError(err: any, timeoutMs: number, model: string): NormalizedAIError {
+function classifyGeminiError(err: any, timeoutMs: number | undefined, model: string): NormalizedAIError {
   if (err && typeof err === 'object' && typeof err.category === 'string' && typeof err.retryable === 'boolean') {
     return err as NormalizedAIError;
   }
   if (isGeminiTimeoutError(err)) {
     return createAIError(
-      `Google Gemini request timed out after ${timeoutMs}ms (model: ${model}).`,
+      timeoutMs
+        ? `Google Gemini request timed out after ${timeoutMs}ms (model: ${model}).`
+        : `Google Gemini request was interrupted (model: ${model}).`,
       'timeout',
       408,
       true
@@ -1076,72 +1090,9 @@ function classifyGeminiError(err: any, timeoutMs: number, model: string): Normal
   return classifyHttpError(status || 500, rawBody, 'Google Gemini', retryAfterMs);
 }
 
-function createAttemptAbortController(timeoutMs: number, externalSignal?: AbortSignal) {
-  const controller = new AbortController();
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, Math.max(1_000, timeoutMs));
-  if (typeof timer.unref === 'function') timer.unref();
-
-  const onExtAbort = () => controller.abort();
-  if (externalSignal) {
-    if (externalSignal.aborted) controller.abort();
-    else externalSignal.addEventListener('abort', onExtAbort, { once: true });
-  }
-
-  return {
-    signal: controller.signal,
-    didTimeout: () => timedOut,
-    dispose: () => {
-      clearTimeout(timer);
-      externalSignal?.removeEventListener('abort', onExtAbort);
-    },
-  };
-}
-
-async function withHardTimeoutRace<T>(
-  work: Promise<T>,
-  timeoutMs: number,
-  model: string,
-  externalSignal?: AbortSignal
-): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  let onAbort: (() => void) | null = null;
-  try {
-    return await Promise.race([
-      work,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          reject(
-            createAIError(
-              `Google Gemini request timed out after ${timeoutMs}ms (model: ${model}).`,
-              'timeout',
-              408,
-              true
-            )
-          );
-        }, Math.max(1_000, timeoutMs) + 250);
-        if (typeof timer.unref === 'function') timer.unref();
-        if (externalSignal) {
-          onAbort = () =>
-            reject(createAIError('Google Gemini request aborted by caller.', 'timeout', 408, false));
-          if (externalSignal.aborted) onAbort();
-          else externalSignal.addEventListener('abort', onAbort, { once: true });
-        }
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-    if (externalSignal && onAbort) externalSignal.removeEventListener('abort', onAbort);
-  }
-}
-
 async function runGeminiGenerateContentCompletion(
   ai: GoogleGenAI,
   req: ChatCompletionRequest,
-  timeoutMs: number,
   started: number
 ): Promise<ChatCompletionResponse> {
   const systemText = req.messages
@@ -1174,23 +1125,11 @@ async function runGeminiGenerateContentCompletion(
     contents.push({ role: 'user', parts: [{ text: 'Hello' }] });
   }
 
-  const attemptAbort = createAttemptAbortController(timeoutMs, req.signal);
   try {
-    const config: Record<string, any> = {
-      abortSignal: attemptAbort.signal,
-    };
+    // Leave processing time open (no client-side abort timer) and let provider choose temperature automatically.
+    const config: Record<string, any> = {};
+    if (req.signal) config.abortSignal = req.signal;
     if (systemText) config.systemInstruction = systemText;
-    if (supportsCustomSamplingParameters(req.model)) {
-      if (typeof req.temperature === 'number' && Number.isFinite(req.temperature)) {
-        config.temperature = req.temperature;
-      }
-      if (typeof req.topP === 'number' && Number.isFinite(req.topP)) {
-        config.topP = req.topP;
-      }
-      if (typeof req.topK === 'number' && Number.isFinite(req.topK)) {
-        config.topK = req.topK;
-      }
-    }
     if (typeof req.maxOutputTokens === 'number' && Number.isFinite(req.maxOutputTokens)) {
       config.maxOutputTokens = req.maxOutputTokens;
     }
@@ -1205,21 +1144,12 @@ async function runGeminiGenerateContentCompletion(
         },
       ];
     }
-    // Keep Gemini 2.5 Flash / flash-latest fast for direct chat turns by capping thinking budget
-    if (/gemini-2\.5-flash|gemini-flash-latest|gemini-flash-lite/i.test(req.model)) {
-      config.thinkingConfig = { thinkingBudget: req.fastMode ? 0 : 256 };
-    }
 
-    const response: any = await withHardTimeoutRace(
-      ai.models.generateContent({
-        model: req.model,
-        contents: contents as any,
-        config: config as any,
-      }),
-      timeoutMs,
-      req.model,
-      req.signal
-    );
+    const response: any = await ai.models.generateContent({
+      model: req.model,
+      contents: contents as any,
+      config: config as any,
+    });
 
     const toolCalls: ChatToolCall[] = [];
     if (Array.isArray(response?.functionCalls)) {
@@ -1252,17 +1182,7 @@ async function runGeminiGenerateContentCompletion(
       model: req.model,
     };
   } catch (err: any) {
-    if (attemptAbort.didTimeout()) {
-      throw createAIError(
-        `Google Gemini request timed out after ${timeoutMs}ms (model: ${req.model}).`,
-        'timeout',
-        408,
-        true
-      );
-    }
-    throw classifyGeminiError(err, timeoutMs, req.model);
-  } finally {
-    attemptAbort.dispose();
+    throw classifyGeminiError(err, undefined, req.model);
   }
 }
 
@@ -1271,13 +1191,12 @@ async function runGeminiCompletion(
   req: ChatCompletionRequest
 ): Promise<ChatCompletionResponse> {
   const started = Date.now();
-  const timeoutMs = Math.max(2_000, req.timeoutMs || DEFAULT_PROGRESSIVE_ATTEMPT_TIMEOUTS_MS[0]);
   const ai = getCachedGeminiClient(creds);
 
   // Models discovered from /v1beta/models as `-latest` aliases or legacy 2.0/gemma models
   // run cleanly on ai.models.generateContent instead of failing with 500/unknown_error on /interactions.
   if (!isGeminiInteractionsModel(req.model)) {
-    return await runGeminiGenerateContentCompletion(ai, req, timeoutMs, started);
+    return await runGeminiGenerateContentCompletion(ai, req, started);
   }
 
   const systemText = req.messages
@@ -1294,17 +1213,11 @@ async function runGeminiCompletion(
     })
     .join('\n\n');
 
+  // Leave temperature completely untouched so each provider/model uses its own automatic native default.
   const generationConfig: Record<string, any> = {};
-  if (supportsCustomSamplingParameters(req.model)) {
-    if (typeof req.temperature === 'number' && Number.isFinite(req.temperature)) {
-      generationConfig.temperature = req.temperature;
-    }
-  }
   if (typeof req.maxOutputTokens === 'number' && Number.isFinite(req.maxOutputTokens)) {
     generationConfig.max_output_tokens = req.maxOutputTokens;
   }
-  // Gemini Helium / 4 / 3 models default to thinking_level="high", causing 10-30s latency on chat turns.
-  // Use "minimal" for fast/casual turns without tools, and "low" for normal CRM turns.
   if (isGeminiNextGenThinkingModel(req.model)) {
     generationConfig.thinking_level =
       req.fastMode && (!req.tools || req.tools.length === 0) ? 'minimal' : 'low';
@@ -1327,20 +1240,14 @@ async function runGeminiCompletion(
     }));
   }
 
-  const attemptAbort = createAttemptAbortController(timeoutMs, req.signal);
   try {
-    const interaction: any = await withHardTimeoutRace(
-      ai.interactions.create(
-        interactionPayload as any,
-        {
-          timeout_ms: timeoutMs,
-          retries: { strategy: 'none' },
-          fetch_options: { signal: attemptAbort.signal },
-        } as any
-      ),
-      timeoutMs,
-      req.model,
-      req.signal
+    // No timeout_ms / abort timer: response & processing time remain completely open.
+    const interaction: any = await ai.interactions.create(
+      interactionPayload as any,
+      {
+        retries: { strategy: 'none' },
+        ...(req.signal ? { fetch_options: { signal: req.signal } } : {}),
+      } as any
     );
 
     const toolCalls: ChatToolCall[] = [];
@@ -1403,15 +1310,7 @@ async function runGeminiCompletion(
       model: req.model,
     };
   } catch (err: any) {
-    if (attemptAbort.didTimeout()) {
-      throw createAIError(
-        `Google Gemini request timed out after ${timeoutMs}ms (model: ${req.model}).`,
-        'timeout',
-        408,
-        true
-      );
-    }
-    const norm = classifyGeminiError(err, timeoutMs, req.model);
+    const norm = classifyGeminiError(err, undefined, req.model);
     // If a non-Helium model is rejected as unsupported by the Interactions endpoint (400/404),
     // retry the exact same model on ai.models.generateContent without switching models.
     const errLower = String(norm.message || '').toLowerCase();
@@ -1423,12 +1322,9 @@ async function runGeminiCompletion(
         errLower.includes('not found') ||
         errLower.includes('invalid argument'));
     if (canTryGenerateContentProtocol) {
-      attemptAbort.dispose();
-      return await runGeminiGenerateContentCompletion(ai, req, timeoutMs, started);
+      return await runGeminiGenerateContentCompletion(ai, req, started);
     }
     throw norm;
-  } finally {
-    attemptAbort.dispose();
   }
 }
 
@@ -1481,13 +1377,6 @@ async function runAnthropicCompletion(
         : 4096,
     messages,
   };
-  if (supportsCustomSamplingParameters(req.model)) {
-    if (typeof req.temperature === 'number' && Number.isFinite(req.temperature)) {
-      body.temperature = req.temperature;
-    }
-    if (typeof req.topP === 'number') body.top_p = req.topP;
-    if (typeof req.topK === 'number') body.top_k = req.topK;
-  }
   if (system) body.system = system;
   if (req.tools && req.tools.length > 0) {
     body.tools = req.tools.map((t) => ({
@@ -1504,7 +1393,7 @@ async function runAnthropicCompletion(
       method: 'POST',
       body: JSON.stringify(body),
     },
-    req.timeoutMs || 45_000,
+    req.timeoutMs && req.timeoutMs > 0 ? req.timeoutMs : undefined,
     req.signal
   );
 
@@ -1594,12 +1483,6 @@ async function runOpenAICompatibleCompletion(
   if (typeof req.maxOutputTokens === 'number' && Number.isFinite(req.maxOutputTokens)) {
     body.max_tokens = req.maxOutputTokens;
   }
-  if (supportsCustomSamplingParameters(req.model)) {
-    if (typeof req.temperature === 'number' && Number.isFinite(req.temperature)) {
-      body.temperature = req.temperature;
-    }
-    if (typeof req.topP === 'number') body.top_p = req.topP;
-  }
   if (req.tools && req.tools.length > 0) {
     body.tools = req.tools.map((t) => ({
       type: 'function',
@@ -1619,7 +1502,7 @@ async function runOpenAICompatibleCompletion(
       headers,
       body: JSON.stringify(body),
     },
-    req.timeoutMs || 45_000,
+    req.timeoutMs && req.timeoutMs > 0 ? req.timeoutMs : undefined,
     req.signal
   );
 
@@ -1675,41 +1558,9 @@ async function runOpenAICompatibleCompletion(
   };
 }
 
-/**
- * Builds a progressive escalating timeout schedule (fastest -> slower -> slower -> slowest)
- * for up to 4 attempts.
- */
-export function resolveProgressiveAttemptTimeouts(req: ChatCompletionRequest): number[] {
-  const maxAttempts = Math.max(1, Math.min(4, req.maxAttempts ?? 4));
-  if (Array.isArray(req.attemptTimeoutsMs) && req.attemptTimeoutsMs.length > 0) {
-    const sanitized = req.attemptTimeoutsMs
-      .slice(0, maxAttempts)
-      .map((t) => Math.max(1_500, Math.min(90_000, Math.round(Number(t)))));
-    if (sanitized.length > 0 && sanitized.every((t) => Number.isFinite(t))) {
-      return sanitized;
-    }
-  }
-  if (typeof req.timeoutMs === 'number' && Number.isFinite(req.timeoutMs) && req.timeoutMs > 0) {
-    const cap = Math.max(2_000, Math.min(90_000, Math.round(req.timeoutMs)));
-    if (maxAttempts === 1) return [cap];
-    const ratios = [0.22, 0.40, 0.65, 1.0].slice(0, maxAttempts);
-    const schedule = ratios.map((r, idx) => {
-      if (idx === ratios.length - 1) return cap;
-      return Math.max(2_500, Math.min(cap, Math.round(cap * r)));
-    });
-    // Guarantee strictly non-decreasing (faster -> slower -> slower -> slowest)
-    for (let i = 1; i < schedule.length; i++) {
-      if (schedule[i] < schedule[i - 1]) schedule[i] = schedule[i - 1];
-    }
-    return schedule;
-  }
-  return Array.from(DEFAULT_PROGRESSIVE_ATTEMPT_TIMEOUTS_MS.slice(0, maxAttempts));
-}
-
 function computeProgressiveBackoffMs(attemptIndex: number, norm?: NormalizedAIError): number {
-  // Progressive backoff delays between attempts: faster -> slower -> slower
   const isRateLimit = norm?.category === 'rate_limit';
-  const baseSteps = isRateLimit ? [1_500, 3_500, 7_000] : [400, 1_200, 2_500];
+  const baseSteps = isRateLimit ? [1_500, 3_500, 7_000] : [500, 1_500, 3_000];
   const base = baseSteps[Math.min(attemptIndex, baseSteps.length - 1)];
   const hinted = norm?.retryAfterMs && norm.retryAfterMs > 0 ? Math.max(base, norm.retryAfterMs) : base;
   const jitter = Math.round(Math.random() * (isRateLimit ? 400 : 200));
@@ -1717,9 +1568,9 @@ function computeProgressiveBackoffMs(attemptIndex: number, norm?: NormalizedAIEr
 }
 
 /**
- * Unified provider execution with progressive escalating timeout retries (up to 4 attempts:
- * fastest -> slower -> slower -> slowest), per-key rate-limit pacing, and fail-fast on non-retryable errors.
- * Never silently falls back to a different model/provider.
+ * Unified provider execution with open-ended response time (NO forced client-side timeout)
+ * and bounded progressive retry (up to 4 attempts) strictly for transient 429/5xx/network errors.
+ * Never overrides temperature and never silently falls back to a different model/provider.
  */
 export async function executeChatCompletion(
   creds: ProviderCredentials,
@@ -1742,13 +1593,10 @@ export async function executeChatCompletion(
         ? runAnthropicCompletion
         : runOpenAICompatibleCompletion;
 
-  const attemptTimeouts = resolveProgressiveAttemptTimeouts(req);
-  const maxAttempts = attemptTimeouts.length;
+  const maxAttempts = Math.max(1, Math.min(4, req.maxAttempts ?? DEFAULT_MAX_RETRY_ATTEMPTS));
   let lastErr: unknown;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    const attemptTimeoutMs = attemptTimeouts[attempt - 1];
-
     // Honor short per-key cooldown if a recent 429 was observed on this API key
     const cooldownUntil = PROVIDER_RATE_LIMIT_UNTIL.get(keyFp) || 0;
     const waitCooldownMs = cooldownUntil - Date.now();
@@ -1760,7 +1608,8 @@ export async function executeChatCompletion(
     try {
       const response = await runner(cleanCreds, {
         ...req,
-        timeoutMs: attemptTimeoutMs,
+        // Keep processing time completely open (do not impose artificial client-side timeouts).
+        timeoutMs: undefined,
       });
       return {
         ...response,
@@ -1776,14 +1625,6 @@ export async function executeChatCompletion(
       }
 
       if (!norm?.retryable || attempt >= maxAttempts || req.signal?.aborted) {
-        if (norm?.category === 'timeout') {
-          throw createAIError(
-            `Provider request timed out after ${attempt} progressive attempt(s) [${attemptTimeouts.join('ms -> ')}ms] (model: ${req.model}).`,
-            'timeout',
-            408,
-            false
-          );
-        }
         throw err;
       }
 

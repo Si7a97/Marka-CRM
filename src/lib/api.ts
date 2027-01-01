@@ -789,7 +789,12 @@ export const api = {
       intent: string;
       nextStep: string;
     }>('/ai/summarize', tenantId, { method: 'POST', body: JSON.stringify({ conversationId }) }),
-  testAgent: (tenantId: string, agentId: string, message: string) =>
+  testAgent: (
+    tenantId: string,
+    agentId: string,
+    message: string,
+    history?: Array<{ role: 'user' | 'assistant'; content: string }>
+  ) =>
     request<{
       reply: string;
       intent: string;
@@ -800,7 +805,10 @@ export const api = {
       latencyMs?: number;
       model?: string;
       providerName?: string;
-    }>(`/ai/agents/${agentId}/test`, tenantId, { method: 'POST', body: JSON.stringify({ message }) }),
+    }>(`/ai/agents/${agentId}/test`, tenantId, {
+      method: 'POST',
+      body: JSON.stringify({ message, history }),
+    }),
 
   // Rebuilt GHL-style AI Engine (v2)
   getAIv2Providers: (tenantId: string) =>

@@ -9305,18 +9305,44 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
 
   app.post('/api/v1/ai/agents/:id/test', requireAuth, requirePermission('ai:manage'), async (req, res) => {
     try {
+      // Leave test request & response open so slow models are never cut off mid-reply.
+      req.setTimeout?.(0);
+      res.setTimeout?.(0);
       const auth = req.auth!;
       const tenantId = auth.tenantId;
       const store = storeGetter();
       const agent = store.aiAgents.find((a) => a.id === req.params.id && a.tenantId === tenantId);
       if (!agent) return res.status(404).json({ error: 'AI Agent not found.' });
-      const { message } = req.body as { message?: string };
+      const { message, history } = req.body as {
+        message?: string;
+        history?: Array<{ role?: string; content?: string }>;
+      };
       if (!message?.trim()) return res.status(400).json({ error: 'Test message is required.' });
+
+      const nowIso = new Date().toISOString();
+      const sandboxHistory: Message[] | undefined = Array.isArray(history)
+        ? history
+            .filter((item) => item && typeof item.content === 'string' && item.content.trim())
+            .slice(-30)
+            .map((item, idx) => ({
+              id: `sandbox_hist_${idx}`,
+              tenantId,
+              conversationId: 'sandbox',
+              externalMessageId: `sandbox_hist_${idx}`,
+              senderType: item.role === 'assistant' ? 'ai' : 'contact',
+              senderName: item.role === 'assistant' ? agent.name : 'Test User',
+              messageType: 'text',
+              content: item.content!.trim(),
+              status: 'read',
+              createdAt: nowIso,
+            }))
+        : undefined;
 
       const run = await runConversationAIPipeline({
         store,
         tenantId,
         agent,
+        messages: sandboxHistory,
         userMessageOverride: message.trim(),
         dispatchReply: false,
         userPermissions: auth.permissions,
