@@ -26,6 +26,17 @@ import {
 } from './omnichannelActions.ts';
 import { buildCalendarWorkflowActions } from './calendarActions.ts';
 import { buildBusinessWorkflowActions } from './businessActions.ts';
+import { resolveTenantGoogleAccessToken } from '../calendar/googleWorkspaceService.ts';
+import { getDriveFileMetadata, isValidDriveFileId, listDriveItems } from '../storage/googleDriveService.ts';
+import { addTeamNotification } from '../team/teamStore.ts';
+import {
+  findContentItemById,
+  findSocialAccountById,
+  invokeSocialContentExecutor,
+  saveContentItem,
+} from '../social/socialStore.ts';
+import { publishRealtimeEvent } from '../realtime.ts';
+import type { SocialContentItemRecord, WorkflowCapabilityEntry, WorkflowCapabilityStatus } from '../../src/types.ts';
 
 export { enrichWorkflowActionsForTenant, listWorkflowConnectedAccounts };
 
@@ -45,6 +56,7 @@ export interface WorkflowActionExecContext {
   onAddToWorkflow?: (targetWorkflowId: string, contactId?: string, vars?: Record<string, unknown>) => Promise<Record<string, unknown>>;
   onRemoveFromWorkflow?: (targetWorkflowId?: string, contactId?: string) => Record<string, unknown>;
   onTriggerAIResponse?: (conversationId: string, promptOverride?: string) => Promise<WorkflowActionResult>;
+  onEmitDomainEvent?: (eventName: string, payload: Record<string, unknown>, idempotencyKey?: string) => void;
   httpFetchOverride?: typeof fetch;
 }
 
@@ -343,101 +355,180 @@ reg({
   },
 });
 
+function dedupeTagList(tags: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of tags) {
+    const t = String(raw || '').trim();
+    if (!t) continue;
+    const key = t.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(t);
+  }
+  return out;
+}
+
+function emitTagDiffEvents(ctx: WorkflowActionExecContext, contact: Contact, previousTags: string[], nextTags: string[]): void {
+  if (!ctx.onEmitDomainEvent) return;
+  const prevLower = new Set(previousTags.map((t) => t.toLowerCase()));
+  const nextLower = new Set(nextTags.map((t) => t.toLowerCase()));
+  const added = nextTags.filter((t) => !prevLower.has(t.toLowerCase()));
+  const removed = previousTags.filter((t) => !nextLower.has(t.toLowerCase()));
+  if (added.length === 0 && removed.length === 0) return;
+
+  const basePayload = {
+    contactId: contact.id,
+    contactName: contact.name,
+    previousTags,
+    tags: nextTags,
+  };
+  ctx.onEmitDomainEvent('tag.changed', { ...basePayload, addedTags: added, removedTags: removed }, `${ctx.executionId}:tagchg:${contact.id}:${nextTags.join(',')}`);
+  for (const tag of added) {
+    ctx.onEmitDomainEvent('tag.added', { ...basePayload, tag, addedTag: tag }, `${ctx.executionId}:tagadd:${contact.id}:${tag}`);
+    ctx.onEmitDomainEvent('tag.specific_added', { ...basePayload, tag, addedTag: tag }, `${ctx.executionId}:tagspadd:${contact.id}:${tag}`);
+  }
+  for (const tag of removed) {
+    ctx.onEmitDomainEvent('tag.removed', { ...basePayload, tag, removedTag: tag }, `${ctx.executionId}:tagrem:${contact.id}:${tag}`);
+    ctx.onEmitDomainEvent('tag.specific_removed', { ...basePayload, tag, removedTag: tag }, `${ctx.executionId}:tagsprem:${contact.id}:${tag}`);
+  }
+}
+
 reg({
   id: 'contact.add_tag',
   displayName: 'Add Contact Tag',
-  category: 'Contacts',
-  description: 'Add a tag to the contact.',
+  category: 'Tags',
+  description: 'Add a tag to the contact (deduplicated, emits domain event only on real change).',
   inputFields: [
     { key: 'tag', label: 'Tag Name', type: 'string', required: true, dynamicSource: 'tags', supportsVariables: true },
     { key: 'contactId', label: 'Contact ID (optional)', type: 'string', supportsVariables: true },
   ],
-  outputSchema: [{ key: 'tags', label: 'Updated Tags', type: 'array' }],
+  outputSchema: [
+    { key: 'tags', label: 'Updated Tags', type: 'array' },
+    { key: 'changed', label: 'Changed', type: 'boolean' },
+  ],
   requiredPermissions: ['contacts:write'],
   execute: (p, ctx) => {
     const c = findContact(ctx, p.contactId);
     const tag = String(p.tag || '').trim();
     if (!c) return { ok: false, error: 'Contact not found.' };
     if (!tag) return { ok: false, error: 'Tag is required.' };
-    if (ctx.testMode) return { ok: true, simulated: true, output: { tags: Array.from(new Set([...c.tags, tag])) } };
-    if (!c.tags.includes(tag)) c.tags.push(tag);
-    c.lastActivityAt = new Date().toISOString();
-    ctx.saveStore();
-    return { ok: true, output: { tags: c.tags } };
+    const prev = [...(c.tags || [])];
+    const next = dedupeTagList([...prev, tag]);
+    const changed = next.length !== prev.length;
+    if (ctx.testMode) return { ok: true, simulated: true, output: { tags: next, changed } };
+    if (changed) {
+      c.tags = next;
+      c.lastActivityAt = new Date().toISOString();
+      ctx.saveStore();
+      emitTagDiffEvents(ctx, c, prev, next);
+    }
+    return { ok: true, output: { tags: c.tags, changed } };
   },
 });
 
 reg({
   id: 'contact.remove_tag',
   displayName: 'Remove Contact Tag',
-  category: 'Contacts',
-  description: 'Remove a tag from the contact.',
+  category: 'Tags',
+  description: 'Remove a tag from the contact (case-insensitive, emits domain event only on real change).',
   inputFields: [
     { key: 'tag', label: 'Tag Name', type: 'string', required: true, dynamicSource: 'tags', supportsVariables: true },
     { key: 'contactId', label: 'Contact ID (optional)', type: 'string', supportsVariables: true },
   ],
-  outputSchema: [{ key: 'tags', label: 'Updated Tags', type: 'array' }],
+  outputSchema: [
+    { key: 'tags', label: 'Updated Tags', type: 'array' },
+    { key: 'changed', label: 'Changed', type: 'boolean' },
+  ],
   requiredPermissions: ['contacts:write'],
   execute: (p, ctx) => {
     const c = findContact(ctx, p.contactId);
     const tag = String(p.tag || '').trim();
     if (!c) return { ok: false, error: 'Contact not found.' };
-    if (ctx.testMode) return { ok: true, simulated: true, output: { tags: c.tags.filter((t) => t !== tag) } };
-    c.tags = c.tags.filter((t) => t !== tag);
-    ctx.saveStore();
-    return { ok: true, output: { tags: c.tags } };
+    const prev = [...(c.tags || [])];
+    const needle = tag.toLowerCase();
+    const next = prev.filter((t) => t.toLowerCase() !== needle);
+    const changed = next.length !== prev.length;
+    if (ctx.testMode) return { ok: true, simulated: true, output: { tags: next, changed } };
+    if (changed) {
+      c.tags = next;
+      c.lastActivityAt = new Date().toISOString();
+      ctx.saveStore();
+      emitTagDiffEvents(ctx, c, prev, next);
+    }
+    return { ok: true, output: { tags: c.tags, changed } };
   },
 });
 
 reg({
   id: 'contact.add_multiple_tags',
   displayName: 'Add Multiple Tags',
-  category: 'Contacts',
-  description: 'Add a comma-separated list or array of tags to the contact.',
+  category: 'Tags',
+  description: 'Add a comma-separated list or array of tags to the contact (deduplicated).',
   inputFields: [
     { key: 'tags', label: 'Tags (comma-separated)', type: 'string', required: true, supportsVariables: true },
     { key: 'contactId', label: 'Contact ID (optional)', type: 'string', supportsVariables: true },
   ],
-  outputSchema: [{ key: 'tags', label: 'Updated Tags', type: 'array' }],
+  outputSchema: [
+    { key: 'tags', label: 'Updated Tags', type: 'array' },
+    { key: 'addedCount', label: 'Added Count', type: 'number' },
+  ],
   requiredPermissions: ['contacts:write'],
   execute: (p, ctx) => {
     const c = findContact(ctx, p.contactId);
     if (!c) return { ok: false, error: 'Contact not found.' };
+    const prev = [...(c.tags || [])];
     const tags = parseTagList(p.tags);
-    if (ctx.testMode) return { ok: true, simulated: true, output: { tags: Array.from(new Set([...c.tags, ...tags])) } };
-    c.tags = Array.from(new Set([...c.tags, ...tags]));
-    ctx.saveStore();
-    return { ok: true, output: { tags: c.tags } };
+    const next = dedupeTagList([...prev, ...tags]);
+    const addedCount = Math.max(0, next.length - prev.length);
+    if (ctx.testMode) return { ok: true, simulated: true, output: { tags: next, addedCount } };
+    if (addedCount > 0) {
+      c.tags = next;
+      c.lastActivityAt = new Date().toISOString();
+      ctx.saveStore();
+      emitTagDiffEvents(ctx, c, prev, next);
+    }
+    return { ok: true, output: { tags: c.tags, addedCount } };
   },
 });
 
 reg({
   id: 'contact.remove_multiple_tags',
   displayName: 'Remove Multiple Tags',
-  category: 'Contacts',
+  category: 'Tags',
   description: 'Remove multiple tags from the contact.',
   inputFields: [
     { key: 'tags', label: 'Tags (comma-separated)', type: 'string', required: true, supportsVariables: true },
     { key: 'contactId', label: 'Contact ID (optional)', type: 'string', supportsVariables: true },
   ],
-  outputSchema: [{ key: 'tags', label: 'Updated Tags', type: 'array' }],
+  outputSchema: [
+    { key: 'tags', label: 'Updated Tags', type: 'array' },
+    { key: 'removedCount', label: 'Removed Count', type: 'number' },
+  ],
   requiredPermissions: ['contacts:write'],
   execute: (p, ctx) => {
     const c = findContact(ctx, p.contactId);
     if (!c) return { ok: false, error: 'Contact not found.' };
-    const removeSet = new Set(parseTagList(p.tags));
-    if (ctx.testMode) return { ok: true, simulated: true, output: { tags: c.tags.filter((t) => !removeSet.has(t)) } };
-    c.tags = c.tags.filter((t) => !removeSet.has(t));
-    ctx.saveStore();
-    return { ok: true, output: { tags: c.tags } };
+    const prev = [...(c.tags || [])];
+    const removeSet = new Set(parseTagList(p.tags).map((t) => t.toLowerCase()));
+    const next = prev.filter((t) => !removeSet.has(t.toLowerCase()));
+    const removedCount = Math.max(0, prev.length - next.length);
+    if (ctx.testMode) return { ok: true, simulated: true, output: { tags: next, removedCount } };
+    if (removedCount > 0) {
+      c.tags = next;
+      c.lastActivityAt = new Date().toISOString();
+      ctx.saveStore();
+      emitTagDiffEvents(ctx, c, prev, next);
+    }
+    return { ok: true, output: { tags: c.tags, removedCount } };
   },
 });
 
 reg({
   id: 'contact.replace_tags',
   displayName: 'Replace Contact Tags',
-  category: 'Contacts',
-  description: 'Replace all tags on the contact with a new set.',
+  category: 'Tags',
+  description: 'Replace all tags on the contact with a new deduplicated set (supports dynamic mapping).',
   inputFields: [
     { key: 'tags', label: 'New Tags (comma-separated)', type: 'string', required: true, supportsVariables: true },
     { key: 'contactId', label: 'Contact ID (optional)', type: 'string', supportsVariables: true },
@@ -447,11 +538,86 @@ reg({
   execute: (p, ctx) => {
     const c = findContact(ctx, p.contactId);
     if (!c) return { ok: false, error: 'Contact not found.' };
-    const tags = parseTagList(p.tags);
-    if (ctx.testMode) return { ok: true, simulated: true, output: { tags } };
-    c.tags = tags;
-    ctx.saveStore();
+    const prev = [...(c.tags || [])];
+    const next = dedupeTagList(parseTagList(p.tags));
+    if (ctx.testMode) return { ok: true, simulated: true, output: { tags: next } };
+    const changed = JSON.stringify(prev.map((t) => t.toLowerCase()).sort()) !== JSON.stringify(next.map((t) => t.toLowerCase()).sort());
+    c.tags = next;
+    if (changed) {
+      c.lastActivityAt = new Date().toISOString();
+      ctx.saveStore();
+      emitTagDiffEvents(ctx, c, prev, next);
+    }
     return { ok: true, output: { tags: c.tags } };
+  },
+});
+
+reg({
+  id: 'contact.remove_all_tags',
+  displayName: 'Remove All Contact Tags',
+  category: 'Tags',
+  description: 'Clear all tags currently assigned to the contact.',
+  inputFields: [
+    { key: 'contactId', label: 'Contact ID (optional)', type: 'string', supportsVariables: true },
+  ],
+  outputSchema: [
+    { key: 'tags', label: 'Updated Tags', type: 'array' },
+    { key: 'removedCount', label: 'Removed Count', type: 'number' },
+  ],
+  requiredPermissions: ['contacts:write'],
+  execute: (p, ctx) => {
+    const c = findContact(ctx, p.contactId);
+    if (!c) return { ok: false, error: 'Contact not found.' };
+    const prev = [...(c.tags || [])];
+    if (ctx.testMode) return { ok: true, simulated: true, output: { tags: [], removedCount: prev.length } };
+    if (prev.length > 0) {
+      c.tags = [];
+      c.lastActivityAt = new Date().toISOString();
+      ctx.saveStore();
+      emitTagDiffEvents(ctx, c, prev, []);
+    }
+    return { ok: true, output: { tags: [], removedCount: prev.length } };
+  },
+});
+
+reg({
+  id: 'tag.create',
+  displayName: 'Create Workspace Tag',
+  category: 'Tags',
+  description: 'Create a reusable workspace tag definition if it does not already exist (tenant-isolated).',
+  inputFields: [
+    { key: 'name', label: 'Tag Name', type: 'string', required: true, supportsVariables: true },
+    { key: 'color', label: 'Color (hex)', type: 'string', defaultValue: '#2563eb' },
+  ],
+  outputSchema: [
+    { key: 'tagId', label: 'Tag ID', type: 'string' },
+    { key: 'name', label: 'Tag Name', type: 'string' },
+    { key: 'created', label: 'Newly Created', type: 'boolean' },
+  ],
+  requiredPermissions: ['contacts:write'],
+  execute: (p, ctx) => {
+    const name = String(p.name || '').trim();
+    if (!name) return { ok: false, error: 'Tag name is required.' };
+    const color = /^#[0-9a-fA-F]{3,8}$/.test(String(p.color || '').trim()) ? String(p.color).trim() : '#2563eb';
+    const existing = ctx.store.tags.find((t) => t.tenantId === ctx.tenantId && t.name.toLowerCase() === name.toLowerCase());
+    if (existing) {
+      return { ok: true, simulated: ctx.testMode, output: { tagId: existing.id, name: existing.name, created: false } };
+    }
+    if (ctx.testMode) {
+      return { ok: true, simulated: true, output: { tagId: 'tag_sim', name, created: true } };
+    }
+    const tag = {
+      id: `tag_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,
+      tenantId: ctx.tenantId,
+      name,
+      color,
+      category: 'Automation',
+      contactCount: 0,
+    };
+    ctx.store.tags.push(tag);
+    ctx.saveStore();
+    ctx.onEmitDomainEvent?.('tag.created', { tagId: tag.id, tagName: tag.name, color: tag.color }, `${ctx.executionId}:tagcreate:${tag.id}`);
+    return { ok: true, output: { tagId: tag.id, name: tag.name, created: true } };
   },
 });
 
@@ -1249,9 +1415,14 @@ reg({
     const pipeline =
       (p.pipelineId
         ? ctx.store.pipelines.find((x) => x.id === String(p.pipelineId) && x.tenantId === ctx.tenantId)
-        : undefined) || ctx.store.pipelines.find((x) => x.tenantId === ctx.tenantId);
+        : undefined) ||
+      ctx.store.pipelines.find((x) => x.tenantId === ctx.tenantId && x.status !== 'archived') ||
+      ctx.store.pipelines.find((x) => x.tenantId === ctx.tenantId);
     if (!pipeline) return { ok: false, error: 'No pipeline found in this tenant.' };
-    const stage = (p.stageId ? pipeline.stages.find((s) => s.id === String(p.stageId)) : undefined) || pipeline.stages[0];
+    const stage =
+      (p.stageId ? pipeline.stages.find((s) => s.id === String(p.stageId)) : undefined) ||
+      pipeline.stages.find((s) => s.status !== 'archived') ||
+      pipeline.stages[0];
     if (!stage) return { ok: false, error: 'Pipeline has no stages.' };
     const id = `opp_wf_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`;
     if (!ctx.testMode) {
@@ -1757,6 +1928,818 @@ reg({
   },
 });
 
+reg({
+  id: 'webhook.send',
+  displayName: 'Send Outgoing Webhook (HMAC)',
+  category: 'Webhook & HTTP',
+  description: 'Send an SSRF-protected JSON webhook POST with optional HMAC-SHA256 signature and response mapping.',
+  inputFields: [
+    { key: 'url', label: 'Webhook URL', type: 'url', required: true, supportsVariables: true },
+    { key: 'payload', label: 'JSON Payload', type: 'json', supportsVariables: true },
+    { key: 'secret', label: 'Signing Secret (optional)', type: 'string', secret: true },
+    { key: 'timeoutMs', label: 'Timeout (ms)', type: 'number', defaultValue: 10000 },
+  ],
+  outputSchema: [
+    { key: 'status', label: 'HTTP Status', type: 'number' },
+    { key: 'body', label: 'Response Body', type: 'object' },
+  ],
+  requiredPermissions: ['workflows:manage'],
+  errorHandling: 'error_branch',
+  execute: async (p, ctx) => {
+    const safeUrl = validateSafeProviderUrl(String(p.url || '').trim());
+    const bodyObj = p.payload ?? {
+      event: ctx.variables.eventName || 'workflow.webhook',
+      tenantId: ctx.tenantId,
+      workflowId: ctx.workflowId,
+      executionId: ctx.executionId,
+      contactId: ctx.contactId,
+      timestamp: new Date().toISOString(),
+    };
+    const bodyStr = typeof bodyObj === 'string' ? bodyObj : JSON.stringify(bodyObj);
+    if (ctx.testMode) {
+      return { ok: true, simulated: true, output: { status: 200, body: { simulated: true, url: safeUrl.toString() } } };
+    }
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (p.secret) {
+      const sig = crypto.createHmac('sha256', String(p.secret)).update(bodyStr).digest('hex');
+      headers['X-Marka-Signature-256'] = `sha256=${sig}`;
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), Math.min(30_000, Math.max(1000, Number(p.timeoutMs || 10_000))));
+    const fetchImpl = ctx.httpFetchOverride || fetch;
+    try {
+      const res = await fetchImpl(safeUrl.toString(), { method: 'POST', headers, body: bodyStr, signal: ctrl.signal });
+      const text = await res.text();
+      let parsed: unknown = text;
+      try { parsed = JSON.parse(text); } catch { /* text */ }
+      return { ok: res.ok, error: res.ok ? undefined : `HTTP ${res.status}`, output: { status: res.status, body: redactSensitiveData(parsed) } };
+    } finally {
+      clearTimeout(timer);
+    }
+  },
+});
+
+// =========================================================================
+// K2. GOOGLE DRIVE (REFERENCE-ONLY) & DRIVE-TO-SOCIAL AUTOMATION
+// =========================================================================
+
+reg({
+  id: 'drive.list_folder_files',
+  displayName: 'Google Drive: List Folder Files',
+  category: 'Google Drive',
+  description: 'List files inside a Google Drive folder (returns Drive file IDs & metadata only — no binary copy).',
+  inputFields: [
+    { key: 'folderId', label: 'Google Drive Folder ID', type: 'string', required: true, supportsVariables: true },
+    { key: 'mimePrefix', label: 'MIME Filter (e.g. image/, video/)', type: 'string' },
+    { key: 'limit', label: 'Max Files', type: 'number', defaultValue: 20 },
+  ],
+  outputSchema: [
+    { key: 'files', label: 'Drive Files', type: 'array' },
+    { key: 'count', label: 'File Count', type: 'number' },
+  ],
+  requiredPermissions: ['workflows:read'],
+  errorHandling: 'error_branch',
+  execute: async (p, ctx) => {
+    const folderId = String(p.folderId || '').trim();
+    if (!folderId || !isValidDriveFileId(folderId)) {
+      return { ok: false, error: 'A valid Google Drive folderId is required.' };
+    }
+    if (ctx.testMode) {
+      return {
+        ok: true,
+        simulated: true,
+        output: {
+          count: 1,
+          files: [{ id: 'sim_drive_file_1', name: 'sample.mp4', mimeType: 'video/mp4', parents: [folderId] }],
+        },
+      };
+    }
+    const tok = await resolveTenantGoogleAccessToken(ctx.tenantId, undefined, ctx.httpFetchOverride || fetch);
+    if (!tok.token) return { ok: false, error: tok.error || 'Google Drive is not connected for this workspace.' };
+    const items = await listDriveItems({
+      accessToken: tok.token,
+      parentId: folderId,
+      fetchImpl: ctx.httpFetchOverride || fetch,
+    });
+    const mimePrefix = String(p.mimePrefix || '').trim().toLowerCase();
+    const limit = Math.min(50, Math.max(1, Number(p.limit || 20)));
+    const filtered = items
+      .filter((it) => it.mimeType !== 'application/vnd.google-apps.folder')
+      .filter((it) => (!mimePrefix ? true : String(it.mimeType || '').toLowerCase().startsWith(mimePrefix)))
+      .slice(0, limit)
+      .map((it) => ({
+        id: it.id,
+        name: it.name,
+        mimeType: it.mimeType,
+        size: it.size,
+        parents: it.parents,
+        webViewLink: it.webViewLink,
+        modifiedTime: it.modifiedTime,
+      }));
+    return { ok: true, output: { files: filtered, count: filtered.length } };
+  },
+});
+
+reg({
+  id: 'drive.get_file_metadata',
+  displayName: 'Google Drive: Get File Metadata',
+  category: 'Google Drive',
+  description: 'Fetch metadata for a Google Drive file by ID (reference-only — never downloads or stores binary).',
+  inputFields: [
+    { key: 'driveFileId', label: 'Google Drive File ID', type: 'string', required: true, supportsVariables: true },
+  ],
+  outputSchema: [
+    { key: 'id', label: 'Drive File ID', type: 'string' },
+    { key: 'name', label: 'File Name', type: 'string' },
+    { key: 'mimeType', label: 'MIME Type', type: 'string' },
+    { key: 'webViewLink', label: 'Web View Link', type: 'string' },
+  ],
+  requiredPermissions: ['workflows:read'],
+  errorHandling: 'error_branch',
+  execute: async (p, ctx) => {
+    const driveFileId = String(p.driveFileId || '').trim();
+    if (!driveFileId || !isValidDriveFileId(driveFileId)) {
+      return { ok: false, error: 'A valid driveFileId is required.' };
+    }
+    if (ctx.testMode) {
+      return { ok: true, simulated: true, output: { id: driveFileId, name: 'sample.jpg', mimeType: 'image/jpeg' } };
+    }
+    const tok = await resolveTenantGoogleAccessToken(ctx.tenantId, undefined, ctx.httpFetchOverride || fetch);
+    if (!tok.token) return { ok: false, error: tok.error || 'Google Drive is not connected for this workspace.' };
+    const meta = await getDriveFileMetadata({
+      accessToken: tok.token,
+      driveFileId,
+      fetchImpl: ctx.httpFetchOverride || fetch,
+    });
+    return {
+      ok: true,
+      output: {
+        id: meta.id,
+        name: meta.name,
+        mimeType: meta.mimeType,
+        size: meta.size,
+        parents: meta.parents,
+        webViewLink: meta.webViewLink,
+        modifiedTime: meta.modifiedTime,
+      },
+    };
+  },
+});
+
+reg({
+  id: 'social.create_draft_from_drive',
+  displayName: 'Social: Create Draft from Google Drive File',
+  category: 'Google Drive',
+  description: 'Creates a Content Studio draft post referencing a Google Drive file ID directly (no server/DB binary copy).',
+  inputFields: [
+    { key: 'accountId', label: 'Social Account', type: 'string', required: true, dynamicSource: 'social_accounts' },
+    { key: 'driveFileId', label: 'Google Drive File ID', type: 'string', required: true, supportsVariables: true },
+    { key: 'fileName', label: 'File Name (optional)', type: 'string', supportsVariables: true },
+    { key: 'mimeType', label: 'MIME Type (optional)', type: 'string', supportsVariables: true },
+    { key: 'caption', label: 'Post Caption', type: 'text', required: true, supportsVariables: true },
+    { key: 'webViewLink', label: 'Drive Web View Link (optional)', type: 'string', supportsVariables: true },
+  ],
+  outputSchema: [
+    { key: 'contentId', label: 'Content Item ID', type: 'string' },
+    { key: 'status', label: 'Status', type: 'string' },
+    { key: 'driveFileId', label: 'Drive File ID', type: 'string' },
+  ],
+  requiredPermissions: ['workflows:manage'],
+  execute: (p, ctx) => {
+    const accountId = String(p.accountId || '').trim();
+    const driveFileId = String(p.driveFileId || '').trim();
+    const caption = String(p.caption || '').trim();
+    if (!accountId || !driveFileId || !caption) {
+      return { ok: false, error: 'accountId, driveFileId, and caption are required.' };
+    }
+    if (!isValidDriveFileId(driveFileId)) {
+      return { ok: false, error: 'Invalid Google Drive file ID.' };
+    }
+    const mimeType = String(p.mimeType || '').trim();
+    const isVideo = mimeType.startsWith('video/') || /\.(mp4|mov|webm|mkv)$/i.test(String(p.fileName || ''));
+    if (ctx.testMode) {
+      return { ok: true, simulated: true, output: { contentId: 'scnt_sim', status: 'draft', driveFileId } };
+    }
+    const account = findSocialAccountById(accountId);
+    if (!account || account.tenantId !== ctx.tenantId) {
+      return { ok: false, error: 'Connected social account not found in this workspace.' };
+    }
+    const now = new Date().toISOString();
+    const item: SocialContentItemRecord = {
+      id: `scnt_${crypto.randomBytes(6).toString('hex')}`,
+      tenantId: ctx.tenantId,
+      caption,
+      media: [
+        {
+          id: `smed_${crypto.randomBytes(4).toString('hex')}`,
+          type: isVideo ? 'video' : 'image',
+          source: 'google_drive',
+          url: '',
+          driveFileId,
+          driveConnectionScope: 'tenant',
+          driveWebViewLink: p.webViewLink ? String(p.webViewLink) : undefined,
+          mimeType: mimeType || (isVideo ? 'video/mp4' : 'image/jpeg'),
+          fileName: p.fileName ? String(p.fileName) : undefined,
+        },
+      ],
+      targets: [
+        {
+          accountId: account.id,
+          accountName: account.accountName,
+          platform: account.platform,
+          accountType: account.accountType,
+          status: 'pending',
+          attempts: 0,
+        },
+      ],
+      status: 'draft',
+      createdBy: 'Automation 2.0 (Drive)',
+      createdAt: now,
+      updatedAt: now,
+    };
+    saveContentItem(item);
+    publishRealtimeEvent({ tenantId: ctx.tenantId, type: 'resync', payload: { resource: 'social' } });
+    ctx.onEmitDomainEvent?.('social.post_drafted', { contentId: item.id, platform: account.platform, driveFileId }, `${ctx.executionId}:draft:${item.id}`);
+    return { ok: true, output: { contentId: item.id, status: 'draft', driveFileId } };
+  },
+});
+
+reg({
+  id: 'social.schedule_from_drive',
+  displayName: 'Social: Schedule Post from Google Drive',
+  category: 'Google Drive',
+  description: 'Schedules a Content Studio post referencing a Google Drive file ID for future publishing (uses existing Social scheduler).',
+  inputFields: [
+    { key: 'accountId', label: 'Social Account', type: 'string', required: true, dynamicSource: 'social_accounts' },
+    { key: 'driveFileId', label: 'Google Drive File ID', type: 'string', required: true, supportsVariables: true },
+    { key: 'caption', label: 'Post Caption', type: 'text', required: true, supportsVariables: true },
+    { key: 'scheduledFor', label: 'Schedule ISO Timestamp', type: 'date', required: true, supportsVariables: true },
+    { key: 'timezone', label: 'Timezone (IANA)', type: 'string', defaultValue: 'Africa/Cairo' },
+    { key: 'mimeType', label: 'MIME Type (optional)', type: 'string', supportsVariables: true },
+    { key: 'fileName', label: 'File Name (optional)', type: 'string', supportsVariables: true },
+  ],
+  outputSchema: [
+    { key: 'contentId', label: 'Content Item ID', type: 'string' },
+    { key: 'status', label: 'Status', type: 'string' },
+    { key: 'scheduledFor', label: 'Scheduled For', type: 'string' },
+  ],
+  requiredPermissions: ['workflows:manage'],
+  execute: (p, ctx) => {
+    const accountId = String(p.accountId || '').trim();
+    const driveFileId = String(p.driveFileId || '').trim();
+    const caption = String(p.caption || '').trim();
+    const scheduledFor = String(p.scheduledFor || '').trim();
+    if (!accountId || !driveFileId || !caption || !scheduledFor) {
+      return { ok: false, error: 'accountId, driveFileId, caption, and scheduledFor are required.' };
+    }
+    if (!isValidDriveFileId(driveFileId)) {
+      return { ok: false, error: 'Invalid Google Drive file ID.' };
+    }
+    const schedMs = Date.parse(scheduledFor);
+    if (!Number.isFinite(schedMs)) {
+      return { ok: false, error: 'scheduledFor must be a valid ISO-8601 date/time.' };
+    }
+    const mimeType = String(p.mimeType || '').trim();
+    const isVideo = mimeType.startsWith('video/') || /\.(mp4|mov|webm|mkv)$/i.test(String(p.fileName || ''));
+    if (ctx.testMode) {
+      return { ok: true, simulated: true, output: { contentId: 'scnt_sched_sim', status: 'scheduled', scheduledFor } };
+    }
+    const account = findSocialAccountById(accountId);
+    if (!account || account.tenantId !== ctx.tenantId) {
+      return { ok: false, error: 'Connected social account not found in this workspace.' };
+    }
+    const now = new Date().toISOString();
+    const item: SocialContentItemRecord = {
+      id: `scnt_${crypto.randomBytes(6).toString('hex')}`,
+      tenantId: ctx.tenantId,
+      caption,
+      media: [
+        {
+          id: `smed_${crypto.randomBytes(4).toString('hex')}`,
+          type: isVideo ? 'video' : 'image',
+          source: 'google_drive',
+          url: '',
+          driveFileId,
+          driveConnectionScope: 'tenant',
+          mimeType: mimeType || (isVideo ? 'video/mp4' : 'image/jpeg'),
+          fileName: p.fileName ? String(p.fileName) : undefined,
+        },
+      ],
+      targets: [
+        {
+          accountId: account.id,
+          accountName: account.accountName,
+          platform: account.platform,
+          accountType: account.accountType,
+          status: 'pending',
+          attempts: 0,
+        },
+      ],
+      status: 'scheduled',
+      scheduledFor: new Date(schedMs).toISOString(),
+      timezone: String(p.timezone || 'Africa/Cairo'),
+      createdBy: 'Automation 2.0 (Drive)',
+      createdAt: now,
+      updatedAt: now,
+    };
+    saveContentItem(item);
+    publishRealtimeEvent({ tenantId: ctx.tenantId, type: 'resync', payload: { resource: 'social' } });
+    ctx.onEmitDomainEvent?.('social.post_scheduled', { contentId: item.id, platform: account.platform, scheduledFor: item.scheduledFor, driveFileId }, `${ctx.executionId}:sched:${item.id}`);
+    return { ok: true, output: { contentId: item.id, status: 'scheduled', scheduledFor: item.scheduledFor } };
+  },
+});
+
+// Platform-aware Drive file validation limits (reference-only; no file download)
+const PLATFORM_FILE_LIMITS_MB: Record<string, { video: number; image: number; allowedImage: string[]; allowedVideo: string[] }> = {
+  facebook: { video: 1024, image: 10, allowedImage: ['image/jpeg', 'image/png', 'image/gif', 'image/webp'], allowedVideo: ['video/mp4', 'video/quicktime'] },
+  instagram: { video: 300, image: 8, allowedImage: ['image/jpeg', 'image/png'], allowedVideo: ['video/mp4', 'video/quicktime'] },
+  tiktok: { video: 512, image: 20, allowedImage: ['image/jpeg', 'image/webp'], allowedVideo: ['video/mp4', 'video/webm', 'video/quicktime'] },
+  youtube: { video: 2048, image: 2, allowedImage: ['image/jpeg', 'image/png'], allowedVideo: ['video/mp4', 'video/quicktime', 'video/webm'] },
+};
+
+reg({
+  id: 'drive.validate_file',
+  displayName: 'Validate Drive File for Social',
+  category: 'Google Drive',
+  description: 'Validates MIME type and file size against platform limits without downloading media.',
+  inputFields: [
+    { key: 'mimeType', label: 'MIME Type', type: 'string', required: true, supportsVariables: true },
+    { key: 'sizeBytes', label: 'File Size (bytes)', type: 'number', supportsVariables: true },
+    { key: 'platform', label: 'Target Platform', type: 'select', required: true, defaultValue: 'instagram', options: [
+      { value: 'facebook', label: 'Facebook' },
+      { value: 'instagram', label: 'Instagram' },
+      { value: 'tiktok', label: 'TikTok' },
+      { value: 'youtube', label: 'YouTube' },
+    ]},
+  ],
+  outputSchema: [
+    { key: 'valid', label: 'Valid', type: 'boolean' },
+    { key: 'mediaType', label: 'Media Type', type: 'string' },
+    { key: 'reason', label: 'Reason', type: 'string' },
+  ],
+  requiredPermissions: ['social:read'],
+  execute: (p) => {
+    const mime = String(p.mimeType || '').trim().toLowerCase();
+    const platform = String(p.platform || 'instagram').trim().toLowerCase();
+    const limits = PLATFORM_FILE_LIMITS_MB[platform] || PLATFORM_FILE_LIMITS_MB.instagram;
+    const sizeMb = Number(p.sizeBytes || 0) / (1024 * 1024);
+    const isVideo = mime.startsWith('video/');
+    const isImage = mime.startsWith('image/');
+    if (!isVideo && !isImage) {
+      return { ok: true, output: { valid: false, mediaType: 'unsupported', reason: `Unsupported MIME type "${mime}" for ${platform}.` } };
+    }
+    if (isVideo && !limits.allowedVideo.includes(mime)) {
+      return { ok: true, output: { valid: false, mediaType: 'video', reason: `Video format "${mime}" is not supported on ${platform}.` } };
+    }
+    if (isImage && !limits.allowedImage.includes(mime)) {
+      return { ok: true, output: { valid: false, mediaType: 'image', reason: `Image format "${mime}" is not supported on ${platform}.` } };
+    }
+    const maxMb = isVideo ? limits.video : limits.image;
+    if (sizeMb > 0 && sizeMb > maxMb) {
+      return { ok: true, output: { valid: false, mediaType: isVideo ? 'video' : 'image', reason: `File size (${sizeMb.toFixed(1)} MB) exceeds ${platform} limit (${maxMb} MB).` } };
+    }
+    return { ok: true, output: { valid: true, mediaType: isVideo ? 'video' : 'image', reason: 'Compatible' } };
+  },
+});
+
+reg({
+  id: 'social.generate_caption',
+  displayName: 'Generate AI Social Caption',
+  category: 'Social',
+  description: 'Uses the workspace configured AI provider to generate a caption and hashtags for a post.',
+  inputFields: [
+    { key: 'topic', label: 'Topic / File Name', type: 'string', required: true, supportsVariables: true },
+    { key: 'platform', label: 'Platform', type: 'string', supportsVariables: true, defaultValue: 'instagram' },
+    { key: 'language', label: 'Language (ar/en)', type: 'select', defaultValue: 'ar', options: [
+      { value: 'ar', label: 'Arabic' },
+      { value: 'en', label: 'English' },
+    ]},
+    { key: 'tone', label: 'Tone', type: 'string', defaultValue: 'engaging', supportsVariables: true },
+    { key: 'hashtagsCount', label: 'Hashtags Count', type: 'number', defaultValue: 5 },
+  ],
+  outputSchema: [
+    { key: 'caption', label: 'Generated Caption', type: 'string' },
+    { key: 'hashtags', label: 'Hashtags', type: 'string' },
+  ],
+  requiredPermissions: ['social:write'],
+  execute: async (p, ctx) => {
+    const topic = String(p.topic || '').trim();
+    if (!topic) return { ok: false, error: 'Topic / file name is required.' };
+    if (ctx.testMode) {
+      return { ok: true, simulated: true, output: { caption: `[SIMULATED] ${topic}`, hashtags: '#marka #demo' } };
+    }
+    const provider = getDefaultTenantProvider(ctx.tenantId);
+    if (!provider) {
+      return { ok: false, error: 'No AI provider is configured for this workspace. Configure one in Settings → AI first.' };
+    }
+    const resolved = resolveProviderCredentials(ctx.tenantId, provider.id);
+    if (!resolved) {
+      return { ok: false, error: 'AI provider credentials could not be resolved.' };
+    }
+    const model = String(resolved.provider.defaultModel || '');
+    if (!model) {
+      return { ok: false, error: 'No default model is configured on the AI provider.' };
+    }
+    const lang = String(p.language || 'ar') === 'en' ? 'English' : 'Arabic';
+    const count = Math.max(0, Math.min(15, Number(p.hashtagsCount ?? 5)));
+    const resp = await executeChatCompletion(resolved.credentials, {
+      model,
+      messages: [
+        { role: 'system', content: `You are a concise social media copywriter. Respond in ${lang} with a compelling post caption followed by ${count} relevant hashtags on the last line.` },
+        { role: 'user', content: `Platform: ${String(p.platform || 'social')}\nTone: ${String(p.tone || 'engaging')}\nTopic/Media: ${topic}` },
+      ],
+      timeoutMs: resolved.provider.timeoutMs,
+    });
+    const text = String(resp.text || '').trim();
+    const tags = (text.match(/#[\p{L}\p{N}_]+/gu) || []).join(' ');
+    return { ok: true, output: { caption: text, hashtags: tags } };
+  },
+});
+
+reg({
+  id: 'social.publish_from_drive',
+  displayName: 'Publish Immediately from Drive',
+  category: 'Google Drive',
+  description: 'Creates a Drive-reference post (no copy stored) and publishes immediately via the connected social adapter.',
+  inputFields: [
+    { key: 'accountId', label: 'Social Account', type: 'string', required: true, dynamicSource: 'social_accounts' },
+    { key: 'driveFileId', label: 'Google Drive File ID', type: 'string', required: true, supportsVariables: true },
+    { key: 'fileName', label: 'File Name', type: 'string', supportsVariables: true },
+    { key: 'mimeType', label: 'MIME Type', type: 'string', supportsVariables: true },
+    { key: 'caption', label: 'Post Caption', type: 'text', required: true, supportsVariables: true },
+  ],
+  outputSchema: [
+    { key: 'contentId', label: 'Content Item ID', type: 'string' },
+    { key: 'status', label: 'Status', type: 'string' },
+  ],
+  requiredPermissions: ['social:write'],
+  execute: async (p, ctx) => {
+    const accountId = String(p.accountId || '').trim();
+    const driveFileId = String(p.driveFileId || '').trim();
+    const caption = String(p.caption || '').trim();
+    if (!accountId || !driveFileId || !caption) return { ok: false, error: 'accountId, driveFileId, and caption are required.' };
+    if (!isValidDriveFileId(driveFileId)) return { ok: false, error: 'Invalid Google Drive file ID.' };
+    const account = findSocialAccountById(accountId);
+    if (!account || account.tenantId !== ctx.tenantId) return { ok: false, error: 'Social account not found in this workspace.' };
+    if (ctx.testMode) return { ok: true, simulated: true, output: { contentId: 'sim_pub', status: 'published' } };
+    const mime = String(p.mimeType || 'image/jpeg').toLowerCase();
+    const now = new Date().toISOString();
+    const item: SocialContentItemRecord = {
+      id: `sc_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      tenantId: ctx.tenantId,
+      caption,
+      media: [{
+        id: `m_${crypto.randomBytes(3).toString('hex')}`,
+        type: mime.startsWith('video/') ? 'video' : 'image',
+        url: String(p.webViewLink || `https://drive.google.com/file/d/${driveFileId}/view`),
+        mimeType: mime,
+        fileName: String(p.fileName || driveFileId),
+        driveFileId,
+        source: 'google_drive',
+      }],
+      targets: [{
+        accountId: account.id,
+        accountName: account.accountName,
+        platform: account.platform,
+        accountType: account.accountType,
+        status: 'pending',
+        attempts: 0,
+      }],
+      status: 'draft',
+      createdBy: 'Automation 2.0 (Drive)',
+      createdAt: now,
+      updatedAt: now,
+    };
+    saveContentItem(item);
+    const result = await invokeSocialContentExecutor(item.id, 'initial');
+    const finalStatus = result?.status || item.status;
+    if (finalStatus === 'failed') {
+      const errMsg = result?.targets.find((t) => t.error)?.error || 'Social publish failed.';
+      return { ok: false, error: errMsg, output: { contentId: item.id, status: finalStatus } };
+    }
+    return { ok: true, output: { contentId: item.id, status: finalStatus } };
+  },
+});
+
+reg({
+  id: 'social.submit_for_approval',
+  displayName: 'Submit Post for Approval',
+  category: 'Social',
+  description: 'Moves a draft content item into pending_approval and records the assigned approver.',
+  inputFields: [
+    { key: 'contentId', label: 'Content Item ID', type: 'string', required: true, supportsVariables: true },
+    { key: 'approverUserId', label: 'Approver User ID', type: 'string', dynamicSource: 'users' },
+  ],
+  outputSchema: [
+    { key: 'contentId', label: 'Content Item ID', type: 'string' },
+    { key: 'status', label: 'Status', type: 'string' },
+  ],
+  requiredPermissions: ['social:write'],
+  execute: (p, ctx) => {
+    const item = findContentItemById(String(p.contentId || '').trim());
+    if (!item || item.tenantId !== ctx.tenantId) return { ok: false, error: 'Content item not found in this workspace.' };
+    if (ctx.testMode) return { ok: true, simulated: true, output: { contentId: item.id, status: 'pending_approval' } };
+    const now = new Date().toISOString();
+    item.status = 'pending_approval';
+    item.approval = {
+      status: 'pending',
+      requestedBy: 'Automation 2.0',
+      requestedAt: now,
+      approverUserId: String(p.approverUserId || '').trim() || undefined,
+    };
+    item.updatedAt = now;
+    saveContentItem(item);
+    publishRealtimeEvent({ tenantId: ctx.tenantId, type: 'resync', payload: { resource: 'social' } });
+    return { ok: true, output: { contentId: item.id, status: 'pending_approval' } };
+  },
+});
+
+reg({
+  id: 'social.approve_post',
+  displayName: 'Approve Social Post',
+  category: 'Social',
+  description: 'Marks a content item as approved so it can be published.',
+  inputFields: [
+    { key: 'contentId', label: 'Content Item ID', type: 'string', required: true, supportsVariables: true },
+    { key: 'note', label: 'Approval Note', type: 'string', supportsVariables: true },
+  ],
+  outputSchema: [{ key: 'status', label: 'Status', type: 'string' }],
+  requiredPermissions: ['social:write'],
+  execute: (p, ctx) => {
+    const item = findContentItemById(String(p.contentId || '').trim());
+    if (!item || item.tenantId !== ctx.tenantId) return { ok: false, error: 'Content item not found in this workspace.' };
+    if (ctx.testMode) return { ok: true, simulated: true, output: { status: 'approved' } };
+    const now = new Date().toISOString();
+    item.status = item.scheduledFor ? 'scheduled' : 'approved';
+    item.approval = {
+      ...(item.approval || { status: 'approved' }),
+      status: 'approved',
+      reviewedBy: 'Automation 2.0',
+      reviewedAt: now,
+      note: String(p.note || '').trim() || undefined,
+    };
+    item.updatedAt = now;
+    saveContentItem(item);
+    publishRealtimeEvent({ tenantId: ctx.tenantId, type: 'resync', payload: { resource: 'social' } });
+    return { ok: true, output: { contentId: item.id, status: item.status } };
+  },
+});
+
+reg({
+  id: 'social.reject_post',
+  displayName: 'Reject Social Post',
+  category: 'Social',
+  description: 'Marks a content item as rejected with an optional reason.',
+  inputFields: [
+    { key: 'contentId', label: 'Content Item ID', type: 'string', required: true, supportsVariables: true },
+    { key: 'note', label: 'Rejection Reason', type: 'string', supportsVariables: true },
+  ],
+  outputSchema: [{ key: 'status', label: 'Status', type: 'string' }],
+  requiredPermissions: ['social:write'],
+  execute: (p, ctx) => {
+    const item = findContentItemById(String(p.contentId || '').trim());
+    if (!item || item.tenantId !== ctx.tenantId) return { ok: false, error: 'Content item not found in this workspace.' };
+    if (ctx.testMode) return { ok: true, simulated: true, output: { status: 'rejected' } };
+    const now = new Date().toISOString();
+    item.status = 'rejected';
+    item.approval = {
+      ...(item.approval || { status: 'rejected' }),
+      status: 'rejected',
+      reviewedBy: 'Automation 2.0',
+      reviewedAt: now,
+      note: String(p.note || '').trim() || undefined,
+    };
+    item.updatedAt = now;
+    saveContentItem(item);
+    publishRealtimeEvent({ tenantId: ctx.tenantId, type: 'resync', payload: { resource: 'social' } });
+    return { ok: true, output: { contentId: item.id, status: 'rejected' } };
+  },
+});
+
+reg({
+  id: 'social.notify_approver',
+  displayName: 'Notify Post Approver',
+  category: 'Social',
+  description: 'Sends an in-app approval notification to the assigned approver or workspace admins.',
+  inputFields: [
+    { key: 'contentId', label: 'Content Item ID', type: 'string', required: true, supportsVariables: true },
+    { key: 'approverUserId', label: 'Approver User ID', type: 'string', dynamicSource: 'users' },
+    { key: 'message', label: 'Message', type: 'text', supportsVariables: true },
+  ],
+  outputSchema: [{ key: 'notifiedCount', label: 'Notified Count', type: 'number' }],
+  requiredPermissions: ['social:write'],
+  execute: (p, ctx) => {
+    const contentId = String(p.contentId || '').trim();
+    const msg = String(p.message || `Social post ${contentId} is waiting for your approval.`).trim();
+    if (ctx.testMode) return { ok: true, simulated: true, output: { notifiedCount: 1 } };
+    const explicitUser = String(p.approverUserId || '').trim();
+    const recipients = explicitUser
+      ? ctx.store.users.filter((u) => u.id === explicitUser && u.tenantId === ctx.tenantId)
+      : ctx.store.users.filter((u) => u.tenantId === ctx.tenantId && ['owner', 'admin', 'manager'].includes(u.role));
+    const now = new Date().toISOString();
+    for (const u of recipients) {
+      addTeamNotification({
+        id: `ntf_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+        tenantId: ctx.tenantId,
+        userId: u.id,
+        type: 'automation_alert',
+        title: 'Post Approval Required',
+        message: msg,
+        entityType: 'social_content',
+        entityId: contentId,
+        createdAt: now,
+      });
+    }
+    return { ok: true, output: { notifiedCount: recipients.length } };
+  },
+});
+
+reg({
+  id: 'social.publish_approved_post',
+  displayName: 'Publish Approved Post',
+  category: 'Social',
+  description: 'Publishes a content item ONLY if its approval status is approved.',
+  inputFields: [
+    { key: 'contentId', label: 'Content Item ID', type: 'string', required: true, supportsVariables: true },
+  ],
+  outputSchema: [{ key: 'status', label: 'Status', type: 'string' }],
+  requiredPermissions: ['social:write'],
+  execute: async (p, ctx) => {
+    const item = findContentItemById(String(p.contentId || '').trim());
+    if (!item || item.tenantId !== ctx.tenantId) return { ok: false, error: 'Content item not found in this workspace.' };
+    if (item.approval?.status !== 'approved' && item.status !== 'approved') {
+      return { ok: false, error: 'Post cannot be published until it is approved.' };
+    }
+    if (ctx.testMode) return { ok: true, simulated: true, output: { status: 'published' } };
+    const res = await invokeSocialContentExecutor(item.id, 'initial');
+    const st = res?.status || item.status;
+    if (st === 'failed') return { ok: false, error: res?.targets.find((t) => t.error)?.error || 'Publish failed.' };
+    return { ok: true, output: { contentId: item.id, status: st } };
+  },
+});
+
+reg({
+  id: 'social.retry_publish',
+  displayName: 'Retry Failed Social Publish',
+  category: 'Social',
+  description: 'Retries only failed targets of a content item (already-published targets are never duplicated).',
+  inputFields: [
+    { key: 'contentId', label: 'Content Item ID', type: 'string', required: true, supportsVariables: true },
+  ],
+  outputSchema: [{ key: 'status', label: 'Status', type: 'string' }],
+  requiredPermissions: ['social:write'],
+  execute: async (p, ctx) => {
+    const item = findContentItemById(String(p.contentId || '').trim());
+    if (!item || item.tenantId !== ctx.tenantId) return { ok: false, error: 'Content item not found in this workspace.' };
+    if (ctx.testMode) return { ok: true, simulated: true, output: { status: 'published' } };
+    const res = await invokeSocialContentExecutor(item.id, 'retry_failed');
+    const st = res?.status || item.status;
+    if (st === 'failed') return { ok: false, error: res?.targets.find((t) => t.error)?.error || 'Retry failed.' };
+    return { ok: true, output: { contentId: item.id, status: st } };
+  },
+});
+
+reg({
+  id: 'social.notify_team',
+  displayName: 'Notify Team About Social Post',
+  category: 'Social',
+  description: 'Notifies workspace admins/managers after a post is published or fails.',
+  inputFields: [
+    { key: 'contentId', label: 'Content Item ID', type: 'string', required: true, supportsVariables: true },
+    { key: 'title', label: 'Title', type: 'string', defaultValue: 'Social Post Update', supportsVariables: true },
+    { key: 'message', label: 'Message', type: 'text', required: true, supportsVariables: true },
+  ],
+  outputSchema: [{ key: 'notifiedCount', label: 'Notified Count', type: 'number' }],
+  requiredPermissions: ['social:read'],
+  execute: (p, ctx) => {
+    const contentId = String(p.contentId || '').trim();
+    if (ctx.testMode) return { ok: true, simulated: true, output: { notifiedCount: 1 } };
+    const recipients = ctx.store.users.filter((u) => u.tenantId === ctx.tenantId && ['owner', 'admin', 'manager'].includes(u.role));
+    const now = new Date().toISOString();
+    for (const u of recipients) {
+      addTeamNotification({
+        id: `ntf_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+        tenantId: ctx.tenantId,
+        userId: u.id,
+        type: 'automation_alert',
+        title: String(p.title || 'Social Post Update'),
+        message: String(p.message || `Update for post ${contentId}`),
+        entityType: 'social_content',
+        entityId: contentId,
+        createdAt: now,
+      });
+    }
+    return { ok: true, output: { notifiedCount: recipients.length } };
+  },
+});
+
+// =========================================================================
+// K3. NOTIFICATIONS & SYSTEM ACTIONS
+// =========================================================================
+
+reg({
+  id: 'notification.create_internal',
+  displayName: 'Create Internal Notification',
+  category: 'Notifications',
+  description: 'Creates an in-app notification for a team member or workspace admins.',
+  inputFields: [
+    { key: 'title', label: 'Title', type: 'string', required: true, supportsVariables: true },
+    { key: 'message', label: 'Message', type: 'text', required: true, supportsVariables: true },
+    { key: 'userId', label: 'Recipient User ID (optional — defaults to admins)', type: 'string', dynamicSource: 'users' },
+    { key: 'priority', label: 'Priority', type: 'select', defaultValue: 'normal', options: [
+      { value: 'low', label: 'Low' },
+      { value: 'normal', label: 'Normal' },
+      { value: 'high', label: 'High' },
+    ]},
+  ],
+  outputSchema: [{ key: 'notifiedCount', label: 'Notified Users', type: 'number' }],
+  requiredPermissions: ['workflows:manage'],
+  execute: (p, ctx) => {
+    const title = String(p.title || '').trim();
+    const message = String(p.message || '').trim();
+    if (!title || !message) return { ok: false, error: 'title and message are required.' };
+    const recipients = p.userId
+      ? ctx.store.users.filter((u) => u.id === String(p.userId) && u.tenantId === ctx.tenantId)
+      : ctx.store.users.filter((u) => u.tenantId === ctx.tenantId && ['owner', 'admin', 'manager'].includes(String(u.role)));
+    if (ctx.testMode) return { ok: true, simulated: true, output: { notifiedCount: recipients.length || 1 } };
+    const now = new Date().toISOString();
+    for (const u of recipients) {
+      addTeamNotification({
+        id: `ntf_${crypto.randomBytes(5).toString('hex')}`,
+        tenantId: ctx.tenantId,
+        userId: u.id,
+        type: 'automation_alert',
+        title,
+        message,
+        entityType: 'workflow',
+        entityId: ctx.workflowId,
+        createdAt: now,
+      });
+    }
+    publishRealtimeEvent({ tenantId: ctx.tenantId, type: 'resync', payload: { resource: 'notifications' } });
+    return { ok: true, output: { notifiedCount: recipients.length } };
+  },
+});
+
+reg({
+  id: 'system.log',
+  displayName: 'System: Write Audit Log Entry',
+  category: 'System',
+  description: 'Writes a structured audit log entry inside the workspace execution/audit trail.',
+  inputFields: [
+    { key: 'message', label: 'Log Message', type: 'text', required: true, supportsVariables: true },
+    { key: 'level', label: 'Level', type: 'select', defaultValue: 'info', options: [
+      { value: 'info', label: 'Info' },
+      { value: 'warn', label: 'Warning' },
+      { value: 'error', label: 'Error' },
+    ]},
+  ],
+  outputSchema: [{ key: 'logged', label: 'Logged', type: 'boolean' }],
+  requiredPermissions: ['workflows:read'],
+  execute: (p, ctx) => {
+    const msg = String(p.message || '').trim().slice(0, 500);
+    if (!msg) return { ok: false, error: 'Log message is required.' };
+    if (!ctx.testMode) {
+      ctx.auditLogger(ctx.tenantId, 'Automation', `[${String(p.level || 'info').toUpperCase()}] ${msg}`, 'workflow', ctx.workflowId);
+    }
+    return { ok: true, simulated: ctx.testMode, output: { logged: true, message: msg, level: String(p.level || 'info') } };
+  },
+});
+
+reg({
+  id: 'system.stop',
+  displayName: 'System: Stop Workflow',
+  category: 'System',
+  description: 'Cleanly terminates the current workflow run with an optional outcome label.',
+  inputFields: [
+    { key: 'reason', label: 'Stop Reason / Outcome', type: 'string', supportsVariables: true },
+  ],
+  outputSchema: [
+    { key: 'stopped', label: 'Stopped', type: 'boolean' },
+    { key: 'reason', label: 'Reason', type: 'string' },
+  ],
+  requiredPermissions: ['workflows:read'],
+  execute: (p) => {
+    return { ok: true, output: { stopped: true, reason: String(p.reason || 'stopped_by_action') } };
+  },
+});
+
+reg({
+  id: 'system.return_output',
+  displayName: 'System: Return Output Variables',
+  category: 'System',
+  description: 'Exposes output variables back to a calling parent workflow or API caller.',
+  inputFields: [
+    { key: 'outputs', label: 'Output Object (JSON)', type: 'json', supportsVariables: true },
+  ],
+  outputSchema: [{ key: 'outputs', label: 'Returned Outputs', type: 'object' }],
+  requiredPermissions: ['workflows:read'],
+  execute: (p) => {
+    const outputs = p.outputs && typeof p.outputs === 'object' && !Array.isArray(p.outputs) ? p.outputs : { value: p.outputs ?? null };
+    return { ok: true, output: { outputs } };
+  },
+});
+
 // =========================================================================
 // L. GHL INTEGRATION (HONESTLY GATED)
 // =========================================================================
@@ -1897,4 +2880,119 @@ export async function executeWorkflowAction(
     }
   }
   return { ok: false, error: lastError || 'Action execution failed.' };
+}
+
+/**
+ * Automation Discoverability Registry: reports every action, event, and logic node
+ * with an honest executable status so the UI never presents fake/unimplemented actions as live.
+ */
+export function buildCapabilityCatalog(params: {
+  store: AppStoreData;
+  tenantId: string;
+  permissions: string[];
+  events?: Array<{
+    eventId: string;
+    displayName: string;
+    category: string;
+    description: string;
+    available: boolean;
+    availabilityStatus?: WorkflowActionAvailability;
+    unavailableReason?: string;
+    requiredPermissions?: string[];
+    accountPlatform?: string;
+  }>;
+}): WorkflowCapabilityEntry[] {
+  const entries: WorkflowCapabilityEntry[] = [];
+  const enrichedActions = enrichWorkflowActionsForTenant(listWorkflowActions(), params.tenantId, params.store);
+
+  for (const act of enrichedActions) {
+    let status: WorkflowCapabilityStatus = 'supported';
+    let reason: string | undefined = act.unavailableReason;
+    if (act.availability === 'unsupported') {
+      status = 'unsupported_by_provider';
+    } else if (act.availability === 'temporarily_unavailable') {
+      status = 'temporarily_unavailable';
+    } else if (act.availability === 'disconnected' || act.availability === 'configurable_not_connected') {
+      status = 'requires_integration';
+    } else if (act.availability === 'requires_approval') {
+      status = 'requires_integration';
+    } else if (!hasPerms(params.permissions, act.requiredPermissions)) {
+      status = 'requires_permission';
+      reason = `Missing permissions: ${act.requiredPermissions.join(', ')}`;
+    }
+    entries.push({
+      id: act.id,
+      kind: 'action',
+      displayName: act.displayName,
+      category: act.category,
+      description: act.description,
+      status,
+      reason,
+      requiredPermissions: act.requiredPermissions,
+      requiredIntegration: act.accountPlatform || (act.category === 'Google Drive' ? 'google_drive' : undefined),
+      executable: status === 'supported',
+    });
+  }
+
+  for (const ev of params.events || []) {
+    let status: WorkflowCapabilityStatus = 'supported';
+    let reason = ev.unavailableReason;
+    if (!ev.available || ev.availabilityStatus === 'unsupported') {
+      status = 'unsupported_by_provider';
+    } else if (ev.availabilityStatus === 'temporarily_unavailable') {
+      status = 'temporarily_unavailable';
+    } else if (ev.availabilityStatus === 'disconnected' || ev.availabilityStatus === 'configurable_not_connected') {
+      status = 'requires_integration';
+    } else if (ev.requiredPermissions && !hasPerms(params.permissions, ev.requiredPermissions)) {
+      status = 'requires_permission';
+      reason = `Missing permissions: ${ev.requiredPermissions.join(', ')}`;
+    }
+    entries.push({
+      id: ev.eventId,
+      kind: 'event',
+      displayName: ev.displayName,
+      category: ev.category,
+      description: ev.description,
+      status,
+      reason,
+      requiredPermissions: ev.requiredPermissions,
+      requiredIntegration: ev.accountPlatform || (ev.category === 'Google Drive' ? 'google_drive' : undefined),
+      executable: status === 'supported',
+    });
+  }
+
+  const logicNodes: Array<[string, string, string]> = [
+    ['if_else', 'IF / ELSE Condition', 'Nested AND/OR/NOT rule groups with true/false branches.'],
+    ['switch', 'Switch / Multi-Branch', 'Route execution across named cases plus a default branch.'],
+    ['branch', 'Multi-Route Branch', 'Evaluate ordered condition routes into distinct handles.'],
+    ['wait', 'Wait (Duration / Date / Event)', 'Durable restart-safe wait with optional timeout branch.'],
+    ['for_each', 'For Each Loop', 'Safely iterate a bounded array (max 50 items) with loop_body/loop_done.'],
+    ['loop', 'Counter Loop', 'Repeat a bounded number of iterations with maxIterations safety cap.'],
+    ['parallel', 'Parallel Branches', 'Run independent branch handles concurrently and merge outputs.'],
+    ['join', 'Parallel Join', 'Converge parallel execution branches before continuing.'],
+    ['transform', 'Transform & Variables', 'Safe text, math, date, and variable assignment operations.'],
+    ['goal', 'Goal Node', 'Exit or mark milestone when a contact meets a target condition.'],
+    ['jump_to_goal', 'Jump to Goal', 'Jump directly to a named goal node inside the same workflow.'],
+    ['sub_workflow', 'Call Sub-Workflow', 'Execute another workflow with input/output mapping and recursion guard.'],
+    ['return_output', 'Return Output', 'Return structured variables to a parent workflow or caller.'],
+    ['rate_limit', 'Rate Limiter', 'Sliding-window per-tenant execution rate guard.'],
+    ['retry', 'Retry Policy', 'Attach retry count & backoff settings to downstream steps.'],
+    ['error_handler', 'Error Handler / Fallback', 'Route downstream failures to a fallback branch safely.'],
+    ['business_hours', 'Business Hours Gate', 'Route open vs closed hours using workspace timezone.'],
+    ['split_traffic', 'A/B Split Test', 'Split traffic across weighted percentage paths.'],
+    ['stop_on_reply', 'Stop on Customer Reply', 'Cancel remaining steps if the contact replies.'],
+    ['exit', 'Exit / End', 'Terminate the current execution branch cleanly.'],
+  ];
+  for (const [id, displayName, description] of logicNodes) {
+    entries.push({
+      id,
+      kind: 'logic',
+      displayName,
+      category: 'Flow Control',
+      description,
+      status: 'supported',
+      executable: true,
+    });
+  }
+  return entries;
 }

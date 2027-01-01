@@ -37,13 +37,21 @@ export const TRIGGER_LIBRARY_CATEGORIES: TriggerLibraryCategory[] = [
   'Messages',
   'Conversations',
   'Contacts',
+  'Tags',
   'WhatsApp',
   'Groups',
   'Sales & Opportunities',
   'Appointments',
   'Tasks',
   'Orders & Payments',
+  'Storage',
+  'Google Drive',
   'Google Workspace',
+  'Forms',
+  'AI',
+  'Notifications',
+  'Integrations',
+  'System',
   'GoHighLevel',
   'Meta',
   'TikTok',
@@ -2022,6 +2030,965 @@ const BUILT_IN_EVENTS: RegisteredEventDefinition[] = [
     requiredPermissions: ['workflows:read'],
     examplePayload: { taskId: 'tsk_1', fromStatus: 'open', toStatus: 'in_progress' },
   }),
+  // ==================== AUTOMATION 2.0 UNIVERSAL DOMAIN EVENTS ====================
+  // Contacts
+  makeEvent({
+    eventId: 'contact.deleted',
+    category: 'Contacts',
+    platform: 'crm',
+    displayName: 'Contact Deleted',
+    description: 'Fires when a contact record is removed from the workspace.',
+    payloadFields: CONTACT_FIELDS,
+    supportedChannels: ['crm'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'crm',
+    requiredPermissions: ['contacts:read'],
+    examplePayload: { contactId: 'ct_109', contactName: 'Omar Khaled' },
+  }),
+  makeEvent({
+    eventId: 'contact.assigned',
+    category: 'Contacts',
+    platform: 'crm',
+    displayName: 'Contact Assigned',
+    description: 'Fires when a contact owner is assigned or changed.',
+    payloadFields: [
+      ...CONTACT_FIELDS,
+      { path: 'previousAssignedUserId', label: 'Previous Owner ID', type: 'string', group: 'contact' },
+      { path: 'assignedUserId', label: 'New Owner ID', type: 'string', group: 'contact' },
+    ],
+    supportedChannels: ['crm'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'crm',
+    requiredPermissions: ['contacts:read'],
+    examplePayload: { contactId: 'ct_109', assignedUserId: 'u_sales_2', previousAssignedUserId: 'u_sales_1' },
+  }),
+  // Tags
+  makeEvent({
+    eventId: 'tag.added',
+    category: 'Tags',
+    platform: 'crm',
+    displayName: 'Tag Added to Contact',
+    description: 'Fires whenever any tag is genuinely added to a contact (deduplicated).',
+    payloadFields: [
+      ...CONTACT_FIELDS,
+      { path: 'tag', label: 'Added Tag', type: 'string', group: 'contact', example: 'VIP' },
+      { path: 'previousTags', label: 'Previous Tags', type: 'array', group: 'contact' },
+      { path: 'tags', label: 'Current Tags', type: 'array', group: 'contact' },
+    ],
+    supportedChannels: ['crm'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'crm',
+    requiredPermissions: ['contacts:read'],
+    examplePayload: { contactId: 'ct_109', tag: 'VIP', addedTag: 'VIP', tags: ['Lead', 'VIP'] },
+  }),
+  makeEvent({
+    eventId: 'tag.removed',
+    category: 'Tags',
+    platform: 'crm',
+    displayName: 'Tag Removed from Contact',
+    description: 'Fires whenever any tag is genuinely removed from a contact.',
+    payloadFields: [
+      ...CONTACT_FIELDS,
+      { path: 'tag', label: 'Removed Tag', type: 'string', group: 'contact', example: 'Cold' },
+      { path: 'removedTag', label: 'Removed Tag Name', type: 'string', group: 'contact', example: 'Cold' },
+      { path: 'previousTags', label: 'Previous Tags', type: 'array', group: 'contact' },
+      { path: 'tags', label: 'Current Tags', type: 'array', group: 'contact' },
+    ],
+    supportedChannels: ['crm'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'crm',
+    requiredPermissions: ['contacts:read'],
+    examplePayload: { contactId: 'ct_109', tag: 'Cold', removedTag: 'Cold', tags: ['Lead'] },
+  }),
+  makeEvent({
+    eventId: 'tag.changed',
+    category: 'Tags',
+    platform: 'crm',
+    displayName: 'Any Tag Changed on Contact',
+    description: 'Fires when a contact tag set changes (addition, removal, or replacement).',
+    payloadFields: [
+      ...CONTACT_FIELDS,
+      { path: 'addedTags', label: 'Added Tags', type: 'array', group: 'contact' },
+      { path: 'removedTags', label: 'Removed Tags', type: 'array', group: 'contact' },
+      { path: 'previousTags', label: 'Previous Tags', type: 'array', group: 'contact' },
+      { path: 'tags', label: 'Current Tags', type: 'array', group: 'contact' },
+    ],
+    supportedChannels: ['crm'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'crm',
+    requiredPermissions: ['contacts:read'],
+    examplePayload: { contactId: 'ct_109', addedTags: ['VIP'], removedTags: ['Cold'], tags: ['Lead', 'VIP'] },
+  }),
+  makeEvent({
+    eventId: 'tag.specific_added',
+    category: 'Tags',
+    platform: 'crm',
+    displayName: 'Specific Tag Added',
+    description: 'Fires when the configured specific tag is added to a contact.',
+    payloadFields: [
+      ...CONTACT_FIELDS,
+      { path: 'tag', label: 'Tag Name', type: 'string', group: 'contact', example: 'Hot Lead' },
+    ],
+    supportedChannels: ['crm'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'crm',
+    requiredPermissions: ['contacts:read'],
+    examplePayload: { contactId: 'ct_109', tag: 'Hot Lead', tags: ['Hot Lead'] },
+  }),
+  makeEvent({
+    eventId: 'tag.specific_removed',
+    category: 'Tags',
+    platform: 'crm',
+    displayName: 'Specific Tag Removed',
+    description: 'Fires when the configured specific tag is removed from a contact.',
+    payloadFields: [
+      ...CONTACT_FIELDS,
+      { path: 'tag', label: 'Tag Name', type: 'string', group: 'contact', example: 'Hot Lead' },
+    ],
+    supportedChannels: ['crm'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'crm',
+    requiredPermissions: ['contacts:read'],
+    examplePayload: { contactId: 'ct_109', tag: 'Hot Lead', tags: [] },
+  }),
+  makeEvent({
+    eventId: 'tag.created',
+    category: 'Tags',
+    platform: 'crm',
+    displayName: 'Workspace Tag Created',
+    description: 'Fires when a new workspace tag is created.',
+    payloadFields: [
+      { path: 'tagId', label: 'Tag ID', type: 'string', group: 'standard' },
+      { path: 'tagName', label: 'Tag Name', type: 'string', group: 'standard' },
+      { path: 'color', label: 'Color', type: 'string', group: 'standard' },
+    ],
+    supportedChannels: ['crm'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'crm',
+    requiredPermissions: ['contacts:read'],
+    examplePayload: { tagId: 'tag_1', tagName: 'Enterprise', color: '#2563eb' },
+  }),
+  makeEvent({
+    eventId: 'tag.deleted',
+    category: 'Tags',
+    platform: 'crm',
+    displayName: 'Workspace Tag Deleted',
+    description: 'Fires when a workspace tag is deleted.',
+    payloadFields: [
+      { path: 'tagId', label: 'Tag ID', type: 'string', group: 'standard' },
+      { path: 'tagName', label: 'Tag Name', type: 'string', group: 'standard' },
+    ],
+    supportedChannels: ['crm'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'crm',
+    requiredPermissions: ['contacts:read'],
+    examplePayload: { tagId: 'tag_1', tagName: 'Enterprise' },
+  }),
+  // Custom fields
+  makeEvent({
+    eventId: 'custom_field.changed',
+    category: 'Contacts',
+    platform: 'crm',
+    displayName: 'Custom Field Changed',
+    description: 'Fires when a contact custom field changes value.',
+    payloadFields: [
+      ...CONTACT_FIELDS,
+      { path: 'fieldKey', label: 'Field Key', type: 'string', group: 'custom' },
+      { path: 'previousValue', label: 'Previous Value', type: 'string', group: 'custom' },
+      { path: 'newValue', label: 'New Value', type: 'string', group: 'custom' },
+    ],
+    supportedChannels: ['crm'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'crm',
+    requiredPermissions: ['contacts:read'],
+    examplePayload: { contactId: 'ct_109', fieldKey: 'budget', previousValue: '1000', newValue: '5000' },
+  }),
+  makeEvent({
+    eventId: 'custom_field.populated',
+    category: 'Contacts',
+    platform: 'crm',
+    displayName: 'Custom Field Populated',
+    description: 'Fires when a previously empty custom field receives a value.',
+    payloadFields: [
+      ...CONTACT_FIELDS,
+      { path: 'fieldKey', label: 'Field Key', type: 'string', group: 'custom' },
+      { path: 'newValue', label: 'New Value', type: 'string', group: 'custom' },
+    ],
+    supportedChannels: ['crm'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'crm',
+    requiredPermissions: ['contacts:read'],
+    examplePayload: { contactId: 'ct_109', fieldKey: 'city', newValue: 'Cairo' },
+  }),
+  makeEvent({
+    eventId: 'custom_field.cleared',
+    category: 'Contacts',
+    platform: 'crm',
+    displayName: 'Custom Field Cleared',
+    description: 'Fires when a populated custom field is cleared.',
+    payloadFields: [
+      ...CONTACT_FIELDS,
+      { path: 'fieldKey', label: 'Field Key', type: 'string', group: 'custom' },
+      { path: 'previousValue', label: 'Previous Value', type: 'string', group: 'custom' },
+    ],
+    supportedChannels: ['crm'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'crm',
+    requiredPermissions: ['contacts:read'],
+    examplePayload: { contactId: 'ct_109', fieldKey: 'city', previousValue: 'Cairo' },
+  }),
+  // Conversations
+  makeEvent({
+    eventId: 'conversation.message_received',
+    category: 'Conversations',
+    platform: 'crm',
+    displayName: 'Conversation Message Received',
+    description: 'Unified trigger fired when a conversation receives an incoming customer message.',
+    payloadFields: MESSAGE_CONTEXT_FIELDS,
+    supportedChannels: ['crm', 'whatsapp_private', 'whatsapp_group', 'facebook_messenger', 'instagram', 'tiktok'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'crm',
+    requiredPermissions: ['conversations:read'],
+    examplePayload: { conversationId: 'conv_501', messageText: 'Hi', direction: 'incoming' },
+  }),
+  makeEvent({
+    eventId: 'conversation.message_sent',
+    category: 'Conversations',
+    platform: 'crm',
+    displayName: 'Conversation Message Sent',
+    description: 'Unified trigger fired when an outgoing message is sent in a conversation.',
+    payloadFields: MESSAGE_CONTEXT_FIELDS,
+    supportedChannels: ['crm', 'whatsapp_private', 'whatsapp_group', 'facebook_messenger', 'instagram', 'tiktok'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'crm',
+    requiredPermissions: ['conversations:read'],
+    examplePayload: { conversationId: 'conv_501', messageText: 'Hello!', direction: 'outgoing' },
+  }),
+  makeEvent({
+    eventId: 'conversation.replied',
+    category: 'Conversations',
+    platform: 'crm',
+    displayName: 'Conversation Replied',
+    description: 'Fires when a customer or agent replies to an active conversation thread.',
+    payloadFields: MESSAGE_CONTEXT_FIELDS,
+    supportedChannels: ['crm', 'whatsapp_private', 'whatsapp_group', 'facebook_messenger', 'instagram'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'crm',
+    requiredPermissions: ['conversations:read'],
+    examplePayload: { conversationId: 'conv_501', messageText: 'Thanks, confirmed', senderType: 'customer' },
+  }),
+  // WhatsApp
+  makeEvent({
+    eventId: 'whatsapp.outgoing_message',
+    category: 'WhatsApp',
+    platform: 'whatsapp_private',
+    accountPlatform: 'whatsapp',
+    displayName: 'WhatsApp Outgoing Message',
+    description: 'Fires when a WhatsApp outgoing message is dispatched.',
+    payloadFields: MESSAGE_CONTEXT_FIELDS,
+    supportedChannels: ['whatsapp_private', 'whatsapp_group'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'whatsapp',
+    requiredPermissions: ['conversations:read'],
+    examplePayload: { channel: 'whatsapp_private', direction: 'outgoing', messageText: 'Order confirmed' },
+  }),
+  makeEvent({
+    eventId: 'whatsapp.group_message',
+    category: 'WhatsApp Groups',
+    platform: 'whatsapp_group',
+    accountPlatform: 'whatsapp',
+    displayName: 'WhatsApp Group Message',
+    description: 'Fires when a message arrives in a connected WhatsApp group.',
+    payloadFields: MESSAGE_CONTEXT_FIELDS,
+    supportedChannels: ['whatsapp_group'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'whatsapp',
+    requiredPermissions: ['conversations:read'],
+    examplePayload: { channel: 'whatsapp_group', groupId: '12036304@g.us', messageText: 'Update please' },
+  }),
+  makeEvent({
+    eventId: 'whatsapp.connection_state_changed',
+    category: 'WhatsApp',
+    platform: 'whatsapp_private',
+    accountPlatform: 'whatsapp',
+    displayName: 'WhatsApp Connection State Changed',
+    description: 'Fires whenever a WhatsApp session changes state (connected, disconnected, qr_pending).',
+    payloadFields: [
+      { path: 'sessionId', label: 'Session ID', type: 'string', group: 'integration' },
+      { path: 'previousState', label: 'Previous State', type: 'string', group: 'integration' },
+      { path: 'state', label: 'Current State', type: 'string', group: 'integration' },
+    ],
+    supportedChannels: ['whatsapp'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'whatsapp',
+    requiredPermissions: ['workflows:read'],
+    examplePayload: { sessionId: 'wa_main', previousState: 'connected', state: 'disconnected' },
+  }),
+  // Sales
+  makeEvent({
+    eventId: 'sales.lead_created',
+    category: 'Sales & Opportunities',
+    platform: 'crm',
+    displayName: 'Sales: Lead Created',
+    description: 'Fires when a new sales lead is captured in CRM.',
+    payloadFields: CONTACT_FIELDS,
+    supportedChannels: ['crm'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'crm',
+    requiredPermissions: ['opportunities:read'],
+    examplePayload: { contactId: 'ct_200', contactName: 'Nadia Ali', source: 'Instagram DM' },
+  }),
+  makeEvent({
+    eventId: 'sales.deal_created',
+    category: 'Sales & Opportunities',
+    platform: 'crm',
+    displayName: 'Sales: Deal Created',
+    description: 'Fires when a new deal/opportunity enters a pipeline.',
+    payloadFields: OPPORTUNITY_FIELDS,
+    supportedChannels: ['crm'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'crm',
+    requiredPermissions: ['opportunities:read'],
+    examplePayload: { opportunityId: 'opp_90', title: 'Retainer Package', value: 12000 },
+  }),
+  makeEvent({
+    eventId: 'sales.stage_changed',
+    category: 'Sales & Opportunities',
+    platform: 'crm',
+    displayName: 'Sales: Deal Stage Changed',
+    description: 'Fires when a deal moves to another pipeline stage.',
+    payloadFields: OPPORTUNITY_FIELDS,
+    supportedChannels: ['crm'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'crm',
+    requiredPermissions: ['opportunities:read'],
+    examplePayload: { opportunityId: 'opp_90', fromStage: 'Qualified', toStage: 'Proposal' },
+  }),
+  makeEvent({
+    eventId: 'sales.owner_changed',
+    category: 'Sales & Opportunities',
+    platform: 'crm',
+    displayName: 'Sales: Deal Owner Changed',
+    description: 'Fires when deal ownership is reassigned.',
+    payloadFields: [
+      ...OPPORTUNITY_FIELDS,
+      { path: 'previousOwnerId', label: 'Previous Owner ID', type: 'string', group: 'standard' },
+      { path: 'ownerId', label: 'New Owner ID', type: 'string', group: 'standard' },
+    ],
+    supportedChannels: ['crm'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'crm',
+    requiredPermissions: ['opportunities:read'],
+    examplePayload: { opportunityId: 'opp_90', previousOwnerId: 'u_1', ownerId: 'u_2' },
+  }),
+  // Quotes / Invoices / Payments
+  makeEvent({
+    eventId: 'quote.sent',
+    category: 'Orders & Payments',
+    platform: 'crm',
+    displayName: 'Quote Sent',
+    description: 'Fires when a quote is sent to a customer.',
+    payloadFields: [
+      { path: 'quoteId', label: 'Quote ID', type: 'string', group: 'standard' },
+      { path: 'contactId', label: 'Contact ID', type: 'string', group: 'contact' },
+      { path: 'amount', label: 'Amount', type: 'number', group: 'standard' },
+    ],
+    supportedChannels: ['crm'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'crm',
+    requiredPermissions: ['workflows:read'],
+    examplePayload: { quoteId: 'qt_1', contactId: 'ct_109', amount: 4500 },
+  }),
+  makeEvent({
+    eventId: 'quote.rejected',
+    category: 'Orders & Payments',
+    platform: 'crm',
+    displayName: 'Quote Rejected',
+    description: 'Fires when a customer rejects a quote.',
+    payloadFields: [
+      { path: 'quoteId', label: 'Quote ID', type: 'string', group: 'standard' },
+      { path: 'contactId', label: 'Contact ID', type: 'string', group: 'contact' },
+      { path: 'reason', label: 'Rejection Reason', type: 'string', group: 'standard' },
+    ],
+    supportedChannels: ['crm'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'crm',
+    requiredPermissions: ['workflows:read'],
+    examplePayload: { quoteId: 'qt_1', contactId: 'ct_109', reason: 'budget' },
+  }),
+  makeEvent({
+    eventId: 'invoice.sent',
+    category: 'Orders & Payments',
+    platform: 'crm',
+    displayName: 'Invoice Sent',
+    description: 'Fires when an invoice is issued and sent.',
+    payloadFields: [
+      { path: 'invoiceId', label: 'Invoice ID', type: 'string', group: 'standard' },
+      { path: 'contactId', label: 'Contact ID', type: 'string', group: 'contact' },
+      { path: 'amount', label: 'Amount', type: 'number', group: 'standard' },
+    ],
+    supportedChannels: ['crm'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'crm',
+    requiredPermissions: ['workflows:read'],
+    examplePayload: { invoiceId: 'inv_1', contactId: 'ct_109', amount: 2500 },
+  }),
+  makeEvent({
+    eventId: 'invoice.paid',
+    category: 'Orders & Payments',
+    platform: 'crm',
+    displayName: 'Invoice Paid',
+    description: 'Fires when an invoice is paid in full.',
+    payloadFields: [
+      { path: 'invoiceId', label: 'Invoice ID', type: 'string', group: 'standard' },
+      { path: 'contactId', label: 'Contact ID', type: 'string', group: 'contact' },
+      { path: 'amount', label: 'Amount', type: 'number', group: 'standard' },
+    ],
+    supportedChannels: ['crm'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'crm',
+    requiredPermissions: ['workflows:read'],
+    examplePayload: { invoiceId: 'inv_1', contactId: 'ct_109', amount: 2500 },
+  }),
+  makeEvent({
+    eventId: 'payment.refunded',
+    category: 'Orders & Payments',
+    platform: 'crm',
+    displayName: 'Payment Refunded',
+    description: 'Fires when a payment is refunded.',
+    payloadFields: [
+      { path: 'paymentId', label: 'Payment ID', type: 'string', group: 'standard' },
+      { path: 'contactId', label: 'Contact ID', type: 'string', group: 'contact' },
+      { path: 'amount', label: 'Refund Amount', type: 'number', group: 'standard' },
+      { path: 'currency', label: 'Currency', type: 'string', group: 'standard' },
+    ],
+    supportedChannels: ['crm'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'crm',
+    requiredPermissions: ['workflows:read'],
+    examplePayload: { paymentId: 'pay_1', amount: 500, currency: 'EGP' },
+  }),
+  // Team Tasks
+  makeEvent({
+    eventId: 'task.updated',
+    category: 'Tasks',
+    platform: 'crm',
+    displayName: 'Task Updated',
+    description: 'Fires when a task title, due date, priority, or assignee changes.',
+    payloadFields: [
+      { path: 'taskId', label: 'Task ID', type: 'string', group: 'standard' },
+      { path: 'title', label: 'Title', type: 'string', group: 'standard' },
+      { path: 'status', label: 'Status', type: 'string', group: 'standard' },
+    ],
+    supportedChannels: ['crm'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'crm',
+    requiredPermissions: ['workflows:read'],
+    examplePayload: { taskId: 'tsk_1', title: 'Follow up quote', status: 'in_progress' },
+  }),
+  // Social
+  makeEvent({
+    eventId: 'social.post_drafted',
+    category: 'Meta',
+    platform: 'crm',
+    displayName: 'Social: Post Drafted',
+    description: 'Fires when a new social media post draft is created in Content Studio.',
+    payloadFields: [
+      { path: 'contentId', label: 'Content Item ID', type: 'string', group: 'standard' },
+      { path: 'title', label: 'Title', type: 'string', group: 'standard' },
+      { path: 'platform', label: 'Platform', type: 'string', group: 'standard' },
+      { path: 'driveFileId', label: 'Google Drive File ID', type: 'string', group: 'media' },
+    ],
+    supportedChannels: ['crm', 'facebook', 'instagram', 'tiktok'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'social',
+    requiredPermissions: ['workflows:read'],
+    examplePayload: { contentId: 'cnt_1', platform: 'instagram', title: 'New Reel', driveFileId: '1AbC...' },
+  }),
+  makeEvent({
+    eventId: 'social.post_published',
+    category: 'Meta',
+    platform: 'crm',
+    displayName: 'Social: Post Published',
+    description: 'Fires when a social post is published to a connected platform.',
+    payloadFields: [
+      { path: 'contentId', label: 'Content Item ID', type: 'string', group: 'standard' },
+      { path: 'platform', label: 'Platform', type: 'string', group: 'standard' },
+      { path: 'externalPostId', label: 'External Post ID', type: 'string', group: 'integration' },
+    ],
+    supportedChannels: ['crm', 'facebook', 'instagram', 'tiktok', 'youtube'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'social',
+    requiredPermissions: ['workflows:read'],
+    examplePayload: { contentId: 'cnt_1', platform: 'instagram', externalPostId: 'ig_991' },
+  }),
+  makeEvent({
+    eventId: 'social.account_connected',
+    category: 'Integrations',
+    platform: 'crm',
+    displayName: 'Social Account Connected',
+    description: 'Fires when a social media account is connected to the workspace.',
+    payloadFields: [
+      { path: 'accountId', label: 'Account ID', type: 'string', group: 'integration' },
+      { path: 'platform', label: 'Platform', type: 'string', group: 'integration' },
+      { path: 'accountName', label: 'Account Name', type: 'string', group: 'integration' },
+    ],
+    supportedChannels: ['crm', 'facebook', 'instagram', 'tiktok', 'youtube'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'integrations',
+    requiredPermissions: ['workflows:read'],
+    examplePayload: { accountId: 'acc_1', platform: 'instagram', accountName: '@marka.studio' },
+  }),
+  makeEvent({
+    eventId: 'social.account_disconnected',
+    category: 'Integrations',
+    platform: 'crm',
+    displayName: 'Social Account Disconnected',
+    description: 'Fires when a social media account disconnects or loses authorization.',
+    payloadFields: [
+      { path: 'accountId', label: 'Account ID', type: 'string', group: 'integration' },
+      { path: 'platform', label: 'Platform', type: 'string', group: 'integration' },
+      { path: 'reason', label: 'Reason', type: 'string', group: 'integration' },
+    ],
+    supportedChannels: ['crm', 'facebook', 'instagram', 'tiktok', 'youtube'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'integrations',
+    requiredPermissions: ['workflows:read'],
+    examplePayload: { accountId: 'acc_1', platform: 'instagram', reason: 'token_expired' },
+  }),
+  // Storage (reference metadata only — binaries live in Google Drive)
+  makeEvent({
+    eventId: 'storage.file_uploaded',
+    category: 'Storage',
+    platform: 'crm',
+    displayName: 'Storage: File Uploaded',
+    description: 'Fires when a content file is uploaded to workspace Google Drive storage.',
+    payloadFields: [
+      { path: 'fileId', label: 'File ID', type: 'string', group: 'media' },
+      { path: 'driveFileId', label: 'Google Drive File ID', type: 'string', group: 'media' },
+      { path: 'fileName', label: 'File Name', type: 'string', group: 'media' },
+      { path: 'mimeType', label: 'MIME Type', type: 'string', group: 'media' },
+      { path: 'folderId', label: 'Folder ID', type: 'string', group: 'media' },
+    ],
+    supportedChannels: ['google', 'crm'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'storage',
+    requiredPermissions: ['workflows:read'],
+    examplePayload: { fileId: 'f_1', driveFileId: '1DriveId', fileName: 'promo.mp4', mimeType: 'video/mp4' },
+  }),
+  makeEvent({
+    eventId: 'storage.file_created',
+    category: 'Storage',
+    platform: 'crm',
+    displayName: 'Storage: File Created',
+    description: 'Fires when a new file entry is registered in Storage.',
+    payloadFields: [
+      { path: 'fileId', label: 'File ID', type: 'string', group: 'media' },
+      { path: 'driveFileId', label: 'Google Drive File ID', type: 'string', group: 'media' },
+      { path: 'fileName', label: 'File Name', type: 'string', group: 'media' },
+      { path: 'mimeType', label: 'MIME Type', type: 'string', group: 'media' },
+    ],
+    supportedChannels: ['google', 'crm'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'storage',
+    requiredPermissions: ['workflows:read'],
+    examplePayload: { fileId: 'f_2', driveFileId: '1DriveId2', fileName: 'banner.png', mimeType: 'image/png' },
+  }),
+  makeEvent({
+    eventId: 'storage.file_moved',
+    category: 'Storage',
+    platform: 'crm',
+    displayName: 'Storage: File Moved',
+    description: 'Fires when a file is moved between folders.',
+    payloadFields: [
+      { path: 'fileId', label: 'File ID', type: 'string', group: 'media' },
+      { path: 'driveFileId', label: 'Google Drive File ID', type: 'string', group: 'media' },
+      { path: 'fromFolderId', label: 'Previous Folder ID', type: 'string', group: 'media' },
+      { path: 'toFolderId', label: 'New Folder ID', type: 'string', group: 'media' },
+    ],
+    supportedChannels: ['google', 'crm'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'storage',
+    requiredPermissions: ['workflows:read'],
+    examplePayload: { fileId: 'f_2', driveFileId: '1DriveId2', fromFolderId: 'fld_1', toFolderId: 'fld_2' },
+  }),
+  makeEvent({
+    eventId: 'storage.file_renamed',
+    category: 'Storage',
+    platform: 'crm',
+    displayName: 'Storage: File Renamed',
+    description: 'Fires when a file is renamed.',
+    payloadFields: [
+      { path: 'fileId', label: 'File ID', type: 'string', group: 'media' },
+      { path: 'previousName', label: 'Previous Name', type: 'string', group: 'media' },
+      { path: 'fileName', label: 'New Name', type: 'string', group: 'media' },
+    ],
+    supportedChannels: ['google', 'crm'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'storage',
+    requiredPermissions: ['workflows:read'],
+    examplePayload: { fileId: 'f_2', previousName: 'draft.png', fileName: 'final.png' },
+  }),
+  makeEvent({
+    eventId: 'storage.file_deleted',
+    category: 'Storage',
+    platform: 'crm',
+    displayName: 'Storage: File Deleted',
+    description: 'Fires when a file record is deleted/trashed from Storage.',
+    payloadFields: [
+      { path: 'fileId', label: 'File ID', type: 'string', group: 'media' },
+      { path: 'driveFileId', label: 'Google Drive File ID', type: 'string', group: 'media' },
+      { path: 'fileName', label: 'File Name', type: 'string', group: 'media' },
+    ],
+    supportedChannels: ['google', 'crm'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'storage',
+    requiredPermissions: ['workflows:read'],
+    examplePayload: { fileId: 'f_2', driveFileId: '1DriveId2', fileName: 'old.png' },
+  }),
+  // Google Drive (Change API reference-only payloads)
+  makeEvent({
+    eventId: 'drive.file_created',
+    category: 'Google Drive',
+    platform: 'external',
+    displayName: 'Google Drive: File Created',
+    description: 'Fires when a new file appears in a connected Google Drive watched folder (reference-only ID).',
+    payloadFields: [
+      { path: 'driveFileId', label: 'Drive File ID', type: 'string', group: 'media' },
+      { path: 'fileName', label: 'File Name', type: 'string', group: 'media' },
+      { path: 'mimeType', label: 'MIME Type', type: 'string', group: 'media' },
+      { path: 'folderId', label: 'Parent Folder ID', type: 'string', group: 'media' },
+      { path: 'parents', label: 'Parent Folder IDs', type: 'array', group: 'media' },
+      { path: 'sizeBytes', label: 'File Size (bytes)', type: 'number', group: 'media' },
+      { path: 'webViewLink', label: 'Drive Web View Link', type: 'string', group: 'media' },
+      { path: 'modifiedTime', label: 'Modified Time', type: 'datetime', group: 'media' },
+    ],
+    supportedChannels: ['google'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'google_drive',
+    requiredPermissions: ['workflows:read'],
+    examplePayload: {
+      driveFileId: '1AbCdEfGhIjK',
+      fileName: 'reel_ready.mp4',
+      mimeType: 'video/mp4',
+      folderId: '1FolderId',
+      parents: ['1FolderId'],
+      sizeBytes: 4250000,
+    },
+  }),
+  makeEvent({
+    eventId: 'drive.file_changed',
+    category: 'Google Drive',
+    platform: 'external',
+    displayName: 'Google Drive: File Changed',
+    description: 'Fires when a file in Google Drive is modified or updated (via Changes API).',
+    payloadFields: [
+      { path: 'driveFileId', label: 'Drive File ID', type: 'string', group: 'media' },
+      { path: 'fileName', label: 'File Name', type: 'string', group: 'media' },
+      { path: 'mimeType', label: 'MIME Type', type: 'string', group: 'media' },
+      { path: 'folderId', label: 'Parent Folder ID', type: 'string', group: 'media' },
+      { path: 'modifiedTime', label: 'Modified Time', type: 'datetime', group: 'media' },
+    ],
+    supportedChannels: ['google'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'google_drive',
+    requiredPermissions: ['workflows:read'],
+    examplePayload: { driveFileId: '1AbCdEfGhIjK', fileName: 'reel_v2.mp4', mimeType: 'video/mp4' },
+  }),
+  makeEvent({
+    eventId: 'drive.file_moved',
+    category: 'Google Drive',
+    platform: 'external',
+    displayName: 'Google Drive: File Moved',
+    description: 'Fires when a Google Drive file changes parent folders.',
+    payloadFields: [
+      { path: 'driveFileId', label: 'Drive File ID', type: 'string', group: 'media' },
+      { path: 'fileName', label: 'File Name', type: 'string', group: 'media' },
+      { path: 'fromFolderId', label: 'Previous Folder ID', type: 'string', group: 'media' },
+      { path: 'folderId', label: 'New Folder ID', type: 'string', group: 'media' },
+    ],
+    supportedChannels: ['google'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'google_drive',
+    requiredPermissions: ['workflows:read'],
+    examplePayload: { driveFileId: '1AbCdEfGhIjK', fromFolderId: 'fld_in', folderId: 'fld_ready' },
+  }),
+  makeEvent({
+    eventId: 'drive.file_trashed',
+    category: 'Google Drive',
+    platform: 'external',
+    displayName: 'Google Drive: File Trashed / Removed',
+    description: 'Fires when a Google Drive file is trashed or removed.',
+    payloadFields: [
+      { path: 'driveFileId', label: 'Drive File ID', type: 'string', group: 'media' },
+      { path: 'fileName', label: 'File Name', type: 'string', group: 'media' },
+    ],
+    supportedChannels: ['google'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'google_drive',
+    requiredPermissions: ['workflows:read'],
+    examplePayload: { driveFileId: '1AbCdEfGhIjK', fileName: 'old_reel.mp4' },
+  }),
+  makeEvent({
+    eventId: 'drive.folder_changed',
+    category: 'Google Drive',
+    platform: 'external',
+    displayName: 'Google Drive: Folder Changed',
+    description: 'Fires when a watched Google Drive folder receives changes or is renamed/moved.',
+    payloadFields: [
+      { path: 'folderId', label: 'Folder ID', type: 'string', group: 'media' },
+      { path: 'folderName', label: 'Folder Name', type: 'string', group: 'media' },
+      { path: 'changeCount', label: 'Changed Files Count', type: 'number', group: 'media' },
+    ],
+    supportedChannels: ['google'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'google_drive',
+    requiredPermissions: ['workflows:read'],
+    examplePayload: { folderId: '1FolderId', folderName: 'Ready To Post', changeCount: 3 },
+  }),
+  // AI Events
+  makeEvent({
+    eventId: 'ai.classification_completed',
+    category: 'AI',
+    platform: 'ai',
+    displayName: 'AI: Classification Completed',
+    description: 'Fires when the AI agent classifies a message, lead, or conversation.',
+    payloadFields: [
+      { path: 'conversationId', label: 'Conversation ID', type: 'string', group: 'ai' },
+      { path: 'contactId', label: 'Contact ID', type: 'string', group: 'contact' },
+      { path: 'classification', label: 'Classification', type: 'string', group: 'ai' },
+      { path: 'confidence', label: 'Confidence', type: 'number', group: 'ai' },
+    ],
+    supportedChannels: ['crm', 'whatsapp_private', 'facebook_messenger', 'instagram'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'ai',
+    requiredPermissions: ['workflows:read'],
+    examplePayload: { conversationId: 'conv_501', classification: 'sales_inquiry', confidence: 0.92 },
+  }),
+  makeEvent({
+    eventId: 'ai.intent_detected',
+    category: 'AI',
+    platform: 'ai',
+    displayName: 'AI: Intent Detected',
+    description: 'Fires when the AI identifies a specific customer intent.',
+    payloadFields: [
+      { path: 'conversationId', label: 'Conversation ID', type: 'string', group: 'ai' },
+      { path: 'contactId', label: 'Contact ID', type: 'string', group: 'contact' },
+      { path: 'aiIntent', label: 'Detected Intent', type: 'string', group: 'ai' },
+      { path: 'messageText', label: 'Message Text', type: 'string', group: 'message' },
+    ],
+    supportedChannels: ['crm', 'whatsapp_private', 'facebook_messenger', 'instagram'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'ai',
+    requiredPermissions: ['workflows:read'],
+    examplePayload: { conversationId: 'conv_501', aiIntent: 'book_appointment', messageText: 'عايز احجز معاد' },
+  }),
+  makeEvent({
+    eventId: 'ai.handover_requested',
+    category: 'AI',
+    platform: 'ai',
+    displayName: 'AI: Human Handover Requested',
+    description: 'Fires when the AI requests human takeover for a conversation.',
+    payloadFields: [
+      { path: 'conversationId', label: 'Conversation ID', type: 'string', group: 'ai' },
+      { path: 'contactId', label: 'Contact ID', type: 'string', group: 'contact' },
+      { path: 'reason', label: 'Handover Reason', type: 'string', group: 'ai' },
+    ],
+    supportedChannels: ['crm', 'whatsapp_private', 'facebook_messenger', 'instagram'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'ai',
+    requiredPermissions: ['workflows:read'],
+    examplePayload: { conversationId: 'conv_501', reason: 'customer_requested_agent' },
+  }),
+  makeEvent({
+    eventId: 'ai.qualification_completed',
+    category: 'AI',
+    platform: 'ai',
+    displayName: 'AI: Lead Qualification Completed',
+    description: 'Fires when AI finishes qualifying a prospect and assigns a score/status.',
+    payloadFields: [
+      { path: 'contactId', label: 'Contact ID', type: 'string', group: 'contact' },
+      { path: 'score', label: 'Qualification Score', type: 'number', group: 'ai' },
+      { path: 'qualified', label: 'Is Qualified', type: 'boolean', group: 'ai' },
+      { path: 'summary', label: 'Summary', type: 'string', group: 'ai' },
+    ],
+    supportedChannels: ['crm'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'ai',
+    requiredPermissions: ['workflows:read'],
+    examplePayload: { contactId: 'ct_109', score: 85, qualified: true },
+  }),
+  // Notifications
+  makeEvent({
+    eventId: 'notification.important_created',
+    category: 'Notifications',
+    platform: 'crm',
+    displayName: 'Important Notification Created',
+    description: 'Fires when a high-priority or urgent workspace notification is emitted.',
+    payloadFields: [
+      { path: 'notificationId', label: 'Notification ID', type: 'string', group: 'standard' },
+      { path: 'title', label: 'Title', type: 'string', group: 'standard' },
+      { path: 'priority', label: 'Priority', type: 'string', group: 'standard' },
+    ],
+    supportedChannels: ['crm'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'notifications',
+    requiredPermissions: ['workflows:read'],
+    examplePayload: { notificationId: 'ntf_1', title: 'Urgent escalation', priority: 'high' },
+  }),
+  // Integrations
+  makeEvent({
+    eventId: 'integration.connected',
+    category: 'Integrations',
+    platform: 'external',
+    displayName: 'Integration Connected',
+    description: 'Fires when an external integration completes connection/authorization.',
+    payloadFields: [
+      { path: 'provider', label: 'Provider', type: 'string', group: 'integration' },
+      { path: 'accountId', label: 'Account ID', type: 'string', group: 'integration' },
+    ],
+    supportedChannels: ['crm', 'google', 'meta', 'tiktok', 'whatsapp'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'integrations',
+    requiredPermissions: ['workflows:read'],
+    examplePayload: { provider: 'google_drive', accountId: 'g_1' },
+  }),
+  makeEvent({
+    eventId: 'integration.disconnected',
+    category: 'Integrations',
+    platform: 'external',
+    displayName: 'Integration Disconnected',
+    description: 'Fires when an external integration is disconnected.',
+    payloadFields: [
+      { path: 'provider', label: 'Provider', type: 'string', group: 'integration' },
+      { path: 'reason', label: 'Reason', type: 'string', group: 'integration' },
+    ],
+    supportedChannels: ['crm', 'google', 'meta', 'tiktok', 'whatsapp'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'integrations',
+    requiredPermissions: ['workflows:read'],
+    examplePayload: { provider: 'google_drive', reason: 'user_revoked' },
+  }),
+  makeEvent({
+    eventId: 'integration.auth_failed',
+    category: 'Integrations',
+    platform: 'external',
+    displayName: 'Integration Authorization Failed',
+    description: 'Fires when OAuth token refresh or provider authorization fails.',
+    payloadFields: [
+      { path: 'provider', label: 'Provider', type: 'string', group: 'integration' },
+      { path: 'error', label: 'Error Message', type: 'string', group: 'integration' },
+    ],
+    supportedChannels: ['crm', 'google', 'meta', 'tiktok', 'whatsapp'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'integrations',
+    requiredPermissions: ['workflows:read'],
+    examplePayload: { provider: 'google_drive', error: 'invalid_grant' },
+  }),
+  // System
+  makeEvent({
+    eventId: 'system.scheduled_event',
+    category: 'System',
+    platform: 'crm',
+    displayName: 'System: Scheduled Event',
+    description: 'Fires on a scheduled workflow tick or cron-style interval.',
+    payloadFields: [
+      { path: 'scheduleKey', label: 'Schedule Key', type: 'string', group: 'standard' },
+      { path: 'runAt', label: 'Run At', type: 'datetime', group: 'standard' },
+    ],
+    supportedChannels: ['scheduler'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'system',
+    requiredPermissions: ['workflows:read'],
+    examplePayload: { scheduleKey: 'daily_9am', runAt: '2027-01-01T09:00:00Z' },
+  }),
+  makeEvent({
+    eventId: 'system.manual_trigger',
+    category: 'System',
+    platform: 'crm',
+    displayName: 'System: Manual Trigger',
+    description: 'Manually invoked by an authorized user or another workflow.',
+    payloadFields: [
+      { path: 'triggeredBy', label: 'Triggered By', type: 'string', group: 'standard' },
+      { path: 'input', label: 'Input Payload', type: 'object', group: 'custom' },
+    ],
+    supportedChannels: ['crm'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'system',
+    requiredPermissions: ['workflows:read'],
+    examplePayload: { triggeredBy: 'u_admin', input: {} },
+  }),
+  makeEvent({
+    eventId: 'system.workflow_failed',
+    category: 'System',
+    platform: 'crm',
+    displayName: 'System: Workflow Execution Failed',
+    description: 'Fires when a durable workflow execution fails and/or enters DLQ.',
+    payloadFields: [
+      { path: 'failedWorkflowId', label: 'Failed Workflow ID', type: 'string', group: 'standard' },
+      { path: 'failedExecutionId', label: 'Failed Execution ID', type: 'string', group: 'standard' },
+      { path: 'error', label: 'Error Message', type: 'string', group: 'standard' },
+      { path: 'failedNodeId', label: 'Failed Node ID', type: 'string', group: 'standard' },
+    ],
+    supportedChannels: ['crm'],
+    available: true,
+    availabilityStatus: 'implemented',
+    source: 'system',
+    requiredPermissions: ['workflows:read'],
+    examplePayload: { failedWorkflowId: 'wf_1', failedExecutionId: 'ex_1', error: 'HTTP 500' },
+  }),
 ];
 
 // ==================== REGISTRY STATE ====================
@@ -2034,8 +3001,10 @@ const legacyAliasMap = new Map<string, string>();
 const processedEventKeys = new Map<string, number>(); // key -> expiresAtMs
 const workflowLastRunByContact = new Map<string, number>(); // `${tenantId}:${wfId}:${contactKey}` -> lastRunMs
 const workflowRateBuckets = new Map<string, number[]>(); // `${tenantId}:${wfId}` -> timestamps[]
+const multiTriggerCorrelation = new Map<string, { matchedNodeIds: Set<string>; expiresAt: number }>();
 
 const IDEMPOTENCY_TTL_MS = 10 * 60_000;
+const MULTI_TRIGGER_TTL_MS = 60 * 60_000;
 const MAX_PROCESSED_KEYS = 20_000;
 
 for (const ev of BUILT_IN_EVENTS) {
@@ -2484,34 +3453,117 @@ function pruneProcessedKeys(nowMs: number) {
   }
 }
 
-export function workflowMatchesEvent(wf: Workflow, canonicalEventId: string, rawEventName: string, payload: Record<string, unknown>): boolean {
-  const triggerNode = wf.nodes.find((n) => n.kind === 'trigger' && n.enabled !== false);
-  const configured = String(triggerNode?.config?.eventType || wf.triggerType || '').trim();
+function triggerNodeMatchesEvent(
+  nodeConfig: Record<string, any> | undefined,
+  fallbackTriggerType: string | undefined,
+  canonicalEventId: string,
+  rawEventName: string,
+  payload: Record<string, unknown>
+): boolean {
+  const configured = String(nodeConfig?.eventType || fallbackTriggerType || '').trim();
   if (!configured) return false;
 
-  // Exact canonical match
   const configuredCanonical = resolveCanonicalEventId(configured);
-  if (configuredCanonical === canonicalEventId || configured.toLowerCase() === rawEventName.toLowerCase()) {
-    // Legacy alias disambiguation: Private Message Received vs Group Message Received
-    if (configured === 'Private Message Received' && String(payload.channel || '') === 'whatsapp_group') {
-      return false;
-    }
-    if (configured === 'Group Message Received' && String(payload.channel || '') !== 'whatsapp_group') {
-      return false;
-    }
-    return true;
+  const idMatched =
+    configuredCanonical === canonicalEventId || configured.toLowerCase() === rawEventName.toLowerCase();
+  if (!idMatched) return false;
+
+  // Legacy alias disambiguation: Private Message Received vs Group Message Received
+  if (configured === 'Private Message Received' && String(payload.channel || '') === 'whatsapp_group') {
+    return false;
+  }
+  if (configured === 'Group Message Received' && String(payload.channel || '') !== 'whatsapp_group') {
+    return false;
   }
 
-  // Allow webhook-specific trigger matching (`eventId` set on webhook)
-  if (canonicalEventId === 'webhook.received' && configured === 'webhook.received') {
-    const expectedWhId = triggerNode?.config?.webhookTriggerId;
+  // Webhook trigger disambiguation
+  if (canonicalEventId === 'webhook.received' && configuredCanonical === 'webhook.received') {
+    const expectedWhId = nodeConfig?.webhookTriggerId;
     if (expectedWhId && payload.webhookTriggerId && expectedWhId !== payload.webhookTriggerId) {
       return false;
     }
-    return true;
   }
 
-  return false;
+  // Specific tag filter support (tag.specific_added / tag.specific_removed / tag.added / tag.removed)
+  if (
+    nodeConfig?.specificTag &&
+    (canonicalEventId === 'tag.specific_added' ||
+      canonicalEventId === 'tag.specific_removed' ||
+      canonicalEventId === 'tag.added' ||
+      canonicalEventId === 'tag.removed' ||
+      canonicalEventId === 'contact.tag_added' ||
+      canonicalEventId === 'contact.tag_removed')
+  ) {
+    const wanted = String(nodeConfig.specificTag).trim().toLowerCase();
+    const actual = String(payload.tag || payload.addedTag || payload.removedTag || '').trim().toLowerCase();
+    if (wanted && actual !== wanted) return false;
+  }
+
+  // Google Drive watched folder / file type / filename filter
+  if (canonicalEventId.startsWith('drive.')) {
+    const watchedFolders = Array.isArray(nodeConfig?.watchedFolderIds)
+      ? nodeConfig.watchedFolderIds.map((x: unknown) => String(x).trim()).filter(Boolean)
+      : typeof nodeConfig?.folderId === 'string' && nodeConfig.folderId.trim()
+        ? [nodeConfig.folderId.trim()]
+        : [];
+    if (watchedFolders.length > 0) {
+      const parents = Array.isArray(payload.parents)
+        ? payload.parents.map((x) => String(x))
+        : payload.folderId
+          ? [String(payload.folderId)]
+          : [];
+      if (!parents.some((p) => watchedFolders.includes(p))) return false;
+    }
+    const allowedMimePrefixes = Array.isArray(nodeConfig?.allowedMimeTypes)
+      ? nodeConfig.allowedMimeTypes.map((x: unknown) => String(x).trim().toLowerCase()).filter(Boolean)
+      : [];
+    if (allowedMimePrefixes.length > 0) {
+      const mime = String(payload.mimeType || '').toLowerCase();
+      if (!allowedMimePrefixes.some((pref: string) => mime.startsWith(pref) || mime === pref)) return false;
+    }
+    if (nodeConfig?.filenameContains) {
+      const needle = String(nodeConfig.filenameContains).trim().toLowerCase();
+      const fname = String(payload.fileName || payload.name || '').toLowerCase();
+      if (needle && !fname.includes(needle)) return false;
+    }
+  }
+
+  return true;
+}
+
+export function getWorkflowTriggerNodes(wf: Workflow) {
+  const nodes = wf.graph?.nodes?.length ? wf.graph.nodes : wf.nodes || [];
+  return nodes.filter((n) => n.kind === 'trigger' && n.enabled !== false);
+}
+
+export function getWorkflowEnrollmentMode(wf: Workflow): 'OR' | 'AND' {
+  const triggers = getWorkflowTriggerNodes(wf);
+  const fromSettings = (wf.settings as any)?.enrollmentMode;
+  if (fromSettings === 'AND' || fromSettings === 'OR') return fromSettings;
+  const fromNode = triggers.find((t) => t.config?.enrollmentMode === 'AND' || t.config?.enrollmentMode === 'OR')?.config?.enrollmentMode;
+  return fromNode === 'AND' ? 'AND' : 'OR';
+}
+
+export function matchWorkflowTriggers(
+  wf: Workflow,
+  canonicalEventId: string,
+  rawEventName: string,
+  payload: Record<string, unknown>
+): { matched: boolean; matchedNodeIds: string[]; mode: 'OR' | 'AND' } {
+  const triggers = getWorkflowTriggerNodes(wf);
+  const mode = getWorkflowEnrollmentMode(wf);
+  if (triggers.length === 0) {
+    const fallback = triggerNodeMatchesEvent(undefined, wf.triggerType, canonicalEventId, rawEventName, payload);
+    return { matched: fallback, matchedNodeIds: [], mode };
+  }
+  const matchedNodeIds = triggers
+    .filter((t) => triggerNodeMatchesEvent(t.config, t === triggers[0] ? wf.triggerType : undefined, canonicalEventId, rawEventName, payload))
+    .map((t) => t.id);
+  return { matched: matchedNodeIds.length > 0, matchedNodeIds, mode };
+}
+
+export function workflowMatchesEvent(wf: Workflow, canonicalEventId: string, rawEventName: string, payload: Record<string, unknown>): boolean {
+  return matchWorkflowTriggers(wf, canonicalEventId, rawEventName, payload).matched;
 }
 
 export function publishEvent(
@@ -2578,12 +3630,40 @@ export function publishEvent(
   );
 
   for (const wf of tenantWorkflows) {
-    if (!workflowMatchesEvent(wf, canonicalEventId, input.eventName, payload)) {
+    const triggerMatch = matchWorkflowTriggers(wf, canonicalEventId, input.eventName, payload);
+    if (!triggerMatch.matched) {
       continue;
     }
 
-    const triggerNode = wf.nodes.find((n) => n.kind === 'trigger' && n.enabled !== false);
+    const triggers = getWorkflowTriggerNodes(wf);
+    const triggerNode =
+      triggers.find((t) => triggerMatch.matchedNodeIds.includes(t.id)) ||
+      wf.nodes.find((n) => n.kind === 'trigger' && n.enabled !== false);
     const triggerCfg = (triggerNode?.config || {}) as Record<string, any>;
+
+    // Multi-trigger AND enrollment: require all active trigger nodes to match for this entity within TTL
+    if (triggerMatch.mode === 'AND' && triggers.length > 1) {
+      const corrEntity = String(payload.contactId || payload.senderId || payload.conversationId || payload.driveFileId || 'global');
+      const corrKey = `${input.tenantId}:${wf.id}:${corrEntity}`;
+      const existing = multiTriggerCorrelation.get(corrKey);
+      const validSet = existing && existing.expiresAt > nowMs ? existing.matchedNodeIds : new Set<string>();
+      for (const nid of triggerMatch.matchedNodeIds) validSet.add(nid);
+      if (validSet.size < triggers.length) {
+        if (multiTriggerCorrelation.size > 5000) {
+          for (const [k, v] of multiTriggerCorrelation.entries()) {
+            if (v.expiresAt <= nowMs) multiTriggerCorrelation.delete(k);
+          }
+        }
+        multiTriggerCorrelation.set(corrKey, { matchedNodeIds: validSet, expiresAt: nowMs + MULTI_TRIGGER_TTL_MS });
+        skippedWorkflows.push({
+          workflowId: wf.id,
+          workflowName: wf.name,
+          reason: `awaiting_all_triggers (${validSet.size}/${triggers.length})`,
+        });
+        continue;
+      }
+      multiTriggerCorrelation.delete(corrKey);
+    }
 
     // Loop prevention: automation-originated events never self-trigger unless explicitly opted in
     if (isAutomationOrigin && !triggerCfg.allowSelfTrigger) {
@@ -2789,5 +3869,6 @@ export function resetEventRuntimeGuards(): void {
   processedEventKeys.clear();
   workflowLastRunByContact.clear();
   workflowRateBuckets.clear();
+  multiTriggerCorrelation.clear();
 }
 

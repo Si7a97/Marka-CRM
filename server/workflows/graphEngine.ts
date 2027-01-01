@@ -6,18 +6,21 @@ import type {
   TriggerConditionGroup,
   Workflow,
   WorkflowEdge,
+  WorkflowExplainReport,
   WorkflowGraphDefinition,
   WorkflowNode,
 } from '../../src/types.ts';
 import type { OutgoingDispatcher } from '../outgoingDispatcher.ts';
-import { evaluateConditionGroup, normalizeToConditionGroup } from '../conditionEngine.ts';
+import { evaluateConditionGroup, getByJsonPath, normalizeToConditionGroup, setByJsonPath } from '../conditionEngine.ts';
 import { executeWorkflowAction } from './actionRegistry.ts';
 import {
   buildRuntimeVariableContext,
   redactSensitiveData,
   resolveTemplateString,
+  resolveTemplateValue,
 } from './variableEngine.ts';
 import {
+  countActiveTenantExecutions,
   createExecutionId,
   getDurableExecution,
   getWorkflowGraph,
@@ -40,9 +43,92 @@ export interface GraphExecutionDeps {
   outgoingDispatcher?: OutgoingDispatcher;
   httpFetchOverride?: typeof fetch;
   nowOverride?: () => Date;
+  onEmitDomainEvent?: (eventName: string, payload: Record<string, unknown>, idempotencyKey?: string) => void;
 }
 
 const MAX_STEPS_PER_RUN = 120;
+const MAX_SUBWORKFLOW_DEPTH = 5;
+const DEFAULT_MAX_RUN_DURATION_MS = 60_000;
+const DEFAULT_TENANT_CONCURRENCY_LIMIT = 25;
+const nodeRateLimitBuckets = new Map<string, number[]>();
+
+export function resetGraphEngineRuntimeGuards(): void {
+  nodeRateLimitBuckets.clear();
+}
+
+function applySafeTransform(
+  op: string,
+  inputVal: unknown,
+  argRaw: unknown,
+  now: Date
+): unknown {
+  const str = inputVal === undefined || inputVal === null ? '' : String(inputVal);
+  const argStr = argRaw === undefined || argRaw === null ? '' : String(argRaw);
+  switch (op) {
+    case 'trim':
+      return str.trim();
+    case 'lower':
+      return str.toLowerCase();
+    case 'upper':
+      return str.toUpperCase();
+    case 'concat':
+      return `${str}${argStr}`;
+    case 'replace': {
+      const [from, to = ''] = argStr.split('=>');
+      return from ? str.split(from).join(to) : str;
+    }
+    case 'split':
+      return str.split(argStr || ',').map((s) => s.trim()).filter(Boolean);
+    case 'slice': {
+      const [s, e] = argStr.split(',').map((n) => Number(n));
+      return Number.isFinite(e) ? str.slice(s || 0, e) : str.slice(s || 0);
+    }
+    case 'add':
+      return Number(inputVal || 0) + Number(argRaw || 0);
+    case 'sub':
+      return Number(inputVal || 0) - Number(argRaw || 0);
+    case 'mul':
+      return Number(inputVal || 0) * Number(argRaw || 0);
+    case 'div': {
+      const d = Number(argRaw || 0);
+      return d === 0 ? 0 : Number(inputVal || 0) / d;
+    }
+    case 'round':
+      return Math.round(Number(inputVal || 0));
+    case 'min':
+      return Math.min(Number(inputVal || 0), Number(argRaw || 0));
+    case 'max':
+      return Math.max(Number(inputVal || 0), Number(argRaw || 0));
+    case 'now':
+      return now.toISOString();
+    case 'add_minutes': {
+      const base = inputVal ? Date.parse(str) : now.getTime();
+      const ms = Number.isFinite(base) ? base : now.getTime();
+      return new Date(ms + Number(argRaw || 0) * 60_000).toISOString();
+    }
+    case 'add_hours': {
+      const base = inputVal ? Date.parse(str) : now.getTime();
+      const ms = Number.isFinite(base) ? base : now.getTime();
+      return new Date(ms + Number(argRaw || 0) * 3_600_000).toISOString();
+    }
+    case 'add_days': {
+      const base = inputVal ? Date.parse(str) : now.getTime();
+      const ms = Number.isFinite(base) ? base : now.getTime();
+      return new Date(ms + Number(argRaw || 0) * 86_400_000).toISOString();
+    }
+    case 'format_iso': {
+      const ts = inputVal ? Date.parse(str) : now.getTime();
+      return Number.isFinite(ts) ? new Date(ts).toISOString() : now.toISOString();
+    }
+    case 'count':
+      return Array.isArray(inputVal) ? inputVal.length : str ? str.split(',').filter(Boolean).length : 0;
+    case 'json_parse':
+      try { return JSON.parse(str); } catch { return null; }
+    case 'set':
+    default:
+      return inputVal;
+  }
+}
 
 function findNextEdge(graph: WorkflowGraphDefinition, sourceNodeId: string, handle: string): WorkflowEdge | undefined {
   return (
@@ -158,15 +244,87 @@ export async function startWorkflowGraphExecution(params: {
   idempotencyKey?: string;
   testMode?: boolean;
   startNodeId?: string;
+  depth?: number;
+  visitedWorkflowIds?: string[];
+  parentExecutionId?: string;
   deps: GraphExecutionDeps;
 }): Promise<DurableWorkflowExecution> {
   const { workflow, deps } = params;
   const now = deps.nowOverride ? deps.nowOverride() : new Date();
   const testMode = Boolean(params.testMode);
+  const depth = Number(params.depth || 0);
+  const visitedWorkflowIds = Array.isArray(params.visitedWorkflowIds) ? [...params.visitedWorkflowIds] : [];
 
   // Strict tenant isolation
   if (workflow.tenantId !== deps.tenantId) {
     throw new Error('Cross-tenant workflow execution rejected.');
+  }
+
+  // Recursion depth & cycle guard across sub-workflows and enrollments
+  if (depth > MAX_SUBWORKFLOW_DEPTH || visitedWorkflowIds.includes(workflow.id)) {
+    const blockedExec: DurableWorkflowExecution = {
+      id: createExecutionId(),
+      tenantId: deps.tenantId,
+      workflowId: workflow.id,
+      workflowName: workflow.name,
+      pinnedVersion: workflow.publishedVersion || workflow.version,
+      contactId: params.contactId,
+      conversationId: params.conversationId,
+      triggerEvent: params.triggerEvent,
+      testMode,
+      depth,
+      visitedWorkflowIds,
+      parentExecutionId: params.parentExecutionId,
+      status: 'failed',
+      variables: {},
+      actionOutputs: {},
+      loopCounters: {},
+      executedIdempotencyKeys: [],
+      nodeTraces: [],
+      retryCount: 0,
+      error: visitedWorkflowIds.includes(workflow.id)
+        ? `Recursion cycle rejected: workflow "${workflow.id}" is already on the call stack.`
+        : `Maximum sub-workflow depth (${MAX_SUBWORKFLOW_DEPTH}) exceeded.`,
+      deadLettered: workflow.settings?.deadLetterQueueEnabled !== false,
+      deadLetterReason: 'recursion_guard',
+      startedAt: now.toISOString(),
+      updatedAt: now.toISOString(),
+      completedAt: now.toISOString(),
+      durationMs: 0,
+    };
+    saveDurableExecution(blockedExec);
+    return blockedExec;
+  }
+
+  // Per-tenant active concurrency guard (skipped in testMode)
+  if (!testMode) {
+    const limit = Math.max(5, Number(workflow.settings?.concurrencyLimit || DEFAULT_TENANT_CONCURRENCY_LIMIT));
+    if (countActiveTenantExecutions(deps.tenantId) >= limit) {
+      const throttled: DurableWorkflowExecution = {
+        id: createExecutionId(),
+        tenantId: deps.tenantId,
+        workflowId: workflow.id,
+        workflowName: workflow.name,
+        pinnedVersion: workflow.publishedVersion || workflow.version,
+        contactId: params.contactId,
+        conversationId: params.conversationId,
+        triggerEvent: params.triggerEvent,
+        testMode: false,
+        status: 'paused',
+        variables: {},
+        actionOutputs: {},
+        loopCounters: {},
+        executedIdempotencyKeys: [],
+        nodeTraces: [],
+        retryCount: 0,
+        finalOutcome: 'tenant_concurrency_limit_paused',
+        startedAt: now.toISOString(),
+        updatedAt: now.toISOString(),
+        durationMs: 0,
+      };
+      saveDurableExecution(throttled);
+      return throttled;
+    }
   }
 
   // Duplicate trigger prevention
@@ -286,6 +444,9 @@ export async function startWorkflowGraphExecution(params: {
     executedIdempotencyKeys: [],
     nodeTraces: [],
     retryCount: 0,
+    depth,
+    visitedWorkflowIds: [...visitedWorkflowIds, workflow.id],
+    parentExecutionId: params.parentExecutionId,
     startedAt: now.toISOString(),
     updatedAt: now.toISOString(),
     durationMs: 0,
@@ -308,13 +469,24 @@ async function continueExecution(
   let stepsExecuted = 0;
   let currentId = exec.currentNodeId;
   let resumingWait = opts.resumeFromWait;
+  let activeRetryOverride: number | undefined;
+  let activeErrorFallbackTarget: string | undefined;
+  const maxDurationMs = Math.max(5_000, Number((workflow.settings as any)?.maxDurationMs || DEFAULT_MAX_RUN_DURATION_MS));
 
   while (currentId && stepsExecuted < MAX_STEPS_PER_RUN) {
     if (exec.status === 'paused' || exec.status === 'cancelled') break;
+    if (nowFn().getTime() - runStartMs > maxDurationMs) {
+      exec.status = 'failed';
+      exec.timedOut = true;
+      exec.error = `Execution exceeded maximum duration (${maxDurationMs}ms).`;
+      exec.failedNodeId = currentId;
+      break;
+    }
     const node: WorkflowNode | undefined = graph.nodes.find((n) => n.id === currentId);
     if (!node) {
       exec.status = 'failed';
       exec.error = `Node "${currentId}" not found in pinned workflow v${exec.pinnedVersion}.`;
+      exec.failedNodeId = currentId;
       break;
     }
 
@@ -689,6 +861,7 @@ async function continueExecution(
         saveStore: deps.saveStore,
         auditLogger: deps.auditLogger,
         outgoingDispatcher: deps.outgoingDispatcher,
+        onEmitDomainEvent: deps.onEmitDomainEvent,
         onAddToWorkflow: async (targetWfId, cid, vars) => {
           const targetWf = deps.store.workflows.find((w) => w.id === targetWfId && w.tenantId === deps.tenantId);
           if (!targetWf) throw new Error('Target workflow not found in tenant.');
@@ -698,6 +871,9 @@ async function continueExecution(
             triggerPayload: vars || {},
             contactId: cid,
             testMode: exec.testMode,
+            depth: (exec.depth || 0) + 1,
+            visitedWorkflowIds: exec.visitedWorkflowIds || [workflow.id],
+            parentExecutionId: exec.id,
             deps,
           });
           return { execution_id: child.id, status: child.status };
@@ -755,8 +931,143 @@ async function continueExecution(
       return exec;
     }
 
-    // --- RATE LIMIT / ERROR HANDLER / RETRY ---
-    if (node.kind === 'rate_limit' || node.kind === 'error_handler' || node.kind === 'retry') {
+    // --- SWITCH / MULTI-BRANCH ---
+    if (node.kind === 'switch') {
+      const cases = Array.isArray(cfg.cases) ? cfg.cases : [];
+      const exprValue = cfg.field ? getByJsonPath(liveVars, String(cfg.field)) : resolveTemplateString(String(cfg.expression || ''), liveVars);
+      let matchedHandle = 'default';
+      for (const c of cases) {
+        if (!c || typeof c !== 'object') continue;
+        if (c.conditionGroup) {
+          const ev = evaluateConditionGroup(c.conditionGroup as TriggerConditionGroup, liveVars, { now: nowFn() });
+          if (ev.passed) {
+            matchedHandle = String(c.id || c.handle || c.label || 'default');
+            break;
+          }
+        } else if (String(exprValue ?? '').trim().toLowerCase() === String(c.value ?? '').trim().toLowerCase()) {
+          matchedHandle = String(c.id || c.handle || c.label || 'default');
+          break;
+        }
+      }
+      exec.nodeTraces.push({
+        nodeId: node.id,
+        nodeLabel: node.label,
+        nodeKind: node.kind,
+        status: 'completed',
+        branchTaken: matchedHandle,
+        startedAt: new Date(nodeStart).toISOString(),
+        finishedAt: new Date(nowFn().getTime()).toISOString(),
+        durationMs: nowFn().getTime() - nodeStart,
+        attempts: 1,
+        output: { matchedHandle, evaluatedValue: exprValue },
+      });
+      currentId = (findNextEdge(graph, node.id, matchedHandle) || findNextEdge(graph, node.id, 'default'))?.targetNodeId;
+      exec.currentNodeId = currentId;
+      continue;
+    }
+
+    // --- FOR EACH (BOUNDED ARRAY LOOP) ---
+    if (node.kind === 'for_each') {
+      const rawItems = getByJsonPath(liveVars, String(cfg.itemsPath || ''));
+      const arr = Array.isArray(rawItems) ? rawItems : [];
+      const maxItems = Math.min(50, Math.max(1, Number(cfg.maxItems || 20)));
+      const bounded = arr.slice(0, maxItems);
+      const cursor = exec.loopCounters[node.id] || 0;
+      if (cursor < bounded.length) {
+        const currentItem = bounded[cursor];
+        exec.loopCounters[node.id] = cursor + 1;
+        exec.loopItem = currentItem;
+        liveVars.loop = { item: currentItem, index: cursor, total: bounded.length };
+        exec.nodeTraces.push({
+          nodeId: node.id,
+          nodeLabel: node.label,
+          nodeKind: node.kind,
+          status: 'completed',
+          branchTaken: 'loop_body',
+          startedAt: new Date(nodeStart).toISOString(),
+          finishedAt: new Date(nowFn().getTime()).toISOString(),
+          durationMs: nowFn().getTime() - nodeStart,
+          attempts: 1,
+          output: { index: cursor, total: bounded.length, item: redactSensitiveData(currentItem) },
+        });
+        currentId = findNextEdge(graph, node.id, 'loop_body')?.targetNodeId;
+        exec.currentNodeId = currentId;
+        continue;
+      }
+      exec.nodeTraces.push({
+        nodeId: node.id,
+        nodeLabel: node.label,
+        nodeKind: node.kind,
+        status: 'completed',
+        branchTaken: 'loop_done',
+        startedAt: new Date(nodeStart).toISOString(),
+        finishedAt: new Date(nowFn().getTime()).toISOString(),
+        durationMs: nowFn().getTime() - nodeStart,
+        attempts: 1,
+        output: { completedIterations: cursor, total: bounded.length },
+      });
+      currentId = (findNextEdge(graph, node.id, 'loop_done') || findNextEdge(graph, node.id, 'default'))?.targetNodeId;
+      exec.currentNodeId = currentId;
+      continue;
+    }
+
+    // --- PARALLEL & JOIN ---
+    if (node.kind === 'parallel') {
+      const branchEdges = graph.edges.filter((e) => e.sourceNodeId === node.id && e.sourceHandle !== 'join');
+      const joinEdge = findNextEdge(graph, node.id, 'join');
+      const results = await Promise.allSettled(
+        branchEdges.map(async (edge) => {
+          const bNode = graph.nodes.find((n) => n.id === edge.targetNodeId);
+          if (!bNode || bNode.kind === 'join') return { handle: edge.sourceHandle, ok: true, skipped: true };
+          const bActionId = bNode.kind === 'http_request' ? 'http.request' : bNode.actionId || resolveLegacyActionId(bNode.config || {});
+          if (!bActionId) return { handle: edge.sourceHandle, ok: true, nodeId: bNode.id };
+          const bParams = bNode.config?.params && typeof bNode.config.params === 'object' ? { ...bNode.config, ...bNode.config.params } : (bNode.config || {});
+          const res = await executeWorkflowAction(bActionId, bParams, {
+            store: deps.store,
+            tenantId: deps.tenantId,
+            workflowId: workflow.id,
+            executionId: exec.id,
+            contactId: exec.contactId,
+            conversationId: exec.conversationId,
+            userPermissions: deps.userPermissions,
+            variables: liveVars,
+            testMode: exec.testMode,
+            saveStore: deps.saveStore,
+            auditLogger: deps.auditLogger,
+            outgoingDispatcher: deps.outgoingDispatcher,
+            httpFetchOverride: deps.httpFetchOverride,
+            onEmitDomainEvent: deps.onEmitDomainEvent,
+          });
+          if (res.ok && res.output) {
+            exec.actionOutputs[bNode.id] = { output: res.output };
+            liveVars.nodes = exec.actionOutputs;
+          }
+          return { handle: edge.sourceHandle, nodeId: bNode.id, ok: res.ok, output: res.output, error: res.error };
+        })
+      );
+      const summary = results.map((r) => (r.status === 'fulfilled' ? r.value : { ok: false, error: String(r.reason) }));
+      const anyFailed = summary.some((s: any) => !s.ok);
+      exec.nodeTraces.push({
+        nodeId: node.id,
+        nodeLabel: node.label,
+        nodeKind: node.kind,
+        status: anyFailed ? 'failed' : 'completed',
+        branchTaken: 'join',
+        startedAt: new Date(nodeStart).toISOString(),
+        finishedAt: new Date(nowFn().getTime()).toISOString(),
+        durationMs: nowFn().getTime() - nodeStart,
+        attempts: 1,
+        output: { branches: redactSensitiveData(summary) },
+      });
+      const joinNode = joinEdge
+        ? graph.nodes.find((n) => n.id === joinEdge.targetNodeId)
+        : graph.nodes.find((n) => n.kind === 'join');
+      currentId = joinNode?.id;
+      exec.currentNodeId = currentId;
+      continue;
+    }
+
+    if (node.kind === 'join') {
       exec.nodeTraces.push({
         nodeId: node.id,
         nodeLabel: node.label,
@@ -766,7 +1077,252 @@ async function continueExecution(
         finishedAt: new Date(nowFn().getTime()).toISOString(),
         durationMs: 1,
         attempts: 1,
-        output: { passed: true },
+        output: { joined: true },
+      });
+      currentId = findNextEdge(graph, node.id, 'default')?.targetNodeId;
+      exec.currentNodeId = currentId;
+      continue;
+    }
+
+    // --- TRANSFORM & VARIABLES ---
+    if (node.kind === 'transform') {
+      const targetVar = String(cfg.targetVar || '').trim();
+      const op = String(cfg.operation || 'set');
+      const rawInput = cfg.inputExpression !== undefined
+        ? resolveTemplateValue(cfg.inputExpression, liveVars)
+        : cfg.inputPath
+          ? getByJsonPath(liveVars, String(cfg.inputPath))
+          : '';
+      const argVal = cfg.arg !== undefined ? resolveTemplateValue(cfg.arg, liveVars) : undefined;
+      const resultVal = applySafeTransform(op, rawInput, argVal, nowFn());
+      if (targetVar && !/(__proto__|constructor|prototype)/.test(targetVar)) {
+        const varsObj = ((liveVars.vars && typeof liveVars.vars === 'object') ? liveVars.vars : {}) as Record<string, unknown>;
+        setByJsonPath(varsObj, targetVar, resultVal);
+        liveVars.vars = varsObj;
+      }
+      exec.nodeTraces.push({
+        nodeId: node.id,
+        nodeLabel: node.label,
+        nodeKind: node.kind,
+        status: 'completed',
+        startedAt: new Date(nodeStart).toISOString(),
+        finishedAt: new Date(nowFn().getTime()).toISOString(),
+        durationMs: nowFn().getTime() - nodeStart,
+        attempts: 1,
+        output: { targetVar, operation: op, value: redactSensitiveData(resultVal) },
+      });
+      currentId = findNextEdge(graph, node.id, 'default')?.targetNodeId;
+      exec.currentNodeId = currentId;
+      continue;
+    }
+
+    // --- JUMP TO GOAL ---
+    if (node.kind === 'jump_to_goal') {
+      const targetGoalId = String(cfg.targetGoalNodeId || '').trim();
+      const goalNode = graph.nodes.find((n) => n.id === targetGoalId && n.kind === 'goal');
+      if (!goalNode) {
+        exec.status = 'failed';
+        exec.failedNodeId = node.id;
+        exec.error = `Jump target goal "${targetGoalId}" not found.`;
+        break;
+      }
+      exec.nodeTraces.push({
+        nodeId: node.id,
+        nodeLabel: node.label,
+        nodeKind: node.kind,
+        status: 'completed',
+        branchTaken: goalNode.id,
+        startedAt: new Date(nodeStart).toISOString(),
+        finishedAt: new Date(nowFn().getTime()).toISOString(),
+        durationMs: 1,
+        attempts: 1,
+        output: { jumpedToGoal: goalNode.id },
+      });
+      currentId = goalNode.id;
+      exec.currentNodeId = currentId;
+      continue;
+    }
+
+    // --- SUB-WORKFLOW ---
+    if (node.kind === 'sub_workflow') {
+      const targetWfId = String(cfg.targetWorkflowId || '').trim();
+      const targetWf = deps.store.workflows.find((w) => w.id === targetWfId && w.tenantId === deps.tenantId);
+      if (!targetWf) {
+        exec.nodeTraces.push({
+          nodeId: node.id,
+          nodeLabel: node.label,
+          nodeKind: node.kind,
+          status: 'failed',
+          startedAt: new Date(nodeStart).toISOString(),
+          finishedAt: new Date(nowFn().getTime()).toISOString(),
+          durationMs: 1,
+          attempts: 1,
+          error: `Sub-workflow "${targetWfId}" not found in this tenant.`,
+        });
+        exec.status = 'failed';
+        exec.failedNodeId = node.id;
+        exec.error = `Sub-workflow "${targetWfId}" not found in this tenant.`;
+        break;
+      }
+      const mappedInput =
+        cfg.inputMapping && typeof cfg.inputMapping === 'object'
+          ? (resolveTemplateValue(cfg.inputMapping, liveVars) as Record<string, unknown>)
+          : {};
+      const child = await startWorkflowGraphExecution({
+        workflow: targetWf,
+        triggerEvent: `sub_workflow:${workflow.id}`,
+        triggerPayload: mappedInput,
+        contactId: exec.contactId,
+        conversationId: exec.conversationId,
+        testMode: exec.testMode,
+        depth: (exec.depth || 0) + 1,
+        visitedWorkflowIds: exec.visitedWorkflowIds || [workflow.id],
+        parentExecutionId: exec.id,
+        deps,
+      });
+      if (child.output && cfg.outputMapping && typeof cfg.outputMapping === 'object') {
+        const varsObj = ((liveVars.vars && typeof liveVars.vars === 'object') ? liveVars.vars : {}) as Record<string, unknown>;
+        for (const [parentVar, childKey] of Object.entries(cfg.outputMapping as Record<string, string>)) {
+          if (!/(__proto__|constructor|prototype)/.test(parentVar)) {
+            setByJsonPath(varsObj, parentVar, getByJsonPath(child.output, String(childKey)));
+          }
+        }
+        liveVars.vars = varsObj;
+      }
+      exec.actionOutputs[node.id] = { output: { childExecutionId: child.id, status: child.status, output: child.output || {} } };
+      liveVars.nodes = exec.actionOutputs;
+      const ok = child.status !== 'failed';
+      exec.nodeTraces.push({
+        nodeId: node.id,
+        nodeLabel: node.label,
+        nodeKind: node.kind,
+        status: ok ? 'completed' : 'failed',
+        branchTaken: ok ? 'default' : 'error',
+        startedAt: new Date(nodeStart).toISOString(),
+        finishedAt: new Date(nowFn().getTime()).toISOString(),
+        durationMs: nowFn().getTime() - nodeStart,
+        attempts: 1,
+        output: { childExecutionId: child.id, status: child.status, output: redactSensitiveData(child.output || {}) },
+        error: ok ? undefined : child.error,
+      });
+      if (!ok) {
+        const errEdge = findNextEdge(graph, node.id, 'error');
+        if (errEdge) {
+          currentId = errEdge.targetNodeId;
+          exec.currentNodeId = currentId;
+          continue;
+        }
+        exec.status = 'failed';
+        exec.failedNodeId = node.id;
+        exec.error = child.error || 'Sub-workflow failed.';
+        break;
+      }
+      currentId = findNextEdge(graph, node.id, 'default')?.targetNodeId;
+      exec.currentNodeId = currentId;
+      continue;
+    }
+
+    // --- RETURN OUTPUT ---
+    if (node.kind === 'return_output') {
+      const outputs =
+        cfg.outputs && typeof cfg.outputs === 'object'
+          ? (resolveTemplateValue(cfg.outputs, liveVars) as Record<string, unknown>)
+          : {};
+      exec.output = { ...(exec.output || {}), ...(redactSensitiveData(outputs) as Record<string, unknown>) };
+      exec.nodeTraces.push({
+        nodeId: node.id,
+        nodeLabel: node.label,
+        nodeKind: node.kind,
+        status: 'completed',
+        startedAt: new Date(nodeStart).toISOString(),
+        finishedAt: new Date(nowFn().getTime()).toISOString(),
+        durationMs: 1,
+        attempts: 1,
+        output: exec.output,
+      });
+      exec.status = 'completed';
+      exec.finalOutcome = 'Returned output';
+      exec.completedAt = new Date(nowFn().getTime()).toISOString();
+      exec.currentNodeId = undefined;
+      exec.durationMs = nowFn().getTime() - runStartMs;
+      saveDurableExecution(exec);
+      return exec;
+    }
+
+    // --- RATE LIMIT (REAL SLIDING WINDOW) ---
+    if (node.kind === 'rate_limit') {
+      const limitPerMin = Math.max(1, Number(cfg.limitPerMinute || workflow.settings?.rateLimitPerMinute || 30));
+      const key = `${deps.tenantId}:${workflow.id}:${node.id}`;
+      const nowMs = nowFn().getTime();
+      const recent = (nodeRateLimitBuckets.get(key) || []).filter((ts) => nowMs - ts < 60_000);
+      const exceeded = !exec.testMode && recent.length >= limitPerMin;
+      if (!exceeded && !exec.testMode) {
+        recent.push(nowMs);
+        nodeRateLimitBuckets.set(key, recent);
+      }
+      exec.nodeTraces.push({
+        nodeId: node.id,
+        nodeLabel: node.label,
+        nodeKind: node.kind,
+        status: exceeded ? 'skipped' : 'completed',
+        branchTaken: exceeded ? 'rate_limited' : 'default',
+        startedAt: new Date(nodeStart).toISOString(),
+        finishedAt: new Date(nowMs).toISOString(),
+        durationMs: 1,
+        attempts: 1,
+        output: { limitPerMin, currentCount: recent.length, exceeded },
+      });
+      if (exceeded) {
+        const limitedEdge = findNextEdge(graph, node.id, 'rate_limited') || findNextEdge(graph, node.id, 'error');
+        if (limitedEdge) {
+          currentId = limitedEdge.targetNodeId;
+          exec.currentNodeId = currentId;
+          continue;
+        }
+        exec.status = 'paused';
+        exec.finalOutcome = `Rate limited (${limitPerMin}/min)`;
+        saveDurableExecution(exec);
+        return exec;
+      }
+      currentId = findNextEdge(graph, node.id, 'default')?.targetNodeId;
+      exec.currentNodeId = currentId;
+      continue;
+    }
+
+    // --- RETRY POLICY (APPLIED TO NEXT STEP) ---
+    if (node.kind === 'retry') {
+      activeRetryOverride = Math.min(3, Math.max(0, Number(cfg.maxRetries ?? workflow.settings?.maxRetries ?? 2)));
+      exec.nodeTraces.push({
+        nodeId: node.id,
+        nodeLabel: node.label,
+        nodeKind: node.kind,
+        status: 'completed',
+        startedAt: new Date(nodeStart).toISOString(),
+        finishedAt: new Date(nowFn().getTime()).toISOString(),
+        durationMs: 1,
+        attempts: 1,
+        output: { maxRetriesArmed: activeRetryOverride },
+      });
+      currentId = findNextEdge(graph, node.id, 'default')?.targetNodeId;
+      exec.currentNodeId = currentId;
+      continue;
+    }
+
+    // --- ERROR HANDLER (ARMS FALLBACK BRANCH) ---
+    if (node.kind === 'error_handler') {
+      activeErrorFallbackTarget =
+        (cfg.fallbackNodeId ? String(cfg.fallbackNodeId) : undefined) ||
+        findNextEdge(graph, node.id, 'error')?.targetNodeId;
+      exec.nodeTraces.push({
+        nodeId: node.id,
+        nodeLabel: node.label,
+        nodeKind: node.kind,
+        status: 'completed',
+        startedAt: new Date(nodeStart).toISOString(),
+        finishedAt: new Date(nowFn().getTime()).toISOString(),
+        durationMs: 1,
+        attempts: 1,
+        output: { fallbackArmed: activeErrorFallbackTarget || null },
       });
       currentId = findNextEdge(graph, node.id, 'default')?.targetNodeId;
       exec.currentNodeId = currentId;
@@ -813,6 +1369,8 @@ async function continueExecution(
       continue;
     }
 
+    const effectiveRetries = activeRetryOverride ?? node.retries;
+    activeRetryOverride = undefined;
     const res = await executeWorkflowAction(
       actionId,
       params,
@@ -830,8 +1388,9 @@ async function continueExecution(
         auditLogger: deps.auditLogger,
         outgoingDispatcher: deps.outgoingDispatcher,
         httpFetchOverride: deps.httpFetchOverride,
+        onEmitDomainEvent: deps.onEmitDomainEvent,
       },
-      { maxRetriesOverride: node.retries }
+      { maxRetriesOverride: effectiveRetries }
     );
 
     if (res.ok) {
@@ -873,12 +1432,20 @@ async function continueExecution(
         exec.currentNodeId = currentId;
         continue;
       }
+      if (activeErrorFallbackTarget) {
+        const fb = activeErrorFallbackTarget;
+        activeErrorFallbackTarget = undefined;
+        currentId = fb;
+        exec.currentNodeId = currentId;
+        continue;
+      }
       if (node.onError === 'skip_continue') {
         currentId = findNextEdge(graph, node.id, 'default')?.targetNodeId;
         exec.currentNodeId = currentId;
         continue;
       }
       exec.status = 'failed';
+      exec.failedNodeId = node.id;
       exec.error = res.error || `Action "${actionId}" failed.`;
       break;
     }
@@ -894,6 +1461,21 @@ async function continueExecution(
     exec.status = 'completed';
     exec.finalOutcome = exec.finalOutcome || 'Completed';
     exec.completedAt = new Date(nowFn().getTime()).toISOString();
+  }
+
+  if (exec.status === 'failed' && workflow.settings?.deadLetterQueueEnabled !== false) {
+    exec.deadLettered = true;
+    exec.deadLetterReason = exec.error || 'execution_failed';
+    deps.onEmitDomainEvent?.(
+      'system.workflow_failed',
+      {
+        failedWorkflowId: workflow.id,
+        failedExecutionId: exec.id,
+        failedNodeId: exec.failedNodeId,
+        error: exec.error,
+      },
+      `dlq:${exec.id}`
+    );
   }
 
   exec.variables = redactSensitiveData(liveVars) as Record<string, unknown>;
@@ -1058,4 +1640,147 @@ export function cancelWorkflowExecution(tenantId: string, execId: string): Durab
   exec.waitState = undefined;
   saveDurableExecution(exec);
   return exec;
+}
+
+/**
+ * Safely replays a failed/DLQ execution from its failed node (or an explicit node ID),
+ * preserving previous action outputs and idempotency keys so already-sent messages are not duplicated.
+ */
+export async function replayWorkflowExecution(
+  execId: string,
+  deps: GraphExecutionDeps,
+  options?: { fromNodeId?: string }
+): Promise<DurableWorkflowExecution | null> {
+  const source = getDurableExecution(deps.tenantId, execId);
+  if (!source) return null;
+  const wf = deps.store.workflows.find((w) => w.id === source.workflowId && w.tenantId === deps.tenantId);
+  if (!wf) return null;
+  const graph = resolveExecutionGraph(wf, source.pinnedVersion);
+  const startNodeId =
+    options?.fromNodeId ||
+    source.failedNodeId ||
+    source.currentNodeId ||
+    graph.nodes.find((n) => n.kind === 'trigger')?.id;
+  if (!startNodeId || !graph.nodes.some((n) => n.id === startNodeId)) {
+    return null;
+  }
+
+  const now = deps.nowOverride ? deps.nowOverride() : new Date();
+  const replayed: DurableWorkflowExecution = {
+    id: createExecutionId(),
+    tenantId: deps.tenantId,
+    workflowId: wf.id,
+    workflowName: wf.name,
+    pinnedVersion: source.pinnedVersion,
+    contactId: source.contactId,
+    contactName: source.contactName,
+    conversationId: source.conversationId,
+    triggerEvent: source.triggerEvent,
+    testMode: source.testMode,
+    status: 'running',
+    currentNodeId: startNodeId,
+    variables: JSON.parse(JSON.stringify(source.variables || {})),
+    actionOutputs: JSON.parse(JSON.stringify(source.actionOutputs || {})),
+    loopCounters: JSON.parse(JSON.stringify(source.loopCounters || {})),
+    executedIdempotencyKeys: [...(source.executedIdempotencyKeys || [])],
+    nodeTraces: [],
+    retryCount: (source.retryCount || 0) + 1,
+    replayedFromExecutionId: source.id,
+    replayedFromNodeId: startNodeId,
+    startedAt: now.toISOString(),
+    updatedAt: now.toISOString(),
+    durationMs: 0,
+  };
+  const liveVars = buildRuntimeVariableContext({
+    store: deps.store,
+    tenantId: deps.tenantId,
+    workflow: wf,
+    executionId: replayed.id,
+    triggerEvent: source.triggerEvent,
+    triggerPayload: ((source.variables.trigger as any)?.payload as Record<string, unknown>) || {},
+    contactId: source.contactId,
+    conversationId: source.conversationId,
+    actionOutputs: replayed.actionOutputs,
+    extraVars: (source.variables.vars as Record<string, unknown>) || {},
+  });
+  saveDurableExecution(replayed);
+  return continueExecution(replayed, wf, graph, liveVars, deps, { resumeFromWait: false });
+}
+
+/**
+ * Generates a structured plain-language explanation of any workflow graph for "Explain Workflow".
+ */
+export function explainWorkflowGraph(wf: Workflow): WorkflowExplainReport {
+  const graph = getWorkflowGraph(wf);
+  const triggers = graph.nodes.filter((n) => n.kind === 'trigger' && n.enabled !== false);
+  const enrollmentMode: 'OR' | 'AND' =
+    (wf.settings as any)?.enrollmentMode === 'AND' ||
+    triggers.some((t) => t.config?.enrollmentMode === 'AND')
+      ? 'AND'
+      : 'OR';
+  const integrations = new Set<string>();
+  const warnings: string[] = [];
+
+  const steps = graph.nodes
+    .filter((n) => n.kind !== 'trigger')
+    .map((n) => {
+      const outHandles = graph.edges.filter((e) => e.sourceNodeId === n.id).map((e) => e.sourceHandle || 'default');
+      if (n.actionId?.startsWith('drive.') || n.actionId?.includes('from_drive')) integrations.add('Google Drive');
+      if (n.actionId?.startsWith('whatsapp.') || n.actionId?.includes('whatsapp')) integrations.add('WhatsApp');
+      if (n.actionId?.startsWith('facebook.')) integrations.add('Facebook');
+      if (n.actionId?.startsWith('instagram.')) integrations.add('Instagram');
+      if (n.actionId?.startsWith('tiktok.')) integrations.add('TikTok');
+      if (n.actionId === 'http.request' || n.actionId === 'webhook.send' || n.kind === 'http_request') integrations.add('HTTP / Webhook');
+      if (n.actionId?.startsWith('ai.')) integrations.add('AI Provider');
+      if (n.enabled === false) warnings.push(`Step "${n.label}" is disabled.`);
+      return {
+        id: n.id,
+        kind: n.kind,
+        label: n.label,
+        summary: n.subtitle || n.actionId || n.kind,
+        branches: outHandles.length > 0 ? Array.from(new Set(outHandles)) : undefined,
+      };
+    });
+
+  const triggerSummaries = triggers.map((t) => ({
+    id: t.id,
+    eventType: String(t.config?.eventType || wf.triggerType || 'unknown'),
+    label: t.label,
+    summary: t.config?.specificTag
+      ? `Event ${t.config.eventType} (tag: ${t.config.specificTag})`
+      : String(t.config?.eventType || wf.triggerType || t.label),
+  }));
+
+  if (triggers.length === 0) {
+    warnings.push('No active trigger node configured.');
+  }
+
+  const safeguards: string[] = [
+    `Loop guard: max ${MAX_STEPS_PER_RUN} steps per run`,
+    `Sub-workflow recursion limit: ${MAX_SUBWORKFLOW_DEPTH} levels`,
+    `Dead Letter Queue: ${wf.settings?.deadLetterQueueEnabled !== false ? 'enabled' : 'disabled'}`,
+    `Rate limit: ${wf.settings?.rateLimitPerMinute || 60} runs/min`,
+    `Tenant isolation enforced`,
+  ];
+
+  const summaryText = `Workflow "${wf.name}" (v${wf.publishedVersion || wf.version}, ${wf.status}) starts when ${
+    triggerSummaries.length > 0
+      ? triggerSummaries.map((t) => t.summary).join(enrollmentMode === 'AND' ? ' AND ' : ' OR ')
+      : 'triggered'
+  }, then runs ${steps.length} step(s)${integrations.size > 0 ? ` using ${Array.from(integrations).join(', ')}` : ''}.`;
+
+  return {
+    workflowId: wf.id,
+    workflowName: wf.name,
+    version: wf.version,
+    publishedVersion: wf.publishedVersion,
+    status: wf.status,
+    enrollmentMode,
+    triggers: triggerSummaries,
+    steps,
+    integrationsUsed: Array.from(integrations),
+    safeguards,
+    warnings,
+    summaryText,
+  };
 }

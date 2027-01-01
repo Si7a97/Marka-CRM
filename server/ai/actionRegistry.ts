@@ -621,13 +621,15 @@ const REGISTRY: InternalAIAction[] = [
     execute: (args, ctx) => {
       const pipeline = args.pipelineId
         ? ctx.store.pipelines.find((p) => p.id === String(args.pipelineId) && p.tenantId === ctx.tenantId)
-        : ctx.store.pipelines.find((p) => p.tenantId === ctx.tenantId);
+        : ctx.store.pipelines.find((p) => p.tenantId === ctx.tenantId && p.status !== 'archived') ||
+          ctx.store.pipelines.find((p) => p.tenantId === ctx.tenantId);
       if (!pipeline || pipeline.stages.length === 0) {
         return { ok: false, error: 'No pipeline configured in this workspace.' };
       }
+      const fallbackStage = pipeline.stages.find((s) => s.status !== 'archived') || pipeline.stages[0];
       const stageId = args.stageId && pipeline.stages.some((s) => s.id === String(args.stageId))
         ? String(args.stageId)
-        : pipeline.stages[0].id;
+        : fallbackStage.id;
       const now = new Date().toISOString();
       const opp: Opportunity = {
         id: `opp_ai_${Date.now()}_${crypto.randomBytes(2).toString('hex')}`,

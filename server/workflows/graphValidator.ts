@@ -113,7 +113,8 @@ export function validateWorkflowGraph(
     if (visited.has(id)) return;
     visited.add(id);
     inStack.add(id);
-    const hasLoop = pathHasLoop || nodeMap.get(id)?.kind === 'loop';
+    const nodeKind = nodeMap.get(id)?.kind;
+    const hasLoop = pathHasLoop || nodeKind === 'loop' || nodeKind === 'for_each';
     for (const nxt of adjacency.get(id) || []) {
       dfsCycle(nxt, hasLoop);
     }
@@ -248,8 +249,84 @@ export function validateWorkflowGraph(
       }
     }
 
+    if (node.kind === 'switch') {
+      const cases = Array.isArray(cfg.cases) ? cfg.cases : [];
+      if (cases.length === 0) {
+        issues.push({
+          severity: 'warning',
+          code: 'switch_no_cases',
+          nodeId: node.id,
+          message: `Switch node "${node.label}" has no cases configured; only the default branch will run.`,
+        });
+      }
+    }
+
+    if (node.kind === 'for_each') {
+      if (!cfg.itemsPath || typeof cfg.itemsPath !== 'string' || !cfg.itemsPath.trim()) {
+        issues.push({
+          severity: 'error',
+          code: 'missing_foreach_path',
+          nodeId: node.id,
+          message: `For Each node "${node.label}" must specify an itemsPath (e.g. trigger.payload.items).`,
+        });
+      }
+      const maxItems = Number(cfg.maxItems ?? 50);
+      if (!Number.isFinite(maxItems) || maxItems < 1 || maxItems > 50) {
+        issues.push({
+          severity: 'error',
+          code: 'invalid_foreach_bound',
+          nodeId: node.id,
+          message: `For Each node "${node.label}" must keep maxItems between 1 and 50.`,
+        });
+      }
+    }
+
+    if (node.kind === 'transform') {
+      const targetVar = String(cfg.targetVar || '').trim();
+      if (!targetVar) {
+        issues.push({
+          severity: 'error',
+          code: 'missing_transform_target',
+          nodeId: node.id,
+          message: `Transform node "${node.label}" requires a targetVar name.`,
+        });
+      } else if (/(__proto__|constructor|prototype)/.test(targetVar)) {
+        issues.push({
+          severity: 'error',
+          code: 'invalid_transform_target',
+          nodeId: node.id,
+          message: `Transform node "${node.label}" uses a forbidden variable name: "${targetVar}".`,
+        });
+      }
+    }
+
+    if (node.kind === 'jump_to_goal') {
+      const targetId = String(cfg.targetGoalNodeId || '').trim();
+      const targetNode = targetId ? nodeMap.get(targetId) : undefined;
+      if (!targetNode || targetNode.kind !== 'goal') {
+        issues.push({
+          severity: 'error',
+          code: 'invalid_goal_target',
+          nodeId: node.id,
+          message: `Jump to Goal node "${node.label}" must target an existing Goal node in this workflow.`,
+        });
+      }
+    }
+
+    if (node.kind === 'sub_workflow') {
+      const targetWfId = String(cfg.targetWorkflowId || '').trim();
+      if (!targetWfId) {
+        issues.push({
+          severity: 'error',
+          code: 'missing_sub_workflow_target',
+          nodeId: node.id,
+          message: `Sub-Workflow node "${node.label}" must select a target workflow.`,
+        });
+      }
+    }
+
     if (
-      (node.kind === 'if_else' || node.kind === 'condition' || node.kind === 'business_hours') &&
+      (node.kind === 'if_else' || node.kind === 'condition' || node.kind === 'business_hours' || node.kind === 'switch') &&
       outEdges.length === 0
     ) {
       issues.push({

@@ -217,6 +217,7 @@ import {
   reassignMessageSourcesConversation,
   recordPublishedPost,
   recordWebhookEvent,
+  registerSocialContentExecutor,
   removeContactIdentity,
   saveContentItem,
   saveSocialAccount,
@@ -4235,6 +4236,8 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
 
     runningContentIds.add(itemId);
     try {
+      const prevStatus = item.status;
+      const newlyPublishedTargets: Array<{ accountId: string; platform: string; externalPostId?: string; permalink?: string }> = [];
       const nowIso = new Date().toISOString();
       item.status = 'publishing';
       item.lastRunAt = nowIso;
@@ -4275,6 +4278,12 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
           target.externalPostId = result.id;
           target.permalink = result.permalink;
           target.publishedAt = new Date().toISOString();
+          newlyPublishedTargets.push({
+            accountId: account.id,
+            platform: account.platform,
+            externalPostId: result.id,
+            permalink: result.permalink,
+          });
           pushSyncLog({
             tenantId: item.tenantId,
             accountId: account.id,
@@ -4362,12 +4371,52 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         } catch {
           // non-fatal
         }
+      } else if (
+        (item.status === 'published' || item.status === 'partial') &&
+        newlyPublishedTargets.length > 0 &&
+        prevStatus !== 'published' &&
+        prevStatus !== 'partial'
+      ) {
+        try {
+          const publishedTargets = item.targets
+            .filter((t) => t.status === 'published')
+            .map((t) => ({
+              accountId: t.accountId,
+              platform: t.platform,
+              externalPostId: t.externalPostId,
+              permalink: t.permalink,
+            }));
+          const primaryTarget = publishedTargets[0];
+          publishEvent(
+            storeGetter(),
+            {
+              eventName: 'social.post_published',
+              tenantId: item.tenantId,
+              idempotencyKey: `social_published:${item.id}`,
+              source: 'crm',
+              origin: 'system',
+              payload: {
+                contentId: item.id,
+                status: item.status,
+                platform: primaryTarget?.platform || '',
+                externalPostId: primaryTarget?.externalPostId || '',
+                platforms: Array.from(new Set(publishedTargets.map((t) => t.platform))),
+                publishedTargets,
+              },
+            },
+            { saveStore: storeSaver }
+          );
+        } catch {
+          // non-fatal
+        }
       }
       return item;
     } finally {
       runningContentIds.delete(itemId);
     }
   };
+
+  registerSocialContentExecutor(executeContentItem);
 
   // Real server-side scheduler for scheduled social posts (persisted in app_meta)
   const schedulerInterval = setInterval(() => {
@@ -4387,6 +4436,9 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     const rawStatus = String(req.query.status || '').trim();
     const validStatuses = new Set<SocialContentStatus>([
       'draft',
+      'pending_approval',
+      'approved',
+      'rejected',
       'scheduled',
       'publishing',
       'published',
@@ -4733,6 +4785,71 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to retry social content.' });
     }
+  });
+
+  app.post('/api/v1/social/content/:id/submit-approval', requireAuth, requireSocialOperations, (req, res) => {
+    const auth = req.auth!;
+    const item = findContentItemById(String(req.params.id || ''));
+    if (!item || item.tenantId !== auth.tenantId) {
+      return res.status(404).json({ error: 'Content item not found.' });
+    }
+    const now = new Date().toISOString();
+    const approverUserId = String(req.body?.approverUserId || '').trim() || undefined;
+    item.status = 'pending_approval';
+    item.approval = {
+      status: 'pending',
+      requestedBy: auth.name,
+      requestedAt: now,
+      approverUserId,
+    };
+    item.updatedAt = now;
+    saveContentItem(item);
+    publishRealtimeEvent({ tenantId: auth.tenantId, type: 'resync', payload: { resource: 'social' } });
+    return res.json({ item: decorateContentItemForClient(item) });
+  });
+
+  app.post('/api/v1/social/content/:id/approve', requireAuth, requireSocialOperations, (req, res) => {
+    const auth = req.auth!;
+    const item = findContentItemById(String(req.params.id || ''));
+    if (!item || item.tenantId !== auth.tenantId) {
+      return res.status(404).json({ error: 'Content item not found.' });
+    }
+    const now = new Date().toISOString();
+    item.status = item.scheduledFor ? 'scheduled' : 'approved';
+    item.approval = {
+      ...(item.approval || { status: 'approved' }),
+      status: 'approved',
+      reviewedBy: auth.name,
+      reviewedByUserId: auth.id,
+      reviewedAt: now,
+      note: String(req.body?.note || '').trim() || undefined,
+    };
+    item.updatedAt = now;
+    saveContentItem(item);
+    publishRealtimeEvent({ tenantId: auth.tenantId, type: 'resync', payload: { resource: 'social' } });
+    return res.json({ item: decorateContentItemForClient(item) });
+  });
+
+  app.post('/api/v1/social/content/:id/reject', requireAuth, requireSocialOperations, (req, res) => {
+    const auth = req.auth!;
+    const item = findContentItemById(String(req.params.id || ''));
+    if (!item || item.tenantId !== auth.tenantId) {
+      return res.status(404).json({ error: 'Content item not found.' });
+    }
+    const now = new Date().toISOString();
+    item.status = 'rejected';
+    item.approval = {
+      ...(item.approval || { status: 'rejected' }),
+      status: 'rejected',
+      reviewedBy: auth.name,
+      reviewedByUserId: auth.id,
+      reviewedAt: now,
+      note: String(req.body?.note || '').trim() || undefined,
+    };
+    item.updatedAt = now;
+    saveContentItem(item);
+    publishRealtimeEvent({ tenantId: auth.tenantId, type: 'resync', payload: { resource: 'social' } });
+    return res.json({ item: decorateContentItemForClient(item) });
   });
 
   app.get('/api/v1/social/accounts/:id/insights', requireAuth, requireSettingsView, async (req, res) => {

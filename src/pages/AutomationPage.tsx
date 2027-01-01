@@ -1,11 +1,16 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
+  Archive,
   CheckCircle2,
   Copy,
+  FolderInput,
   History,
   Loader2,
+  PanelLeftClose,
+  PanelLeftOpen,
   Pause,
+  Pencil,
   Play,
   Plus,
   Redo2,
@@ -34,6 +39,7 @@ import type {
   WorkflowActionDefinitionPublic,
   WorkflowConnectedAccountSummary,
   WorkflowExecution,
+  WorkflowFolder,
   WorkflowGraphDefinition,
   WorkflowNode,
   WorkflowNodeKind,
@@ -58,6 +64,13 @@ import {
   VersionHistoryModal,
 } from '../components/workflows/WorkflowModals.tsx';
 import {
+  DeleteWorkflowModal,
+  type FolderSelection,
+  MoveWorkflowModal,
+  RenameWorkflowModal,
+  WorkflowOrganizerSidebar,
+} from '../components/workflows/WorkflowOrganizerSidebar.tsx';
+import {
   AutomationTemplatesPanel,
   WorkflowExplainModal,
 } from '../components/productivity/AutomationEnhancements.tsx';
@@ -78,6 +91,7 @@ interface AutomationPageProps {
   onUpdateWorkflow: (id: string, body: Partial<Workflow>) => Promise<void>;
   onDuplicateWorkflow: (id: string) => Promise<void>;
   onDeleteWorkflow: (id: string) => Promise<void>;
+  onWorkflowChanged?: (wf: Workflow) => void;
   onTestRunWorkflow: (id: string, payload?: Record<string, any>) => Promise<WorkflowExecution>;
   onWorkflowInstalled?: (wf: Workflow) => void;
   onExecutionRetried?: (exec: WorkflowExecution) => void;
@@ -96,6 +110,7 @@ export function AutomationPage({
   onCreateWorkflow,
   onDuplicateWorkflow,
   onDeleteWorkflow,
+  onWorkflowChanged,
   onWorkflowInstalled,
   onToast,
 }: AutomationPageProps) {
@@ -104,6 +119,13 @@ export function AutomationPage({
   const [selectedWorkflowId, setSelectedWorkflowId] = useState(workflows[0]?.id || '');
   const [explainWorkflowId, setExplainWorkflowId] = useState<string | null>(null);
   const [retryingExecId, setRetryingExecId] = useState<string | null>(null);
+  // Workflow folders & organization state
+  const [folders, setFolders] = useState<WorkflowFolder[]>([]);
+  const [selectedFolder, setSelectedFolder] = useState<FolderSelection>('all');
+  const [showOrganizer, setShowOrganizer] = useState(true);
+  const [renameTarget, setRenameTarget] = useState<Workflow | null>(null);
+  const [moveTarget, setMoveTarget] = useState<Workflow | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<Workflow | null>(null);
 
   // Registry & metadata
   const [actions, setActions] = useState<WorkflowActionDefinitionPublic[]>([]);
@@ -156,6 +178,76 @@ export function AutomationPage({
   const toast = (msg: string) => {
     setStatusMsg(msg);
     setTimeout(() => setStatusMsg((prev) => (prev === msg ? null : prev)), 4000);
+  };
+
+  const loadFolders = useCallback(async () => {
+    try {
+      const res = await api.listWorkflowFolders(tenantId);
+      setFolders(res.folders || []);
+    } catch {
+      // non-fatal
+    }
+  }, [tenantId]);
+
+  useEffect(() => {
+    void loadFolders();
+  }, [loadFolders]);
+
+  const handleCreateFolder = async (data: { name: string; description?: string; color?: string; parentId?: string | null }) => {
+    const res = await api.createWorkflowFolder(tenantId, data);
+    setFolders((prev) => [...prev, res.folder]);
+    toast(isAr ? `تم إنشاء المجلد "${res.folder.name}"` : `Created folder "${res.folder.name}"`);
+  };
+
+  const handleUpdateFolder = async (
+    folderId: string,
+    data: { name?: string; description?: string | null; color?: string | null; parentId?: string | null }
+  ) => {
+    const res = await api.updateWorkflowFolder(tenantId, folderId, data);
+    setFolders((prev) => prev.map((f) => (f.id === folderId ? res.folder : f)));
+    toast(isAr ? `تم تحديث المجلد "${res.folder.name}"` : `Updated folder "${res.folder.name}"`);
+  };
+
+  const handleDeleteFolder = async (folderId: string) => {
+    const res = await api.deleteWorkflowFolder(tenantId, folderId);
+    setFolders((prev) => prev.filter((f) => f.id !== folderId));
+    // Reflect workflows moved safely to General (null) without deleting any workflow
+    for (const wf of workflows) {
+      if (wf.folderId === folderId) {
+        onWorkflowChanged?.({ ...wf, folderId: null });
+      }
+    }
+    await loadFolders();
+    toast(
+      isAr
+        ? `تم حذف المجلد "${res.folderName}" ونقل ${res.movedWorkflowsCount} workflow إلى عام.`
+        : `Deleted "${res.folderName}" and moved ${res.movedWorkflowsCount} workflow(s) to General.`
+    );
+  };
+
+  const handleRenameWorkflow = async (workflowId: string, nextName: string) => {
+    const res = await api.renameWorkflow(tenantId, workflowId, nextName);
+    onWorkflowChanged?.(res.workflow);
+    toast(isAr ? `تمت إعادة التسمية إلى "${res.workflow.name}"` : `Renamed to "${res.workflow.name}"`);
+  };
+
+  const handleMoveWorkflow = async (workflowId: string, folderId: string | null) => {
+    const res = await api.moveWorkflowToFolder(tenantId, workflowId, folderId);
+    onWorkflowChanged?.(res.workflow);
+    const destName = folderId ? folders.find((f) => f.id === folderId)?.name || 'Folder' : isAr ? 'عام' : 'General';
+    toast(isAr ? `تم النقل إلى "${destName}"` : `Moved to "${destName}"`);
+  };
+
+  const handleArchiveWorkflow = async (workflowId: string) => {
+    const res = await api.archiveWorkflow(tenantId, workflowId);
+    onWorkflowChanged?.(res.workflow);
+    toast(isAr ? 'تمت أرشفة الـ Workflow.' : 'Workflow archived.');
+  };
+
+  const handleRestoreWorkflow = async (workflowId: string) => {
+    const res = await api.restoreWorkflow(tenantId, workflowId);
+    onWorkflowChanged?.(res.workflow);
+    toast(isAr ? 'تمت استعادة الـ Workflow (بحالة متوقف).' : 'Workflow restored (paused).');
   };
 
   // Load dynamic Actions, Events, Webhooks, Executions, Contacts
@@ -548,10 +640,19 @@ export function AutomationPage({
 
           {section === 'builder' && (
             <>
+              <button
+                type="button"
+                onClick={() => setShowOrganizer((v) => !v)}
+                className="p-1.5 rounded-lg border cursor-pointer"
+                style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-text-secondary)' }}
+                title={showOrganizer ? (isAr ? 'إخفاء المجلدات' : 'Hide Folders') : (isAr ? 'إظهار المجلدات' : 'Show Folders')}
+              >
+                {showOrganizer ? <PanelLeftClose className="w-3.5 h-3.5" /> : <PanelLeftOpen className="w-3.5 h-3.5" />}
+              </button>
               <select
                 value={activeWorkflow?.id || ''}
                 onChange={(e) => setSelectedWorkflowId(e.target.value)}
-                className="px-2.5 py-1.5 rounded-lg border text-xs font-medium max-w-[240px]"
+                className="px-2.5 py-1.5 rounded-lg border text-xs font-medium max-w-[220px]"
                 style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
               >
                 {workflows.map((w) => (
@@ -560,12 +661,36 @@ export function AutomationPage({
                   </option>
                 ))}
               </select>
+              {activeWorkflow && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setRenameTarget(activeWorkflow)}
+                    className="px-2 py-1.5 rounded-lg border text-xs inline-flex items-center gap-1 cursor-pointer"
+                    style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-text-secondary)' }}
+                    title={isAr ? 'إعادة تسمية الـ Workflow' : 'Rename Workflow'}
+                  >
+                    <Pencil className="w-3 h-3" />
+                    <span className="hidden sm:inline">{isAr ? 'تسمية' : 'Rename'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMoveTarget(activeWorkflow)}
+                    className="p-1.5 rounded-lg border cursor-pointer"
+                    style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-text-secondary)' }}
+                    title={isAr ? 'نقل إلى مجلد' : 'Move to Folder'}
+                  >
+                    <FolderInput className="w-3.5 h-3.5" />
+                  </button>
+                </>
+              )}
               <button
                 type="button"
                 onClick={() =>
                   void onCreateWorkflow({
                     name: `Workflow ${workflows.length + 1}`,
                     triggerType: 'message.incoming.received',
+                    folderId: selectedFolder !== 'all' && selectedFolder !== 'general' ? selectedFolder : null,
                   })
                 }
                 className="px-2.5 py-1.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1 cursor-pointer"
@@ -602,10 +727,19 @@ export function AutomationPage({
             <button type="button" onClick={() => setShowVersionsModal(true)} className="px-2 py-1.5 rounded border text-xs inline-flex items-center gap-1 cursor-pointer" style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-text-secondary)' }}>
               <History className="w-3.5 h-3.5" /> v{activeWorkflow.version}
             </button>
-            <button type="button" onClick={() => void onDuplicateWorkflow(activeWorkflow.id)} className="p-1.5 rounded border cursor-pointer" style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-text-secondary)' }} title="Duplicate">
+            <button type="button" onClick={() => void onDuplicateWorkflow(activeWorkflow.id)} className="p-1.5 rounded border cursor-pointer" style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-text-secondary)' }} title={isAr ? 'نسخ' : 'Duplicate'}>
               <Copy className="w-3.5 h-3.5" />
             </button>
-            <button type="button" onClick={() => void onDeleteWorkflow(activeWorkflow.id)} className="p-1.5 rounded border cursor-pointer" style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-danger)' }} title="Delete">
+            {activeWorkflow.status === 'archived' ? (
+              <button type="button" onClick={() => void handleRestoreWorkflow(activeWorkflow.id)} className="p-1.5 rounded border cursor-pointer" style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-success)' }} title={isAr ? 'استعادة' : 'Restore'}>
+                <RotateCcw className="w-3.5 h-3.5" />
+              </button>
+            ) : (
+              <button type="button" onClick={() => void handleArchiveWorkflow(activeWorkflow.id)} className="p-1.5 rounded border cursor-pointer" style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-text-secondary)' }} title={isAr ? 'أرشفة' : 'Archive'}>
+                <Archive className="w-3.5 h-3.5" />
+              </button>
+            )}
+            <button type="button" onClick={() => setDeleteTarget(activeWorkflow)} className="p-1.5 rounded border cursor-pointer" style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-danger)' }} title={isAr ? 'حذف' : 'Delete'}>
               <Trash2 className="w-3.5 h-3.5" />
             </button>
             <button type="button" onClick={() => void handleValidate()} className="px-2.5 py-1.5 rounded border text-xs font-medium inline-flex items-center gap-1 cursor-pointer" style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}>
@@ -627,7 +761,29 @@ export function AutomationPage({
       </div>
 
       {/* Main Content */}
-      <div className="flex-1 min-h-0 overflow-hidden p-3 flex flex-col gap-2">
+      <div className="flex-1 min-h-0 overflow-hidden flex">
+        {section === 'builder' && showOrganizer && (
+          <WorkflowOrganizerSidebar
+            lang={lang}
+            folders={folders}
+            workflows={workflows}
+            selectedFolder={selectedFolder}
+            selectedWorkflowId={activeWorkflow?.id || ''}
+            onSelectFolder={setSelectedFolder}
+            onSelectWorkflow={setSelectedWorkflowId}
+            onCreateFolder={handleCreateFolder}
+            onUpdateFolder={handleUpdateFolder}
+            onDeleteFolder={handleDeleteFolder}
+            onMoveWorkflow={handleMoveWorkflow}
+            onRequestRenameWorkflow={setRenameTarget}
+            onRequestMoveWorkflow={setMoveTarget}
+            onDuplicateWorkflow={onDuplicateWorkflow}
+            onArchiveWorkflow={handleArchiveWorkflow}
+            onRestoreWorkflow={handleRestoreWorkflow}
+            onRequestDeleteWorkflow={setDeleteTarget}
+          />
+        )}
+        <div className="flex-1 min-w-0 min-h-0 overflow-hidden p-3 flex flex-col gap-2">
         {section === 'builder' && (
           <>
             {migratedBanner && (
@@ -691,6 +847,7 @@ export function AutomationPage({
                     pipelines={pipelines}
                     workflows={workflows}
                     connectedAccounts={connectedAccounts}
+                    tenantId={tenantId}
                     trace={traceByNodeId.get(selectedNode.id)}
                     onUpdateNode={handleUpdateNode}
                     onDuplicateNode={handleDuplicateNode}
@@ -777,11 +934,38 @@ export function AutomationPage({
                     >
                       Inspect Trace
                     </button>
+                    {ex.deadLettered && (
+                      <span
+                        className="px-2 py-0.5 rounded border text-[10px] font-semibold"
+                        style={{ borderColor: 'var(--ar-danger)', color: 'var(--ar-danger)' }}
+                      >
+                        DLQ
+                      </span>
+                    )}
+                    {ex.replayedFromExecutionId && (
+                      <span
+                        className="px-2 py-0.5 rounded border text-[10px] font-medium"
+                        style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-text-muted)' }}
+                      >
+                        {isAr ? 'معاد تشغيله' : 'Replayed'}
+                      </span>
+                    )}
                     {ex.status === 'failed' && (
                       <button
                         type="button"
                         disabled={retryingExecId === ex.id}
-                        onClick={() => void handleRetryExecution(ex.id)}
+                        onClick={async () => {
+                          setRetryingExecId(ex.id);
+                          try {
+                            const res = await api.replayWorkflowV2Execution(tenantId, ex.id, ex.failedNodeId);
+                            setActiveTrace(res.execution);
+                            await loadRegistries();
+                          } catch {
+                            await handleRetryExecution(ex.id);
+                          } finally {
+                            setRetryingExecId(null);
+                          }
+                        }}
                         className="px-2.5 py-1 rounded border text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
                         style={{ borderColor: 'var(--ar-primary)', color: 'var(--ar-primary-ink)', backgroundColor: 'var(--ar-primary-soft)' }}
                       >
@@ -790,7 +974,7 @@ export function AutomationPage({
                         ) : (
                           <RotateCcw className="w-3 h-3" />
                         )}
-                        {isAr ? 'إعادة المحاولة' : 'Retry'}
+                        {isAr ? 'إعادة من نقطة الفشل' : 'Replay Failed Node'}
                       </button>
                     )}
                     {(ex.status === 'waiting' || ex.status === 'running') && (
@@ -896,6 +1080,7 @@ export function AutomationPage({
             />
           </div>
         )}
+        </div>
       </div>
 
       {validationResult && (
@@ -913,6 +1098,33 @@ export function AutomationPage({
           versions={versions}
           onRestore={handleRestoreVersion}
           onClose={() => setShowVersionsModal(false)}
+        />
+      )}
+      {renameTarget && (
+        <RenameWorkflowModal
+          workflow={renameTarget}
+          lang={lang}
+          onClose={() => setRenameTarget(null)}
+          onSubmit={handleRenameWorkflow}
+        />
+      )}
+      {moveTarget && (
+        <MoveWorkflowModal
+          workflow={moveTarget}
+          folders={folders}
+          lang={lang}
+          onClose={() => setMoveTarget(null)}
+          onSubmit={handleMoveWorkflow}
+        />
+      )}
+      {deleteTarget && (
+        <DeleteWorkflowModal
+          tenantId={tenantId}
+          workflow={deleteTarget}
+          lang={lang}
+          onClose={() => setDeleteTarget(null)}
+          onArchive={handleArchiveWorkflow}
+          onConfirmDelete={onDeleteWorkflow}
         />
       )}
       <WorkflowExplainModal

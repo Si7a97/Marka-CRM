@@ -10,6 +10,8 @@ import {
   HardDrive,
   Loader2,
   Plus,
+  Search,
+  Tag as TagIcon,
   Trash2,
   X,
 } from 'lucide-react';
@@ -31,6 +33,7 @@ import type {
 } from '../../types.ts';
 import { ConditionGroupBuilder, createEmptyConditionGroup } from '../ConditionGroupBuilder.tsx';
 import { MarkaFilePickerModal } from '../storage/MarkaFilePickerModal.tsx';
+import { api } from '../../lib/api.ts';
 
 interface NodeConfigDrawerProps {
   node: WorkflowNode;
@@ -42,6 +45,7 @@ interface NodeConfigDrawerProps {
   pipelines: Pipeline[];
   workflows: Workflow[];
   connectedAccounts?: WorkflowConnectedAccountSummary[];
+  tenantId?: string;
   trace?: DurableNodeExecutionTrace;
   onUpdateNode: (nodeId: string, patch: Partial<WorkflowNode>) => void;
   onDuplicateNode?: (nodeId: string) => void;
@@ -63,6 +67,7 @@ export function NodeConfigDrawer({
   pipelines,
   workflows,
   connectedAccounts = [],
+  tenantId,
   trace,
   onUpdateNode,
   onDuplicateNode,
@@ -73,6 +78,11 @@ export function NodeConfigDrawer({
   const [varPickerFieldKey, setVarPickerFieldKey] = useState<string | null>(null);
   const [storagePickerFieldKey, setStoragePickerFieldKey] = useState<string | null>(null);
   const [testingAction, setTestingAction] = useState(false);
+  const [tagSearch, setTagSearch] = useState<Record<string, string>>({});
+  const [newTagName, setNewTagName] = useState('');
+  const [creatingTag, setCreatingTag] = useState(false);
+  const [tagCreateError, setTagCreateError] = useState<string | null>(null);
+  const [createdTags, setCreatedTags] = useState<Tag[]>([]);
   const [actionTestResult, setActionTestResult] = useState<{
     ok: boolean;
     output?: Record<string, unknown>;
@@ -169,6 +179,19 @@ export function NodeConfigDrawer({
         ? actionDef.requiredScopes.filter((s) => !(selectedAccount.grantedScopes || []).includes(s))
         : [];
 
+    const mergedTags = (() => {
+      const seen = new Set<string>();
+      const out: Tag[] = [];
+      for (const t of [...tags, ...createdTags]) {
+        const key = t.name.toLowerCase();
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push(t);
+        }
+      }
+      return out;
+    })();
+
     const dynamicOptions = (() => {
       if (field.options) return field.options;
       if (field.dynamicSource === 'social_accounts') {
@@ -177,13 +200,57 @@ export function NodeConfigDrawer({
           label: `${a.accountName}${a.accountType === 'instagram_login' ? ' (IG Login)' : ''} — ${a.status}`,
         }));
       }
-      if (field.dynamicSource === 'tags') return tags.map((t) => ({ value: t.name, label: t.name }));
+      if (field.dynamicSource === 'tags') return mergedTags.map((t) => ({ value: t.name, label: t.name }));
       if (field.dynamicSource === 'users') return users.map((u) => ({ value: u.id, label: u.name }));
-      if (field.dynamicSource === 'pipelines') return pipelines.map((p) => ({ value: p.id, label: p.name }));
-      if (field.dynamicSource === 'stages') return pipelines.flatMap((p) => p.stages.map((s) => ({ value: s.id, label: `${p.name} → ${s.name}` })));
+      if (field.dynamicSource === 'pipelines') {
+        return pipelines
+          .filter((p) => p.status !== 'archived' || p.id === String(rawVal || ''))
+          .map((p) => ({ value: p.id, label: p.status === 'archived' ? `${p.name} (Archived)` : p.name }));
+      }
+      if (field.dynamicSource === 'stages') {
+        return pipelines
+          .filter((p) => p.status !== 'archived')
+          .flatMap((p) =>
+            p.stages
+              .filter((s) => s.status !== 'archived' || s.id === String(rawVal || ''))
+              .map((s) => ({
+                value: s.id,
+                label: `${p.name} → ${s.name}${s.status === 'archived' ? ' (Archived)' : ''}`,
+              }))
+          );
+      }
       if (field.dynamicSource === 'workflows') return workflows.map((w) => ({ value: w.id, label: w.name }));
       return null;
     })();
+
+    const handleInlineCreateTag = async (fieldKey: string, isMulti: boolean) => {
+      const trimmed = newTagName.trim();
+      if (!trimmed || !tenantId || creatingTag) return;
+      setCreatingTag(true);
+      setTagCreateError(null);
+      try {
+        const res = await api.createTag(tenantId, trimmed, '#6366F1');
+        if (res.tag) {
+          setCreatedTags((prev) => [...prev, res.tag]);
+          if (isMulti) {
+            const existing = String(cfg.params?.[fieldKey] ?? cfg[fieldKey] ?? '')
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean);
+            if (!existing.some((x) => x.toLowerCase() === res.tag.name.toLowerCase())) {
+              setActionParam(fieldKey, [...existing, res.tag.name].join(', '));
+            }
+          } else {
+            setActionParam(fieldKey, res.tag.name);
+          }
+          setNewTagName('');
+        }
+      } catch (err: any) {
+        setTagCreateError(err?.message || 'Failed to create tag');
+      } finally {
+        setCreatingTag(false);
+      }
+    };
 
     return (
       <div key={field.key} className="space-y-1">
@@ -218,7 +285,118 @@ export function NodeConfigDrawer({
           </div>
         </div>
 
-        {field.type === 'boolean' ? (
+        {field.dynamicSource === 'tags' ? (
+          (() => {
+            const isMulti = /tags$/i.test(field.key) || field.key === 'tagList' || field.key === 'newTags';
+            const q = (tagSearch[field.key] || '').trim().toLowerCase();
+            const currentStr = Array.isArray(rawVal) ? rawVal.join(', ') : String(rawVal ?? '');
+            const selectedSet = new Set(
+              isMulti
+                ? currentStr.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)
+                : currentStr.trim()
+                ? [currentStr.trim().toLowerCase()]
+                : []
+            );
+            const filteredTags = mergedTags.filter((t) => !q || t.name.toLowerCase().includes(q));
+            const toggleTag = (name: string) => {
+              if (!isMulti) {
+                setActionParam(field.key, name);
+                return;
+              }
+              const list = currentStr.split(',').map((s) => s.trim()).filter(Boolean);
+              const idx = list.findIndex((x) => x.toLowerCase() === name.toLowerCase());
+              if (idx >= 0) list.splice(idx, 1);
+              else list.push(name);
+              setActionParam(field.key, list.join(', '));
+            };
+            return (
+              <div className="space-y-1.5 rounded-lg border p-2" style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)' }}>
+                <input
+                  type="text"
+                  value={currentStr}
+                  onChange={(e) => setActionParam(field.key, e.target.value)}
+                  placeholder={isMulti ? 'tag1, tag2 or {{...}}' : 'Select tag or {{...}}'}
+                  dir="auto"
+                  className="w-full px-2 py-1 rounded border text-xs"
+                  style={{ backgroundColor: 'var(--ar-surface)', borderColor: 'var(--ar-border-subtle)', color: 'var(--ar-text)' }}
+                />
+                <div className="relative">
+                  <Search className="w-3 h-3 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" style={{ color: 'var(--ar-text-muted)' }} />
+                  <input
+                    type="text"
+                    value={tagSearch[field.key] || ''}
+                    onChange={(e) => setTagSearch((prev) => ({ ...prev, [field.key]: e.target.value }))}
+                    placeholder="Search tags..."
+                    className="w-full pl-6 pr-2 py-1 rounded border text-[11px]"
+                    style={{ backgroundColor: 'var(--ar-surface)', borderColor: 'var(--ar-border-subtle)', color: 'var(--ar-text)' }}
+                  />
+                </div>
+                <div className="flex flex-wrap gap-1 max-h-[110px] overflow-y-auto">
+                  {filteredTags.length === 0 ? (
+                    <span className="text-[10px] px-1 py-0.5" style={{ color: 'var(--ar-text-muted)' }}>
+                      No matching tags.
+                    </span>
+                  ) : (
+                    filteredTags.map((t) => {
+                      const active = selectedSet.has(t.name.toLowerCase());
+                      return (
+                        <button
+                          key={t.id || t.name}
+                          type="button"
+                          onClick={() => toggleTag(t.name)}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] border cursor-pointer transition-opacity hover:opacity-90"
+                          style={{
+                            borderColor: active ? (t.color || 'var(--ar-primary)') : 'var(--ar-border)',
+                            backgroundColor: active ? (t.color || 'var(--ar-primary)') : 'var(--ar-surface)',
+                            color: active ? '#FFFFFF' : 'var(--ar-text)',
+                          }}
+                        >
+                          <TagIcon className="w-2.5 h-2.5" />
+                          {t.name}
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+                {tenantId && (
+                  <div className="pt-1 border-t space-y-1" style={{ borderColor: 'var(--ar-border-subtle)' }}>
+                    <div className="flex items-center gap-1">
+                      <input
+                        type="text"
+                        value={newTagName}
+                        onChange={(e) => setNewTagName(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void handleInlineCreateTag(field.key, isMulti);
+                          }
+                        }}
+                        placeholder="New tag name..."
+                        className="flex-1 min-w-0 px-2 py-1 rounded border text-[11px]"
+                        style={{ backgroundColor: 'var(--ar-surface)', borderColor: 'var(--ar-border-subtle)', color: 'var(--ar-text)' }}
+                      />
+                      <button
+                        type="button"
+                        disabled={!newTagName.trim() || creatingTag}
+                        onClick={() => void handleInlineCreateTag(field.key, isMulti)}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded text-[10px] font-medium cursor-pointer disabled:opacity-50"
+                        style={{ backgroundColor: 'var(--ar-primary)', color: '#FFFFFF' }}
+                      >
+                        {creatingTag ? <Loader2 className="w-2.5 h-2.5 animate-spin" /> : <Plus className="w-2.5 h-2.5" />}
+                        Create
+                      </button>
+                    </div>
+                    {tagCreateError && (
+                      <div className="text-[10px]" style={{ color: 'var(--ar-danger)' }}>
+                        {tagCreateError}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })()
+        ) : field.type === 'boolean' ? (
           <label className="inline-flex items-center gap-2 text-xs cursor-pointer" style={{ color: 'var(--ar-text)' }}>
             <input type="checkbox" checked={Boolean(rawVal)} onChange={(e) => setActionParam(field.key, e.target.checked)} />
             <span>{rawVal ? 'True' : 'False'}</span>
@@ -711,6 +889,187 @@ export function NodeConfigDrawer({
                 )}
               </div>
             )}
+          </div>
+        )}
+
+        {/* SWITCH / MULTI-BRANCH */}
+        {node.kind === 'switch' && (
+          <div className="space-y-2 border-t pt-3" style={{ borderColor: 'var(--ar-border-subtle)' }}>
+            <div className="text-[11px] font-semibold" style={{ color: 'var(--ar-text)' }}>Switch Cases</div>
+            <input
+              value={String(cfg.field || '')}
+              onChange={(e) => setCfg({ field: e.target.value })}
+              placeholder="Field path (e.g. contact.leadStatus)"
+              className="w-full px-2.5 py-1.5 rounded-lg border text-xs font-mono"
+              style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+            />
+            {((Array.isArray(cfg.cases) ? cfg.cases : []) as Array<{ id: string; label: string; value: string }>).map((c, idx) => (
+              <div key={c.id || idx} className="grid grid-cols-2 gap-1.5">
+                <input
+                  value={c.label || ''}
+                  placeholder="Label"
+                  onChange={(e) => {
+                    const next = [...(cfg.cases || [])];
+                    next[idx] = { ...next[idx], label: e.target.value };
+                    setCfg({ cases: next });
+                  }}
+                  className="px-2 py-1 rounded border text-xs"
+                  style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+                />
+                <input
+                  value={c.value || ''}
+                  placeholder="Match value"
+                  onChange={(e) => {
+                    const next = [...(cfg.cases || [])];
+                    next[idx] = { ...next[idx], value: e.target.value };
+                    setCfg({ cases: next });
+                  }}
+                  className="px-2 py-1 rounded border text-xs font-mono"
+                  style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+                />
+              </div>
+            ))}
+            <button
+              type="button"
+              onClick={() => {
+                const cases = Array.isArray(cfg.cases) ? cfg.cases : [];
+                setCfg({ cases: [...cases, { id: `case_${Date.now()}`, label: `Case ${cases.length + 1}`, value: '' }] });
+              }}
+              className="px-2.5 py-1 rounded border text-[11px] font-medium cursor-pointer"
+              style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-primary-ink)' }}
+            >
+              + Add Case
+            </button>
+          </div>
+        )}
+
+        {/* FOR EACH */}
+        {node.kind === 'for_each' && (
+          <div className="space-y-2 border-t pt-3" style={{ borderColor: 'var(--ar-border-subtle)' }}>
+            <div className="text-[11px] font-semibold" style={{ color: 'var(--ar-text)' }}>For Each Settings</div>
+            <input
+              value={String(cfg.itemsPath || '')}
+              onChange={(e) => setCfg({ itemsPath: e.target.value })}
+              placeholder="Array path (e.g. trigger.payload.items)"
+              className="w-full px-2.5 py-1.5 rounded-lg border text-xs font-mono"
+              style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+            />
+            <input
+              type="number"
+              min="1"
+              max="50"
+              value={Number(cfg.maxItems || 20)}
+              onChange={(e) => setCfg({ maxItems: Math.min(50, Math.max(1, Number(e.target.value) || 20)) })}
+              className="w-full px-2.5 py-1.5 rounded-lg border text-xs font-mono"
+              style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+            />
+            <div className="text-[10px]" style={{ color: 'var(--ar-text-muted)' }}>
+              Inside loop body use {'{{loop.item}}'}, {'{{loop.index}}'}, {'{{loop.total}}'}.
+            </div>
+          </div>
+        )}
+
+        {/* TRANSFORM */}
+        {node.kind === 'transform' && (
+          <div className="space-y-2 border-t pt-3" style={{ borderColor: 'var(--ar-border-subtle)' }}>
+            <div className="text-[11px] font-semibold" style={{ color: 'var(--ar-text)' }}>Transform & Variable Mapping</div>
+            <select
+              value={String(cfg.operation || 'set')}
+              onChange={(e) => setCfg({ operation: e.target.value })}
+              className="w-full px-2.5 py-1.5 rounded-lg border text-xs"
+              style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+            >
+              {['set', 'trim', 'lower', 'upper', 'concat', 'replace', 'split', 'slice', 'add', 'sub', 'mul', 'div', 'round', 'min', 'max', 'now', 'add_minutes', 'add_hours', 'add_days', 'format_iso', 'count', 'json_parse'].map((op) => (
+                <option key={op} value={op}>{op}</option>
+              ))}
+            </select>
+            <input
+              value={String(cfg.inputExpression || '')}
+              onChange={(e) => setCfg({ inputExpression: e.target.value })}
+              placeholder="Input value or {{variable}}"
+              className="w-full px-2.5 py-1.5 rounded-lg border text-xs font-mono"
+              style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+            />
+            <input
+              value={String(cfg.arg || '')}
+              onChange={(e) => setCfg({ arg: e.target.value })}
+              placeholder="Argument (optional, e.g. from=>to or 7)"
+              className="w-full px-2.5 py-1.5 rounded-lg border text-xs font-mono"
+              style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+            />
+            <input
+              value={String(cfg.targetVar || '')}
+              onChange={(e) => setCfg({ targetVar: e.target.value })}
+              placeholder="Target variable name (saved to vars.*)"
+              className="w-full px-2.5 py-1.5 rounded-lg border text-xs font-mono"
+              style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+            />
+          </div>
+        )}
+
+        {/* JUMP TO GOAL */}
+        {node.kind === 'jump_to_goal' && (
+          <div className="space-y-2 border-t pt-3" style={{ borderColor: 'var(--ar-border-subtle)' }}>
+            <div className="text-[11px] font-semibold" style={{ color: 'var(--ar-text)' }}>Target Goal Node ID</div>
+            <input
+              value={String(cfg.targetGoalNodeId || '')}
+              onChange={(e) => setCfg({ targetGoalNodeId: e.target.value })}
+              placeholder="goal node ID"
+              className="w-full px-2.5 py-1.5 rounded-lg border text-xs font-mono"
+              style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+            />
+          </div>
+        )}
+
+        {/* SUB-WORKFLOW */}
+        {node.kind === 'sub_workflow' && (
+          <div className="space-y-2 border-t pt-3" style={{ borderColor: 'var(--ar-border-subtle)' }}>
+            <div className="text-[11px] font-semibold" style={{ color: 'var(--ar-text)' }}>Sub-Workflow Settings</div>
+            <select
+              value={String(cfg.targetWorkflowId || '')}
+              onChange={(e) => setCfg({ targetWorkflowId: e.target.value })}
+              className="w-full px-2.5 py-1.5 rounded-lg border text-xs"
+              style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+            >
+              <option value="">Select workflow...</option>
+              {workflows.map((w) => (
+                <option key={w.id} value={w.id}>{w.name}</option>
+              ))}
+            </select>
+            <div className="text-[10px]" style={{ color: 'var(--ar-text-muted)' }}>
+              Recursion limit: 5 levels max with cycle protection.
+            </div>
+          </div>
+        )}
+
+        {/* RATE LIMIT / RETRY */}
+        {node.kind === 'rate_limit' && (
+          <div className="space-y-2 border-t pt-3" style={{ borderColor: 'var(--ar-border-subtle)' }}>
+            <div className="text-[11px] font-semibold" style={{ color: 'var(--ar-text)' }}>Rate Limit (runs / minute)</div>
+            <input
+              type="number"
+              min="1"
+              max="600"
+              value={Number(cfg.limitPerMinute || 30)}
+              onChange={(e) => setCfg({ limitPerMinute: Math.max(1, Number(e.target.value) || 30) })}
+              className="w-full px-2.5 py-1.5 rounded-lg border text-xs font-mono"
+              style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+            />
+          </div>
+        )}
+
+        {node.kind === 'retry' && (
+          <div className="space-y-2 border-t pt-3" style={{ borderColor: 'var(--ar-border-subtle)' }}>
+            <div className="text-[11px] font-semibold" style={{ color: 'var(--ar-text)' }}>Max Retries for Next Step (0–3)</div>
+            <input
+              type="number"
+              min="0"
+              max="3"
+              value={Number(cfg.maxRetries ?? 2)}
+              onChange={(e) => setCfg({ maxRetries: Math.min(3, Math.max(0, Number(e.target.value) || 0)) })}
+              className="w-full px-2.5 py-1.5 rounded-lg border text-xs font-mono"
+              style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+            />
           </div>
         )}
 

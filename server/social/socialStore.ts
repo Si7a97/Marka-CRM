@@ -736,6 +736,29 @@ export function listDueScheduledContentItems(nowMs = Date.now()): SocialContentI
   });
 }
 
+type SocialContentExecutorFn = (
+  itemId: string,
+  mode: 'initial' | 'retry_failed',
+  headerAccessToken?: string
+) => Promise<SocialContentItemRecord | undefined>;
+
+let registeredSocialContentExecutor: SocialContentExecutorFn | null = null;
+
+export function registerSocialContentExecutor(fn: SocialContentExecutorFn): void {
+  registeredSocialContentExecutor = fn;
+}
+
+export async function invokeSocialContentExecutor(
+  itemId: string,
+  mode: 'initial' | 'retry_failed',
+  headerAccessToken?: string
+): Promise<SocialContentItemRecord | undefined> {
+  if (!registeredSocialContentExecutor) {
+    throw new Error('Social publishing executor is not initialized yet.');
+  }
+  return registeredSocialContentExecutor(itemId, mode, headerAccessToken);
+}
+
 // ==================== UNIFIED COMMENTS (DEDUPLICATED, TENANT-ISOLATED) ====================
 
 function commentDedupeKey(c: Pick<UnifiedSocialComment, 'tenantId' | 'platform' | 'accountId' | 'nativePostId' | 'nativeCommentId'>): string {

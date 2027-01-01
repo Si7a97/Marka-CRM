@@ -1,10 +1,14 @@
 import crypto from 'node:crypto';
 import type {
+  AppStoreData,
   DurableWorkflowExecution,
   Workflow,
+  WorkflowDependencies,
   WorkflowEdge,
+  WorkflowFolder,
   WorkflowGraphDefinition,
   WorkflowNode,
+  WorkflowSubWorkflowRef,
   WorkflowVersionSnapshot,
 } from '../../src/types.ts';
 import { getAppMeta, isPostgresConfigured, saveAppMeta } from '../postgresStore.ts';
@@ -12,6 +16,8 @@ import { getAppMeta, isPostgresConfigured, saveAppMeta } from '../postgresStore.
 const META_VERSIONS_KEY = 'wf_v2_versions_v1';
 const META_EXECUTIONS_KEY = 'wf_v2_executions_v1';
 const META_MIGRATION_BACKUP_KEY = 'wf_v2_migration_backup_v1';
+const META_FOLDERS_KEY = 'wf_v2_folders_v1';
+const META_FOLDER_ASSIGNMENTS_KEY = 'wf_v2_folder_assignments_v1';
 
 interface MigrationBackupEntry {
   workflowId: string;
@@ -25,6 +31,8 @@ interface MigrationBackupEntry {
 let versionsMap: Record<string, WorkflowVersionSnapshot[]> = {};
 let executionsList: DurableWorkflowExecution[] = [];
 let migrationBackups: Record<string, MigrationBackupEntry> = {};
+let foldersList: WorkflowFolder[] = [];
+let folderAssignments: Record<string, string | null> = {};
 let persistChain: Promise<void> = Promise.resolve();
 
 function schedulePersist(key: string, value: unknown): void {
@@ -39,16 +47,20 @@ function schedulePersist(key: string, value: unknown): void {
 export async function hydrateWorkflowV2Store(): Promise<void> {
   if (!isPostgresConfigured()) return;
   try {
-    const [versions, execs, backups] = await Promise.all([
+    const [versions, execs, backups, folders, assignments] = await Promise.all([
       getAppMeta<Record<string, WorkflowVersionSnapshot[]>>(META_VERSIONS_KEY),
       getAppMeta<DurableWorkflowExecution[]>(META_EXECUTIONS_KEY),
       getAppMeta<Record<string, MigrationBackupEntry>>(META_MIGRATION_BACKUP_KEY),
+      getAppMeta<WorkflowFolder[]>(META_FOLDERS_KEY),
+      getAppMeta<Record<string, string | null>>(META_FOLDER_ASSIGNMENTS_KEY),
     ]);
     if (versions && typeof versions === 'object') versionsMap = versions;
     if (Array.isArray(execs)) executionsList = execs;
     if (backups && typeof backups === 'object') migrationBackups = backups;
+    if (Array.isArray(folders)) foldersList = folders;
+    if (assignments && typeof assignments === 'object') folderAssignments = assignments;
     console.info(
-      `[WorkflowStore] Hydrated ${Object.keys(versionsMap).length} versioned workflows, ${executionsList.length} durable executions, ${Object.keys(migrationBackups).length} migration backups.`
+      `[WorkflowStore] Hydrated ${Object.keys(versionsMap).length} versioned workflows, ${executionsList.length} durable executions, ${Object.keys(migrationBackups).length} migration backups, ${foldersList.length} folders.`
     );
   } catch (err) {
     console.error('[WorkflowStore] Hydration error:', err instanceof Error ? err.message : err);
@@ -337,6 +349,18 @@ export function listWaitingExecutions(options?: { tenantId?: string }): DurableW
   );
 }
 
+export function listDeadLetterExecutions(tenantId: string, limit = 100): DurableWorkflowExecution[] {
+  return executionsList
+    .filter((e) => e.tenantId === tenantId && (e.deadLettered === true || e.status === 'failed'))
+    .slice(0, Math.min(250, Math.max(1, limit)));
+}
+
+export function countActiveTenantExecutions(tenantId: string): number {
+  return executionsList.filter(
+    (e) => e.tenantId === tenantId && (e.status === 'running' || e.status === 'pending')
+  ).length;
+}
+
 export function hasProcessedTriggerIdempotency(tenantId: string, workflowId: string, key: string): boolean {
   if (!key) return false;
   return executionsList.some(
@@ -348,8 +372,270 @@ export function createExecutionId(): string {
   return `wex_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
 }
 
+// === WORKFLOW FOLDERS & ORGANIZATION (TENANT-ISOLATED, ZERO DDL) ===
+
+function isDescendantFolder(tenantId: string, candidateParentId: string, targetFolderId: string): boolean {
+  let current: string | null | undefined = candidateParentId;
+  const visited = new Set<string>();
+  while (current) {
+    if (current === targetFolderId) return true;
+    if (visited.has(current)) return true;
+    visited.add(current);
+    const parent = foldersList.find((f) => f.id === current && f.tenantId === tenantId);
+    current = parent?.parentId ?? null;
+  }
+  return false;
+}
+
+export function listWorkflowFolders(tenantId: string): WorkflowFolder[] {
+  return foldersList
+    .filter((f) => f.tenantId === tenantId)
+    .sort((a, b) => (a.order ?? 9999) - (b.order ?? 9999) || a.name.localeCompare(b.name));
+}
+
+export function findWorkflowFolder(tenantId: string, folderId: string): WorkflowFolder | undefined {
+  return foldersList.find((f) => f.id === folderId && f.tenantId === tenantId);
+}
+
+export function createWorkflowFolder(
+  tenantId: string,
+  input: {
+    name: string;
+    description?: string;
+    color?: string;
+    icon?: string;
+    parentId?: string | null;
+  }
+): WorkflowFolder {
+  const name = input.name.trim();
+  if (!name) throw new Error('Folder name is required.');
+  const parentId = input.parentId ? String(input.parentId).trim() : null;
+  if (parentId && !findWorkflowFolder(tenantId, parentId)) {
+    throw new Error('Parent folder not found in this workspace.');
+  }
+  const now = new Date().toISOString();
+  const existingCount = foldersList.filter((f) => f.tenantId === tenantId).length;
+  const folder: WorkflowFolder = {
+    id: `wf_fld_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    tenantId,
+    name,
+    description: input.description?.trim() || undefined,
+    color: input.color?.trim() || undefined,
+    icon: input.icon?.trim() || undefined,
+    parentId,
+    order: existingCount,
+    createdAt: now,
+    updatedAt: now,
+  };
+  foldersList.push(folder);
+  schedulePersist(META_FOLDERS_KEY, foldersList);
+  return folder;
+}
+
+export function updateWorkflowFolder(
+  tenantId: string,
+  folderId: string,
+  patch: {
+    name?: string;
+    description?: string | null;
+    color?: string | null;
+    icon?: string | null;
+    parentId?: string | null;
+    order?: number;
+  }
+): WorkflowFolder {
+  const folder = findWorkflowFolder(tenantId, folderId);
+  if (!folder) throw new Error('Folder not found.');
+  if (patch.name !== undefined) {
+    const trimmed = patch.name.trim();
+    if (!trimmed) throw new Error('Folder name cannot be empty.');
+    folder.name = trimmed;
+  }
+  if (patch.description !== undefined) folder.description = patch.description?.trim() || undefined;
+  if (patch.color !== undefined) folder.color = patch.color?.trim() || undefined;
+  if (patch.icon !== undefined) folder.icon = patch.icon?.trim() || undefined;
+  if (typeof patch.order === 'number' && Number.isFinite(patch.order)) folder.order = patch.order;
+  if (patch.parentId !== undefined) {
+    const nextParent = patch.parentId ? String(patch.parentId).trim() : null;
+    if (nextParent) {
+      if (nextParent === folder.id) {
+        throw new Error('A folder cannot be moved inside itself.');
+      }
+      if (!findWorkflowFolder(tenantId, nextParent)) {
+        throw new Error('Target parent folder not found in this workspace.');
+      }
+      if (isDescendantFolder(tenantId, nextParent, folder.id)) {
+        throw new Error('Cannot move a folder into one of its own subfolders.');
+      }
+    }
+    folder.parentId = nextParent;
+  }
+  folder.updatedAt = new Date().toISOString();
+  schedulePersist(META_FOLDERS_KEY, foldersList);
+  return folder;
+}
+
+export function deleteWorkflowFolder(
+  tenantId: string,
+  folderId: string,
+  storeWorkflows: Workflow[]
+): { deleted: boolean; movedWorkflowsCount: number; reparentedFoldersCount: number; folderName: string } {
+  const idx = foldersList.findIndex((f) => f.id === folderId && f.tenantId === tenantId);
+  if (idx === -1) throw new Error('Folder not found.');
+  const removed = foldersList[idx];
+  const fallbackParentId = removed.parentId ?? null;
+  let reparentedFoldersCount = 0;
+
+  for (const child of foldersList) {
+    if (child.tenantId === tenantId && child.parentId === removed.id) {
+      child.parentId = fallbackParentId;
+      child.updatedAt = new Date().toISOString();
+      reparentedFoldersCount += 1;
+    }
+  }
+
+  let movedWorkflowsCount = 0;
+  for (const wf of storeWorkflows) {
+    if (wf.tenantId !== tenantId) continue;
+    const assigned = folderAssignments[wf.id] ?? wf.folderId ?? null;
+    if (assigned === removed.id) {
+      folderAssignments[wf.id] = null;
+      wf.folderId = null;
+      movedWorkflowsCount += 1;
+    }
+  }
+
+  // Also clear any lingering assignment entry referencing this folderId
+  for (const [wfId, assignedId] of Object.entries(folderAssignments)) {
+    if (assignedId === removed.id) {
+      folderAssignments[wfId] = null;
+    }
+  }
+
+  foldersList.splice(idx, 1);
+  schedulePersist(META_FOLDERS_KEY, foldersList);
+  schedulePersist(META_FOLDER_ASSIGNMENTS_KEY, folderAssignments);
+  return {
+    deleted: true,
+    movedWorkflowsCount,
+    reparentedFoldersCount,
+    folderName: removed.name,
+  };
+}
+
+export function getWorkflowFolderId(tenantId: string, wf: Workflow): string | null {
+  const candidate = Object.prototype.hasOwnProperty.call(folderAssignments, wf.id)
+    ? folderAssignments[wf.id]
+    : (wf.folderId ?? null);
+  if (!candidate) return null;
+  return findWorkflowFolder(tenantId, candidate) ? candidate : null;
+}
+
+export function decorateWorkflowWithFolder(wf: Workflow): Workflow {
+  wf.folderId = getWorkflowFolderId(wf.tenantId, wf);
+  return wf;
+}
+
+export function decorateWorkflowsWithFolders(workflows: Workflow[]): Workflow[] {
+  return workflows.map((wf) => decorateWorkflowWithFolder(wf));
+}
+
+export function assignWorkflowToFolder(
+  tenantId: string,
+  wf: Workflow,
+  folderId: string | null | undefined
+): string | null {
+  if (wf.tenantId !== tenantId) throw new Error('Workflow not found in this workspace.');
+  const normalized = folderId ? String(folderId).trim() : null;
+  if (normalized && !findWorkflowFolder(tenantId, normalized)) {
+    throw new Error('Target folder not found in this workspace.');
+  }
+  folderAssignments[wf.id] = normalized;
+  wf.folderId = normalized;
+  schedulePersist(META_FOLDER_ASSIGNMENTS_KEY, folderAssignments);
+  return normalized;
+}
+
+export function clearWorkflowFolderAssignment(workflowId: string): void {
+  if (Object.prototype.hasOwnProperty.call(folderAssignments, workflowId)) {
+    delete folderAssignments[workflowId];
+    schedulePersist(META_FOLDER_ASSIGNMENTS_KEY, folderAssignments);
+  }
+}
+
+export function analyzeWorkflowDependencies(
+  store: AppStoreData,
+  tenantId: string,
+  targetWf: Workflow
+): WorkflowDependencies {
+  const activeSubWorkflowRefs: WorkflowSubWorkflowRef[] = [];
+  const inactiveSubWorkflowRefs: WorkflowSubWorkflowRef[] = [];
+
+  for (const wf of store.workflows || []) {
+    if (wf.tenantId !== tenantId || wf.id === targetWf.id) continue;
+    const nodes = wf.graph?.nodes?.length ? wf.graph.nodes : wf.nodes || [];
+    const matchedLabels = new Set<string>();
+    for (const node of nodes) {
+      const cfg = (node.config || {}) as Record<string, unknown>;
+      const params = (cfg.params && typeof cfg.params === 'object' ? cfg.params : {}) as Record<string, unknown>;
+      const refsTarget =
+        cfg.workflowId === targetWf.id ||
+        cfg.targetWorkflowId === targetWf.id ||
+        params.workflowId === targetWf.id ||
+        params.targetWorkflowId === targetWf.id;
+      const isSubNode =
+        node.kind === 'sub_workflow' ||
+        node.actionId === 'workflow.execute' ||
+        node.actionId === 'workflow.trigger_subworkflow' ||
+        refsTarget;
+      if (isSubNode && refsTarget) {
+        matchedLabels.add(node.label || node.id);
+      }
+    }
+    if (matchedLabels.size > 0) {
+      const ref: WorkflowSubWorkflowRef = {
+        workflowId: wf.id,
+        workflowName: wf.name,
+        status: wf.status,
+        nodeLabels: Array.from(matchedLabels),
+      };
+      if (wf.status === 'active') activeSubWorkflowRefs.push(ref);
+      else inactiveSubWorkflowRefs.push(ref);
+    }
+  }
+
+  const durableExecs = executionsList.filter((e) => e.tenantId === tenantId && e.workflowId === targetWf.id);
+  const legacyExecs = (store.executions || []).filter((e) => e.tenantId === tenantId && e.workflowId === targetWf.id);
+  const executionsCount = Math.max(durableExecs.length, legacyExecs.length);
+  const waitingExecutionsCount = durableExecs.filter((e) => e.status === 'waiting' || e.status === 'running').length;
+
+  const blockingReasons: string[] = [];
+  if (activeSubWorkflowRefs.length > 0) {
+    blockingReasons.push(
+      `Referenced as a sub-workflow by ${activeSubWorkflowRefs.length} active workflow(s): ${activeSubWorkflowRefs.map((r) => r.workflowName).join(', ')}.`
+    );
+  }
+  if (waitingExecutionsCount > 0) {
+    blockingReasons.push(
+      `Has ${waitingExecutionsCount} active or waiting execution(s). Pause or cancel them first.`
+    );
+  }
+
+  return {
+    workflowId: targetWf.id,
+    activeSubWorkflowRefs,
+    inactiveSubWorkflowRefs,
+    executionsCount,
+    waitingExecutionsCount,
+    canDelete: blockingReasons.length === 0,
+    blockingReasons,
+  };
+}
+
 export function resetWorkflowV2StoreForTests(): void {
   versionsMap = {};
   executionsList = [];
   migrationBackups = {};
+  foldersList = [];
+  folderAssignments = {};
 }

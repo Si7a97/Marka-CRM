@@ -68,7 +68,11 @@ export function OpportunitiesPage({
   );
   const [saving, setSaving] = useState(false);
 
-  const pipeline = pipelines.find((p) => p.id === activePipelineId) || pipelines[0];
+  const activePipelines = useMemo(() => {
+    const nonArchived = pipelines.filter((p) => p.status !== 'archived');
+    return nonArchived.length > 0 ? nonArchived : pipelines;
+  }, [pipelines]);
+  const pipeline = activePipelines.find((p) => p.id === activePipelineId) || activePipelines[0];
   const scopedOpps = useMemo(() => {
     if (!pipeline) return [];
     const q = search.trim().toLowerCase();
@@ -280,7 +284,7 @@ export function OpportunitiesPage({
       <div className="flex flex-wrap items-center justify-between gap-3 mb-3 shrink-0">
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex items-center gap-1 p-1 rounded-lg" style={{ backgroundColor: 'var(--ar-surface-muted)' }}>
-            {pipelines.map((p) => (
+            {activePipelines.map((p) => (
               <button
                 key={p.id}
                 onClick={() => setActivePipelineId(p.id)}

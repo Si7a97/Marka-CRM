@@ -60,6 +60,12 @@ export const OPERATORS_BY_TYPE: Record<EventFieldType, EventConditionOperator[]>
   array: [
     'array_contains',
     'array_not_contains',
+    'has_tag',
+    'not_has_tag',
+    'has_any_tag',
+    'has_all_tags',
+    'has_none_of_tags',
+    'tag_count',
     'contains',
     'not_contains',
     'is_empty',
@@ -388,6 +394,71 @@ export function evaluateSingleOperator(
         ? fieldValue.map((x) => (caseSensitive ? String(x) : String(x).toLowerCase()))
         : parseCsvList(actualStr).map((x) => (caseSensitive ? x : x.toLowerCase()));
       return { passed: !arr.includes(expectedCmp) };
+    }
+    case 'has_tag': {
+      const tags = (Array.isArray(fieldValue) ? fieldValue.map((x) => String(x)) : parseCsvList(actualStr))
+        .map((x) => x.trim())
+        .filter(Boolean)
+        .map((x) => (caseSensitive ? x : x.toLowerCase()));
+      const needle = (caseSensitive ? expectedStr : expectedStr.toLowerCase()).trim();
+      if (!needle) return { passed: false, reason: 'Tag name is required.' };
+      return { passed: tags.includes(needle) };
+    }
+    case 'not_has_tag': {
+      const tags = (Array.isArray(fieldValue) ? fieldValue.map((x) => String(x)) : parseCsvList(actualStr))
+        .map((x) => x.trim())
+        .filter(Boolean)
+        .map((x) => (caseSensitive ? x : x.toLowerCase()));
+      const needle = (caseSensitive ? expectedStr : expectedStr.toLowerCase()).trim();
+      if (!needle) return { passed: true };
+      return { passed: !tags.includes(needle) };
+    }
+    case 'has_any_tag': {
+      const tags = new Set(
+        (Array.isArray(fieldValue) ? fieldValue.map((x) => String(x)) : parseCsvList(actualStr))
+          .map((x) => x.trim())
+          .filter(Boolean)
+          .map((x) => (caseSensitive ? x : x.toLowerCase()))
+      );
+      const wanted = parseCsvList(expectedStr).map((x) => (caseSensitive ? x : x.toLowerCase()));
+      if (wanted.length === 0) return { passed: false, reason: 'At least one tag is required.' };
+      return { passed: wanted.some((t) => tags.has(t)) };
+    }
+    case 'has_all_tags': {
+      const tags = new Set(
+        (Array.isArray(fieldValue) ? fieldValue.map((x) => String(x)) : parseCsvList(actualStr))
+          .map((x) => x.trim())
+          .filter(Boolean)
+          .map((x) => (caseSensitive ? x : x.toLowerCase()))
+      );
+      const wanted = parseCsvList(expectedStr).map((x) => (caseSensitive ? x : x.toLowerCase()));
+      if (wanted.length === 0) return { passed: false, reason: 'At least one tag is required.' };
+      return { passed: wanted.every((t) => tags.has(t)) };
+    }
+    case 'has_none_of_tags': {
+      const tags = new Set(
+        (Array.isArray(fieldValue) ? fieldValue.map((x) => String(x)) : parseCsvList(actualStr))
+          .map((x) => x.trim())
+          .filter(Boolean)
+          .map((x) => (caseSensitive ? x : x.toLowerCase()))
+      );
+      const wanted = parseCsvList(expectedStr).map((x) => (caseSensitive ? x : x.toLowerCase()));
+      return { passed: wanted.every((t) => !tags.has(t)) };
+    }
+    case 'tag_count': {
+      const count = Array.isArray(fieldValue)
+        ? fieldValue.map((x) => String(x).trim()).filter(Boolean).length
+        : parseCsvList(actualStr).length;
+      const expr = expectedStr.trim();
+      const m = /^(>=|<=|>|<|=|==)?\s*(\d+(?:\.\d+)?)$/.exec(expr);
+      if (!m) return { passed: false, reason: `Invalid tag_count expression: "${expr}". Use e.g. 2, >=3, <5.` };
+      const op = m[1] || '=';
+      const target = Number(m[2]);
+      if (op === '>=') return { passed: count >= target };
+      if (op === '<=') return { passed: count <= target };
+      if (op === '>') return { passed: count > target };
+      if (op === '<') return { passed: count < target };
+      return { passed: count === target };
     }
     case 'before': {
       const ts = new Date(actualStr).getTime();

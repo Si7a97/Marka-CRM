@@ -41,13 +41,26 @@ const CONTROL_NODES: Array<{
   { kind: 'add_to_workflow', label: 'Add to Workflow', subtitle: 'Enroll contact into another flow', icon: WorkflowIcon, config: {} },
   { kind: 'remove_from_workflow', label: 'Remove from Workflow', subtitle: 'Cancel active waits for contact', icon: WorkflowIcon, config: {} },
   { kind: 'http_request', label: 'HTTP Request', subtitle: 'SSRF-safe webhook & JSON mapping', icon: Globe, config: { method: 'POST', url: '', timeoutMs: 10000, responseMappings: [] } },
+  { kind: 'switch', label: 'Switch / Multi-Branch', subtitle: 'Match named cases plus default branch', icon: GitBranch, config: { field: '', cases: [{ id: 'case_1', label: 'Case 1', value: '' }] } },
+  { kind: 'for_each', label: 'For Each Loop', subtitle: 'Iterate bounded array (max 50 items)', icon: Repeat, config: { itemsPath: 'trigger.payload.items', maxItems: 20 } },
+  { kind: 'parallel', label: 'Parallel Branches', subtitle: 'Run independent branches concurrently', icon: Split, config: { branches: [{ id: 'branch_a', label: 'Branch A' }, { id: 'branch_b', label: 'Branch B' }] } },
+  { kind: 'join', label: 'Parallel Join', subtitle: 'Converge parallel execution branches', icon: Split, config: {} },
+  { kind: 'transform', label: 'Transform & Variables', subtitle: 'Safe text, math, date & variable ops', icon: Activity, config: { operation: 'trim', inputExpression: '', targetVar: 'result', arg: '' } },
+  { kind: 'jump_to_goal', label: 'Jump to Goal', subtitle: 'Jump directly to a Goal node', icon: Flag, config: { targetGoalNodeId: '' } },
+  { kind: 'sub_workflow', label: 'Call Sub-Workflow', subtitle: 'Invoke another workflow with I/O mapping', icon: WorkflowIcon, config: { targetWorkflowId: '', inputMapping: {}, outputMapping: {} } },
+  { kind: 'return_output', label: 'Return Output', subtitle: 'Return output vars to caller workflow', icon: Square, config: { outputs: {} } },
   { kind: 'rate_limit', label: 'Rate Limit', subtitle: 'Throttle execution throughput', icon: Activity, config: { limitPerMinute: 30 } },
+  { kind: 'retry', label: 'Retry Policy', subtitle: 'Set retry attempts for next step', icon: Repeat, config: { maxRetries: 2 } },
   { kind: 'error_handler', label: 'Error Handler', subtitle: 'Guard downstream failure path', icon: ShieldAlert, config: {} },
   { kind: 'exit', label: 'Exit Workflow', subtitle: 'Stop execution immediately', icon: LogOut, config: {} },
   { kind: 'end', label: 'End Node', subtitle: 'Clean terminal node', icon: Square, config: {} },
 ];
 
 const PLATFORM_ORDER = [
+  'Tags',
+  'Contacts',
+  'Google Drive',
+  'Storage',
   'WhatsApp Private',
   'WhatsApp Groups',
   'Facebook Messenger',
@@ -55,13 +68,14 @@ const PLATFORM_ORDER = [
   'Instagram',
   'TikTok',
   'CRM',
-  'Contacts',
   'Conversations & Inbox',
   'Messages & Communication',
   'Opportunities & Pipelines',
   'Tasks',
   'Knowledge Base & AI',
+  'Notifications',
   'Webhook & HTTP',
+  'System',
   'WhatsApp',
   'Appointments & Calendar',
   'Products, Orders & Payments',
@@ -82,6 +96,7 @@ export function NodeLibraryPanel({ actions, onAddControlNode, onAddActionNode }:
   const [search, setSearch] = useState('');
   const [tab, setTab] = useState<'controls' | 'actions'>('actions');
   const [catFilter, setCatFilter] = useState('ALL');
+  const [executableOnly, setExecutableOnly] = useState(false);
 
   const categories = useMemo(() => {
     const present = Array.from(new Set(actions.map((a) => a.category)));
@@ -98,6 +113,7 @@ export function NodeLibraryPanel({ actions, onAddControlNode, onAddActionNode }:
   const filteredActions = useMemo(() => {
     const q = search.trim().toLowerCase();
     return actions.filter((a) => {
+      if (executableOnly && a.availability !== 'implemented') return false;
       if (catFilter !== 'ALL' && a.category !== catFilter) return false;
       if (!q) return true;
       return (
@@ -108,7 +124,7 @@ export function NodeLibraryPanel({ actions, onAddControlNode, onAddActionNode }:
         (a.platform || '').toLowerCase().includes(q)
       );
     });
-  }, [actions, search, catFilter]);
+  }, [actions, search, catFilter, executableOnly]);
 
   const groupedActions = useMemo(() => {
     const groups = new Map<string, WorkflowActionDefinitionPublic[]>();
@@ -164,17 +180,28 @@ export function NodeLibraryPanel({ actions, onAddControlNode, onAddActionNode }:
           </button>
         </div>
         {tab === 'actions' && (
-          <select
-            value={catFilter}
-            onChange={(e) => setCatFilter(e.target.value)}
-            className="w-full px-2 py-1 rounded-lg border text-[11px]"
-            style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
-          >
-            <option value="ALL">All Platforms & Categories</option>
-            {categories.map((c) => (
-              <option key={c} value={c}>{c}</option>
-            ))}
-          </select>
+          <div className="space-y-1.5">
+            <select
+              value={catFilter}
+              onChange={(e) => setCatFilter(e.target.value)}
+              className="w-full px-2 py-1 rounded-lg border text-[11px]"
+              style={{ backgroundColor: 'var(--ar-bg)', borderColor: 'var(--ar-border)', color: 'var(--ar-text)' }}
+            >
+              <option value="ALL">All Platforms & Categories</option>
+              {categories.map((c) => (
+                <option key={c} value={c}>{c}</option>
+              ))}
+            </select>
+            <label className="flex items-center gap-1.5 text-[10px] px-1 cursor-pointer select-none" style={{ color: 'var(--ar-text-muted)' }}>
+              <input
+                type="checkbox"
+                checked={executableOnly}
+                onChange={(e) => setExecutableOnly(e.target.checked)}
+                className="rounded"
+              />
+              Executable only (hide unconfigured)
+            </label>
+          </div>
         )}
       </div>
 

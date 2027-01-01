@@ -61,6 +61,8 @@ import { GoogleWorkspaceSettingsPanel } from '../components/GoogleWorkspaceSetti
 import { MyProfileSettingsPanel } from '../components/MyProfileSettingsPanel.tsx';
 import { SnippetsSettingsPanel } from '../components/SnippetsSettingsPanel.tsx';
 import { TeamManagementPanel } from '../components/TeamManagementPanel.tsx';
+import { CustomFieldsManager } from '../components/settings/CustomFieldsManager.tsx';
+import { PipelinesManager } from '../components/settings/PipelinesManager.tsx';
 
 export type SettingsTab = 'profile' | 'snippets' | 'subscription' | 'whatsapp' | 'social' | 'integrations' | 'company' | 'team' | 'schema' | 'ai' | 'platform' | 'audit';
 type QuickAddKind = 'tag' | 'opportunity' | 'stage';
@@ -1533,277 +1535,28 @@ export function SettingsPage({
               </div>
             </div>
 
-            <div className="ar-surface rounded-xl p-5 space-y-4">
-              <h3 className="font-display font-semibold text-sm" style={{ color: 'var(--ar-text)' }}>
-                {isAr ? `الحقول المخصصة (${customFields.length})` : `Custom Fields (${customFields.length})`}
-              </h3>
-              <form
-                onSubmit={async (e) => {
-                  e.preventDefault();
-                  if (!newFieldName.trim()) return;
-                  await onCreateCustomField({ name: newFieldName.trim(), fieldType: newFieldType, entityType: 'contact' });
-                  setNewFieldName('');
-                }}
-                className="flex gap-2"
-              >
-                <input
-                  value={newFieldName}
-                  onChange={(e) => setNewFieldName(e.target.value)}
-                  placeholder={isAr ? 'اسم الحقل (مثل: الميزانية)' : 'Field label (e.g. Budget)'}
-                  className="ar-input flex-1 rounded-lg px-3 py-1.5 text-xs"
-                />
-                <select
-                  value={newFieldType}
-                  onChange={(e) => setNewFieldType(e.target.value as CustomFieldType)}
-                  className="ar-input rounded-lg px-2 py-1.5 text-xs"
-                >
-                  <option value="text">Text</option>
-                  <option value="number">Number</option>
-                  <option value="date">Date</option>
-                  <option value="url">URL</option>
-                </select>
-                <button type="submit" className="ar-btn-primary px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer flex items-center gap-1">
-                  <Plus className="w-3.5 h-3.5" /> {isAr ? 'إضافة' : 'Add'}
-                </button>
-              </form>
-              <div className="divide-y" style={{ borderColor: 'var(--ar-border-subtle)' }}>
-                {customFields.map((f) => (
-                  <div key={f.id} className="flex items-center justify-between py-2.5 text-xs">
-                    <div>
-                      <div className="font-medium" style={{ color: 'var(--ar-text)' }}>{f.name}</div>
-                      <div className="font-mono text-[10px]" style={{ color: 'var(--ar-text-muted)' }}>{f.key}</div>
-                    </div>
-                    <span className="text-[11px]" style={{ color: 'var(--ar-text-secondary)' }}>{f.fieldType}</span>
-                  </div>
-                ))}
-              </div>
-            </div>
+            <CustomFieldsManager
+              tenantId={tenant.id}
+              customFields={customFields}
+              isAr={isAr}
+              onToast={onToast}
+              onChanged={async () => {
+                await onReloadWorkspace?.();
+              }}
+            />
           </div>
 
           {/* Pipelines & Stages Management */}
-          <div className="ar-surface rounded-xl p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h3 className="font-display font-semibold text-sm" style={{ color: 'var(--ar-text)' }}>
-                  {isAr ? 'البايب لاين ومراحل المبيعات (Steps)' : 'Pipelines & Stages'}
-                </h3>
-                <p className="text-[11px] mt-0.5" style={{ color: 'var(--ar-text-muted)' }}>
-                  {isAr
-                    ? 'أضف مراحل جديدة، عدّل الاسم ونسبة الإغلاق، أو غيّر الترتيب لهذا الحساب.'
-                    : 'Add new stages, edit names and win probabilities, or reorder steps for this company account.'}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowNewPipeline((v) => !v)}
-                className="ar-btn-secondary flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>{isAr ? 'بايب لاين جديد' : 'New Pipeline'}</span>
-              </button>
-            </div>
-
-            {showNewPipeline && (
-              <form
-                onSubmit={async (e) => {
-                  e.preventDefault();
-                  if (!newPipelineName.trim()) return;
-                  const created = await onCreatePipeline(newPipelineName.trim());
-                  setActivePipelineId(created.id);
-                  setNewPipelineName('');
-                  setShowNewPipeline(false);
-                }}
-                className="flex flex-wrap gap-2 p-3 rounded-lg border"
-                style={{ backgroundColor: 'var(--ar-surface-muted)', borderColor: 'var(--ar-border-subtle)' }}
-              >
-                <input
-                  value={newPipelineName}
-                  onChange={(e) => setNewPipelineName(e.target.value)}
-                  placeholder={isAr ? 'اسم البايب لاين (مثل: مبيعات الشركات)' : 'Pipeline name (e.g. Enterprise Sales)'}
-                  className="ar-input flex-1 min-w-[200px] rounded-lg px-3 py-1.5 text-xs"
-                />
-                <button type="submit" className="ar-btn-primary px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer">
-                  {isAr ? 'إنشاء' : 'Create'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowNewPipeline(false)}
-                  className="ar-btn-secondary px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer"
-                >
-                  {isAr ? 'إلغاء' : 'Cancel'}
-                </button>
-              </form>
-            )}
-
-            {pipelines.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1 p-1 rounded-lg w-fit" style={{ backgroundColor: 'var(--ar-surface-muted)' }}>
-                {pipelines.map((p) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    onClick={() => setActivePipelineId(p.id)}
-                    className="px-3 py-1.5 rounded-md text-xs font-medium cursor-pointer"
-                    style={
-                      p.id === activePipeline?.id
-                        ? { backgroundColor: 'var(--ar-surface)', color: 'var(--ar-text)' }
-                        : { color: 'var(--ar-text-muted)' }
-                    }
-                  >
-                    {p.name} ({p.stages.length})
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {activePipeline && (
-              <>
-                <form
-                  onSubmit={async (e) => {
-                    e.preventDefault();
-                    if (!newStageName.trim()) return;
-                    await onAddPipelineStage(activePipeline.id, {
-                      name: newStageName.trim(),
-                      probability: Math.max(0, Math.min(100, Number(newStageProb) || 0)),
-                    });
-                    setNewStageName('');
-                    setNewStageProb('50');
-                  }}
-                  className="flex flex-wrap gap-2"
-                >
-                  <input
-                    value={newStageName}
-                    onChange={(e) => setNewStageName(e.target.value)}
-                    placeholder={isAr ? 'اسم المرحلة الجديدة (مثل: تفاوض السعر)' : 'New stage name (e.g. Negotiation)'}
-                    className="ar-input flex-1 min-w-[180px] rounded-lg px-3 py-1.5 text-xs"
-                  />
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-[11px]" style={{ color: 'var(--ar-text-muted)' }}>%</span>
-                    <input
-                      type="number"
-                      min={0}
-                      max={100}
-                      value={newStageProb}
-                      onChange={(e) => setNewStageProb(e.target.value)}
-                      className="ar-input w-20 rounded-lg px-2.5 py-1.5 text-xs font-mono tabular-nums"
-                      aria-label="Stage probability"
-                    />
-                  </div>
-                  <button type="submit" className="ar-btn-primary px-3.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer flex items-center gap-1">
-                    <Plus className="w-3.5 h-3.5" /> {isAr ? 'إضافة مرحلة' : 'Add Stage'}
-                  </button>
-                </form>
-
-                <div className="divide-y" style={{ borderColor: 'var(--ar-border-subtle)' }}>
-                  {activePipeline.stages.map((st, idx) => {
-                    const count = opportunities.filter(
-                      (o) => o.pipelineId === activePipeline.id && o.stageId === st.id
-                    ).length;
-                    const isEditing = editingStageId === st.id;
-                    return (
-                      <div key={st.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-xs">
-                        <div className="flex items-center gap-3 min-w-0 flex-1">
-                          <span className="w-6 text-center font-mono text-[11px] tabular-nums" style={{ color: 'var(--ar-text-muted)' }}>
-                            {idx + 1}.
-                          </span>
-                          {isEditing ? (
-                            <div className="flex flex-wrap items-center gap-2 flex-1">
-                              <input
-                                value={editStageName}
-                                onChange={(e) => setEditStageName(e.target.value)}
-                                className="ar-input rounded-md px-2.5 py-1 text-xs flex-1 min-w-[140px]"
-                              />
-                              <input
-                                type="number"
-                                min={0}
-                                max={100}
-                                value={editStageProb}
-                                onChange={(e) => setEditStageProb(e.target.value)}
-                                className="ar-input rounded-md px-2 py-1 text-xs w-16 font-mono tabular-nums"
-                              />
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  await onUpdatePipelineStage(activePipeline.id, st.id, {
-                                    name: editStageName,
-                                    probability: Number(editStageProb),
-                                  });
-                                  setEditingStageId(null);
-                                }}
-                                className="ar-btn-primary px-2.5 py-1 rounded-md text-[11px] font-medium cursor-pointer"
-                              >
-                                {isAr ? 'حفظ' : 'Save'}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setEditingStageId(null)}
-                                className="ar-btn-secondary px-2 py-1 rounded-md text-[11px] cursor-pointer"
-                              >
-                                {isAr ? 'إلغاء' : 'Cancel'}
-                              </button>
-                            </div>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setEditingStageId(st.id);
-                                setEditStageName(st.name);
-                                setEditStageProb(String(st.probability));
-                              }}
-                              className="flex flex-wrap items-center gap-2 text-start cursor-pointer hover:underline"
-                            >
-                              <span className="font-medium" style={{ color: 'var(--ar-text)' }}>{st.name}</span>
-                              <span className="font-mono text-[11px] tabular-nums" style={{ color: 'var(--ar-text-muted)' }}>
-                                {st.probability}% · {count} {isAr ? 'فرصة' : 'deals'}
-                              </span>
-                            </button>
-                          )}
-                        </div>
-
-                        <div className="flex items-center gap-1 shrink-0">
-                          <button
-                            type="button"
-                            disabled={idx === 0}
-                            onClick={() => onUpdatePipelineStage(activePipeline.id, st.id, { direction: 'up' })}
-                            className="p-1 rounded disabled:opacity-30 cursor-pointer"
-                            style={{ color: 'var(--ar-text-secondary)' }}
-                            aria-label="Move stage up"
-                          >
-                            <ArrowUp className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={idx === activePipeline.stages.length - 1}
-                            onClick={() => onUpdatePipelineStage(activePipeline.id, st.id, { direction: 'down' })}
-                            className="p-1 rounded disabled:opacity-30 cursor-pointer"
-                            style={{ color: 'var(--ar-text-secondary)' }}
-                            aria-label="Move stage down"
-                          >
-                            <ArrowDown className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={activePipeline.stages.length <= 1}
-                            onClick={async () => {
-                              try {
-                                await onDeletePipelineStage(activePipeline.id, st.id);
-                              } catch (err) {
-                                onToast(err instanceof Error ? err.message : 'Cannot delete stage.', 'err');
-                              }
-                            }}
-                            className="p-1 rounded disabled:opacity-30 cursor-pointer"
-                            style={{ color: 'var(--ar-danger)' }}
-                            aria-label="Delete stage"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </>
-            )}
-          </div>
+          <PipelinesManager
+            tenantId={tenant.id}
+            pipelines={pipelines}
+            opportunities={opportunities}
+            isAr={isAr}
+            onToast={onToast}
+            onChanged={async () => {
+              await onReloadWorkspace?.();
+            }}
+          />
 
           {/* Opportunities List & Quick Add */}
           <div className="ar-surface rounded-xl overflow-hidden">

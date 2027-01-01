@@ -99,7 +99,11 @@ export function ContactSidePanel({
   // Internal note input
   const [noteText, setNoteText] = useState('');
 
-  const tenantContactFields = customFields.filter((f) => f.entityType === 'contact');
+  const tenantContactFields = customFields
+    .filter((f) => f.entityType === 'contact')
+    .sort((a, b) => (a.order ?? 9999) - (b.order ?? 9999));
+  const activePipelines = pipelines.filter((p) => p.status !== 'archived');
+  const selectablePipelines = activePipelines.length > 0 ? activePipelines : pipelines;
   const contactOpps = opportunities.filter((o) => o.contactId === contact.id);
 
   useEffect(() => {
@@ -191,7 +195,7 @@ export function ContactSidePanel({
     await onUpdateContact(contact.id, { tags: next });
   }
 
-  const selectedOppPipeline = pipelines.find((p) => p.id === oppPipelineId) || pipelines[0];
+  const selectedOppPipeline = selectablePipelines.find((p) => p.id === oppPipelineId) || selectablePipelines[0];
 
   return (
     <div className="flex flex-col flex-1 min-h-0">
@@ -504,9 +508,14 @@ export function ContactSidePanel({
                       className="ar-input flex-1 rounded-md px-2 py-1 text-xs"
                     >
                       <option value="text">Text</option>
+                      <option value="long_text">Long Text</option>
                       <option value="number">Number</option>
+                      <option value="currency">Currency</option>
                       <option value="date">Date</option>
+                      <option value="datetime">Date &amp; Time</option>
                       <option value="url">URL</option>
+                      <option value="email">Email</option>
+                      <option value="phone">Phone</option>
                       <option value="checkbox">Checkbox</option>
                     </select>
                     <button
@@ -527,53 +536,129 @@ export function ContactSidePanel({
               )}
 
               <div className="space-y-2">
-                {tenantContactFields.map((field) => {
-                  const value = customDraft[field.key] ?? '';
-                  return (
-                    <div key={field.id}>
-                      <label className="block text-[10px] mb-1" style={{ color: 'var(--ar-text-secondary)' }}>
-                        {field.name}
-                      </label>
-                      {field.fieldType === 'dropdown' && field.options ? (
-                        <select
-                          value={String(value)}
-                          onChange={(e) => setCustomValue(field.key, e.target.value)}
-                          className="ar-input w-full rounded-md px-2.5 py-1.5 text-xs"
-                        >
-                          <option value="">{isAr ? 'غير محدد' : 'Not set'}</option>
-                          {field.options.map((opt) => (
-                            <option key={opt} value={opt}>{opt}</option>
-                          ))}
-                        </select>
-                      ) : field.fieldType === 'checkbox' ? (
-                        <label className="flex items-center gap-2 text-xs cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={Boolean(value)}
-                            onChange={(e) => setCustomValue(field.key, e.target.checked)}
-                          />
-                          <span style={{ color: 'var(--ar-text)' }}>{Boolean(value) ? (isAr ? 'نعم' : 'Yes') : (isAr ? 'لا' : 'No')}</span>
+                {tenantContactFields
+                  .filter((field) => {
+                    if (field.status !== 'archived') return true;
+                    const stored = customDraft[field.key];
+                    return stored !== undefined && stored !== null && String(stored).trim() !== '';
+                  })
+                  .map((field) => {
+                    const value = customDraft[field.key] ?? '';
+                    const isArchived = field.status === 'archived';
+                    return (
+                      <div key={field.id}>
+                        <label className="flex items-center gap-1.5 text-[10px] mb-1" style={{ color: 'var(--ar-text-secondary)' }}>
+                          <span>{field.name}</span>
+                          {isArchived && (
+                            <span className="text-[9px] px-1 rounded border" style={{ borderColor: 'var(--ar-border)', color: 'var(--ar-text-muted)' }}>
+                              {isAr ? 'مؤرشف' : 'Archived'}
+                            </span>
+                          )}
                         </label>
-                      ) : (
-                        <input
-                          type={field.fieldType === 'number' ? 'number' : field.fieldType === 'date' ? 'date' : 'text'}
-                          value={String(value)}
-                          onChange={(e) =>
-                            setCustomValue(
-                              field.key,
-                              field.fieldType === 'number'
-                                ? e.target.value === ''
-                                  ? ''
-                                  : Number(e.target.value)
-                                : e.target.value
-                            )
-                          }
-                          className="ar-input w-full rounded-md px-2.5 py-1.5 text-xs"
-                        />
-                      )}
-                    </div>
-                  );
-                })}
+                        {field.fieldType === 'dropdown' && field.options ? (
+                          <select
+                            disabled={isArchived}
+                            value={String(value)}
+                            onChange={(e) => setCustomValue(field.key, e.target.value)}
+                            className="ar-input w-full rounded-md px-2.5 py-1.5 text-xs disabled:opacity-60"
+                          >
+                            <option value="">{isAr ? 'غير محدد' : 'Not set'}</option>
+                            {field.options.map((opt) => (
+                              <option key={opt} value={opt}>{opt}</option>
+                            ))}
+                          </select>
+                        ) : field.fieldType === 'radio' && field.options ? (
+                          <div className="flex flex-wrap gap-2">
+                            {field.options.map((opt) => (
+                              <label key={opt} className="inline-flex items-center gap-1 text-xs cursor-pointer">
+                                <input
+                                  type="radio"
+                                  disabled={isArchived}
+                                  name={`cf_${field.id}`}
+                                  checked={String(value) === opt}
+                                  onChange={() => setCustomValue(field.key, opt)}
+                                />
+                                <span style={{ color: 'var(--ar-text)' }}>{opt}</span>
+                              </label>
+                            ))}
+                          </div>
+                        ) : field.fieldType === 'multi_select' && field.options ? (
+                          <div className="flex flex-wrap gap-1.5">
+                            {field.options.map((opt) => {
+                              const parts = String(value || '').split(',').map((x) => x.trim()).filter(Boolean);
+                              const active = parts.includes(opt);
+                              return (
+                                <button
+                                  key={opt}
+                                  type="button"
+                                  disabled={isArchived}
+                                  onClick={() => {
+                                    const next = active ? parts.filter((x) => x !== opt) : [...parts, opt];
+                                    setCustomValue(field.key, next.join(', '));
+                                  }}
+                                  className="px-2 py-0.5 rounded border text-[11px] cursor-pointer disabled:opacity-60"
+                                  style={
+                                    active
+                                      ? { backgroundColor: 'var(--ar-primary-soft)', borderColor: 'var(--ar-primary)', color: 'var(--ar-primary-ink)' }
+                                      : { borderColor: 'var(--ar-border)', color: 'var(--ar-text-muted)' }
+                                  }
+                                >
+                                  {opt}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ) : field.fieldType === 'checkbox' ? (
+                          <label className="flex items-center gap-2 text-xs cursor-pointer">
+                            <input
+                              type="checkbox"
+                              disabled={isArchived}
+                              checked={Boolean(value)}
+                              onChange={(e) => setCustomValue(field.key, e.target.checked)}
+                            />
+                            <span style={{ color: 'var(--ar-text)' }}>{Boolean(value) ? (isAr ? 'نعم' : 'Yes') : (isAr ? 'لا' : 'No')}</span>
+                          </label>
+                        ) : field.fieldType === 'long_text' ? (
+                          <textarea
+                            rows={2}
+                            disabled={isArchived}
+                            value={String(value)}
+                            onChange={(e) => setCustomValue(field.key, e.target.value)}
+                            className="ar-input w-full rounded-md px-2.5 py-1.5 text-xs disabled:opacity-60"
+                          />
+                        ) : (
+                          <input
+                            disabled={isArchived}
+                            type={
+                              field.fieldType === 'number' || field.fieldType === 'currency'
+                                ? 'number'
+                                : field.fieldType === 'date'
+                                  ? 'date'
+                                  : field.fieldType === 'datetime'
+                                    ? 'datetime-local'
+                                    : field.fieldType === 'email'
+                                      ? 'email'
+                                      : field.fieldType === 'url'
+                                        ? 'url'
+                                        : 'text'
+                            }
+                            value={String(value)}
+                            onChange={(e) =>
+                              setCustomValue(
+                                field.key,
+                                field.fieldType === 'number' || field.fieldType === 'currency'
+                                  ? e.target.value === ''
+                                    ? ''
+                                    : Number(e.target.value)
+                                  : e.target.value
+                              )
+                            }
+                            className="ar-input w-full rounded-md px-2.5 py-1.5 text-xs disabled:opacity-60"
+                          />
+                        )}
+                      </div>
+                    );
+                  })}
                 {tenantContactFields.length === 0 && (
                   <div className="text-[11px]" style={{ color: 'var(--ar-text-muted)' }}>
                     {isAr ? 'لا توجد حقول مخصصة بعد. اضغط «حقل جديد» لإضافتها.' : 'No custom fields yet. Click Add Field above.'}
@@ -747,12 +832,12 @@ export function ContactSidePanel({
                       onChange={(e) => {
                         const nextId = e.target.value;
                         setOppPipelineId(nextId);
-                        const nextPipe = pipelines.find((p) => p.id === nextId);
-                        setOppStageId(nextPipe?.stages[0]?.id || '');
+                        const nextPipe = selectablePipelines.find((p) => p.id === nextId);
+                        setOppStageId(nextPipe?.stages.find((s) => s.status !== 'archived')?.id || nextPipe?.stages[0]?.id || '');
                       }}
                       className="ar-input rounded-md px-2 py-1.5 text-[11px]"
                     >
-                      {pipelines.map((p) => (
+                      {selectablePipelines.map((p) => (
                         <option key={p.id} value={p.id}>{p.name}</option>
                       ))}
                     </select>
@@ -761,9 +846,11 @@ export function ContactSidePanel({
                       onChange={(e) => setOppStageId(e.target.value)}
                       className="ar-input rounded-md px-2 py-1.5 text-[11px]"
                     >
-                      {selectedOppPipeline.stages.map((st) => (
-                        <option key={st.id} value={st.id}>{st.name}</option>
-                      ))}
+                      {selectedOppPipeline.stages
+                        .filter((st) => st.status !== 'archived')
+                        .map((st) => (
+                          <option key={st.id} value={st.id}>{st.name}</option>
+                        ))}
                     </select>
                   </div>
                   <div className="flex items-center gap-1.5">

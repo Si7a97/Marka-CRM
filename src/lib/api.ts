@@ -45,7 +45,9 @@ import type {
   WhatsAppSession,
   Workflow,
   WorkflowActionDefinitionPublic,
+  WorkflowDependencies,
   WorkflowExecution,
+  WorkflowFolder,
   WorkflowGraphDefinition,
   WorkflowValidationResult,
   WorkflowVariableField,
@@ -659,10 +661,67 @@ export const api = {
     request<{ tag: Tag }>('/tags', tenantId, { method: 'POST', body: JSON.stringify({ name, color }) }),
   deleteTag: (tenantId: string, id: string) =>
     request<{ deleted: boolean }>(`/tags/${id}`, tenantId, { method: 'DELETE' }),
+  bulkUpdateContactTags: (
+    tenantId: string,
+    body: { contactIds: string[]; mode: 'add' | 'remove' | 'replace' | 'clear'; tags?: string[] }
+  ) =>
+    request<{ ok: boolean; updatedCount: number; mode: string }>('/contacts/bulk-tags', tenantId, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   createCustomField: (tenantId: string, body: Partial<CustomField>) =>
     request<{ field: CustomField }>('/custom-fields', tenantId, { method: 'POST', body: JSON.stringify(body) }),
-  deleteCustomField: (tenantId: string, id: string) =>
-    request<{ deleted: boolean }>(`/custom-fields/${id}`, tenantId, { method: 'DELETE' }),
+  updateCustomField: (
+    tenantId: string,
+    id: string,
+    body: Partial<CustomField> & { confirmTypeConversion?: boolean }
+  ) =>
+    request<{ field: CustomField }>(`/custom-fields/${id}`, tenantId, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  getCustomFieldDependencies: (tenantId: string, id: string) =>
+    request<{ dependencies: import('../types').CustomFieldDependencies }>(
+      `/custom-fields/${id}/dependencies`,
+      tenantId
+    ),
+  previewCustomFieldTypeConversion: (
+    tenantId: string,
+    id: string,
+    body: { targetType: CustomField['fieldType']; options?: string[] }
+  ) =>
+    request<{ preview: import('../types').CustomFieldTypeConversionPreview }>(
+      `/custom-fields/${id}/type-conversion-preview`,
+      tenantId,
+      { method: 'POST', body: JSON.stringify(body) }
+    ),
+  duplicateCustomField: (tenantId: string, id: string) =>
+    request<{ field: CustomField }>(`/custom-fields/${id}/duplicate`, tenantId, { method: 'POST' }),
+  archiveCustomField: (tenantId: string, id: string) =>
+    request<{ field: CustomField }>(`/custom-fields/${id}/archive`, tenantId, { method: 'POST' }),
+  restoreCustomField: (tenantId: string, id: string) =>
+    request<{ field: CustomField }>(`/custom-fields/${id}/restore`, tenantId, { method: 'POST' }),
+  reorderCustomFields: (tenantId: string, orderedIds: string[]) =>
+    request<{ fields: CustomField[] }>('/custom-fields/reorder', tenantId, {
+      method: 'POST',
+      body: JSON.stringify({ orderedIds }),
+    }),
+  bulkCustomFields: (
+    tenantId: string,
+    body: { ids: string[]; action: 'archive' | 'restore' | 'delete'; clearValues?: boolean }
+  ) =>
+    request<{
+      ok: boolean;
+      action: string;
+      succeeded: string[];
+      blocked: Array<{ id: string; name: string; reasons: string[] }>;
+    }>('/custom-fields/bulk', tenantId, { method: 'POST', body: JSON.stringify(body) }),
+  deleteCustomField: (tenantId: string, id: string, options?: { clearValues?: boolean }) =>
+    request<{ deleted: boolean; clearedRecords: number; fieldKey: string }>(
+      `/custom-fields/${id}?clearValues=${options?.clearValues === true ? 'true' : 'false'}`,
+      tenantId,
+      { method: 'DELETE' }
+    ),
 
   getConversations: (tenantId: string, type?: 'private' | 'group') =>
     request<{ conversations: Conversation[] }>(`/conversations${type ? `?type=${type}` : ''}`, tenantId),
@@ -731,31 +790,138 @@ export const api = {
   deleteOpportunity: (tenantId: string, id: string) =>
     request<{ deleted: boolean }>(`/opportunities/${id}`, tenantId, { method: 'DELETE' }),
 
-  createPipeline: (tenantId: string, body: { name: string; stages?: Array<{ name: string; probability?: number }> }) =>
-    request<{ pipeline: Pipeline }>('/pipelines', tenantId, { method: 'POST', body: JSON.stringify(body) }),
+  createPipeline: (
+    tenantId: string,
+    body: {
+      name: string;
+      description?: string;
+      stages?: Array<{ name: string; probability?: number; color?: string; description?: string }>;
+    }
+  ) => request<{ pipeline: Pipeline }>('/pipelines', tenantId, { method: 'POST', body: JSON.stringify(body) }),
+  updatePipeline: (
+    tenantId: string,
+    pipelineId: string,
+    body: {
+      name?: string;
+      description?: string;
+      order?: number;
+      isDefault?: boolean;
+      settings?: { allowEmptyDeals?: boolean; currency?: string };
+    }
+  ) =>
+    request<{ pipeline: Pipeline }>(`/pipelines/${pipelineId}`, tenantId, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  getPipelineDependencies: (tenantId: string, pipelineId: string) =>
+    request<{ dependencies: import('../types').PipelineDependencies }>(
+      `/pipelines/${pipelineId}/dependencies`,
+      tenantId
+    ),
+  duplicatePipeline: (tenantId: string, pipelineId: string) =>
+    request<{ pipeline: Pipeline }>(`/pipelines/${pipelineId}/duplicate`, tenantId, { method: 'POST' }),
+  archivePipeline: (tenantId: string, pipelineId: string) =>
+    request<{ pipeline: Pipeline }>(`/pipelines/${pipelineId}/archive`, tenantId, { method: 'POST' }),
+  restorePipeline: (tenantId: string, pipelineId: string) =>
+    request<{ pipeline: Pipeline }>(`/pipelines/${pipelineId}/restore`, tenantId, { method: 'POST' }),
+  reorderPipelines: (tenantId: string, orderedIds: string[]) =>
+    request<{ pipelines: Pipeline[] }>('/pipelines/reorder', tenantId, {
+      method: 'POST',
+      body: JSON.stringify({ orderedIds }),
+    }),
+  migratePipelineDeals: (
+    tenantId: string,
+    pipelineId: string,
+    body: { targetPipelineId: string; targetStageId: string; sourceStageId?: string }
+  ) =>
+    request<{ ok: boolean; moved: number; movedIds: string[] }>(`/pipelines/${pipelineId}/migrate-deals`, tenantId, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  deletePipeline: (
+    tenantId: string,
+    pipelineId: string,
+    options?: { migrateToPipelineId?: string; migrateToStageId?: string }
+  ) => {
+    const qs = new URLSearchParams();
+    if (options?.migrateToPipelineId) qs.set('migrateToPipelineId', options.migrateToPipelineId);
+    if (options?.migrateToStageId) qs.set('migrateToStageId', options.migrateToStageId);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{ deleted: boolean; migratedDeals: number }>(`/pipelines/${pipelineId}${suffix}`, tenantId, {
+      method: 'DELETE',
+    });
+  },
   addPipelineStage: (
     tenantId: string,
     pipelineId: string,
-    body: { name: string; probability?: number; position?: number }
+    body: { name: string; probability?: number; position?: number; color?: string; description?: string }
   ) =>
     request<{ pipeline: Pipeline; stage: Pipeline['stages'][number] }>(`/pipelines/${pipelineId}/stages`, tenantId, {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+  getPipelineStageDependencies: (tenantId: string, pipelineId: string, stageId: string) =>
+    request<{ dependencies: import('../types').StageDependencies }>(
+      `/pipelines/${pipelineId}/stages/${stageId}/dependencies`,
+      tenantId
+    ),
   updatePipelineStage: (
     tenantId: string,
     pipelineId: string,
     stageId: string,
-    body: { name?: string; probability?: number; direction?: 'up' | 'down' }
+    body: {
+      name?: string;
+      probability?: number;
+      direction?: 'up' | 'down';
+      position?: number;
+      color?: string;
+      description?: string;
+      status?: 'active' | 'archived';
+    }
   ) =>
     request<{ pipeline: Pipeline; stage: Pipeline['stages'][number] }>(
       `/pipelines/${pipelineId}/stages/${stageId}`,
       tenantId,
       { method: 'PATCH', body: JSON.stringify(body) }
     ),
-  deletePipelineStage: (tenantId: string, pipelineId: string, stageId: string) =>
-    request<{ pipeline: Pipeline; fallbackStageId: string }>(
-      `/pipelines/${pipelineId}/stages/${stageId}`,
+  deletePipelineStage: (
+    tenantId: string,
+    pipelineId: string,
+    stageId: string,
+    options?: { migrateToStageId?: string }
+  ) => {
+    const suffix = options?.migrateToStageId
+      ? `?migrateToStageId=${encodeURIComponent(options.migrateToStageId)}`
+      : '';
+    return request<{ pipeline: Pipeline; fallbackStageId: string; migratedDeals: number }>(
+      `/pipelines/${pipelineId}/stages/${stageId}${suffix}`,
+      tenantId,
+      { method: 'DELETE' }
+    );
+  },
+
+  listWorkflowFolders: (tenantId: string) =>
+    request<{ folders: WorkflowFolder[] }>('/workflow-folders', tenantId),
+  createWorkflowFolder: (
+    tenantId: string,
+    body: { name: string; description?: string; color?: string; icon?: string; parentId?: string | null }
+  ) =>
+    request<{ folder: WorkflowFolder }>('/workflow-folders', tenantId, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateWorkflowFolder: (
+    tenantId: string,
+    folderId: string,
+    body: { name?: string; description?: string | null; color?: string | null; icon?: string | null; parentId?: string | null; order?: number }
+  ) =>
+    request<{ folder: WorkflowFolder }>(`/workflow-folders/${folderId}`, tenantId, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  deleteWorkflowFolder: (tenantId: string, folderId: string) =>
+    request<{ deleted: boolean; movedWorkflowsCount: number; reparentedFoldersCount: number; folderName: string }>(
+      `/workflow-folders/${folderId}`,
       tenantId,
       { method: 'DELETE' }
     ),
@@ -764,6 +930,22 @@ export const api = {
     request<{ workflow: Workflow }>('/workflows', tenantId, { method: 'POST', body: JSON.stringify(body) }),
   updateWorkflow: (tenantId: string, id: string, body: Partial<Workflow>) =>
     request<{ workflow: Workflow }>(`/workflows/${id}`, tenantId, { method: 'PATCH', body: JSON.stringify(body) }),
+  renameWorkflow: (tenantId: string, id: string, name: string) =>
+    request<{ workflow: Workflow }>(`/workflows/${id}/rename`, tenantId, {
+      method: 'PATCH',
+      body: JSON.stringify({ name }),
+    }),
+  moveWorkflowToFolder: (tenantId: string, id: string, folderId: string | null) =>
+    request<{ workflow: Workflow; folderId: string | null }>(`/workflows/${id}/move`, tenantId, {
+      method: 'POST',
+      body: JSON.stringify({ folderId }),
+    }),
+  archiveWorkflow: (tenantId: string, id: string) =>
+    request<{ workflow: Workflow }>(`/workflows/${id}/archive`, tenantId, { method: 'POST' }),
+  restoreWorkflow: (tenantId: string, id: string) =>
+    request<{ workflow: Workflow }>(`/workflows/${id}/restore`, tenantId, { method: 'POST' }),
+  getWorkflowDependencies: (tenantId: string, id: string) =>
+    request<{ dependencies: WorkflowDependencies }>(`/workflows/${id}/dependencies`, tenantId),
   duplicateWorkflow: (tenantId: string, id: string) =>
     request<{ workflow: Workflow }>(`/workflows/${id}/duplicate`, tenantId, { method: 'POST' }),
   deleteWorkflow: (tenantId: string, id: string) =>
@@ -1236,6 +1418,17 @@ export const api = {
     request<{ execution: DurableWorkflowExecution }>(`/workflows/v2/executions/${execId}/cancel`, tenantId, {
       method: 'POST',
     }),
+  getWorkflowV2Capabilities: (tenantId: string) =>
+    request<{ capabilities: import('../types.ts').WorkflowCapabilityEntry[] }>('/workflows/v2/capabilities', tenantId),
+  getWorkflowV2Dlq: (tenantId: string, limit = 100) =>
+    request<{ executions: DurableWorkflowExecution[] }>(`/workflows/v2/dlq?limit=${limit}`, tenantId),
+  replayWorkflowV2Execution: (tenantId: string, execId: string, fromNodeId?: string) =>
+    request<{ execution: DurableWorkflowExecution }>(`/workflows/v2/executions/${execId}/replay`, tenantId, {
+      method: 'POST',
+      body: JSON.stringify({ fromNodeId }),
+    }),
+  explainWorkflowV2: (tenantId: string, workflowId: string) =>
+    request<{ report: import('../types.ts').WorkflowExplainReport }>(`/workflows/v2/${workflowId}/explain`, tenantId),
 
   // Platform persistence diagnostics & backups (Root Owner)
   getPersistenceStatus: () =>

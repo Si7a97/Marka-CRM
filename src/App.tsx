@@ -1305,6 +1305,17 @@ export default function App() {
                 showToast('Workflow deleted.');
                 refreshDashboard();
               }}
+              onWorkflowChanged={(updated) => {
+                setWorkspace((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        workflows: prev.workflows.map((w) => (w.id === updated.id ? updated : w)),
+                      }
+                    : prev
+                );
+                refreshDashboard();
+              }}
               onTestRunWorkflow={async (id, payload) => {
                 const res = await api.testRunWorkflow(tenantId, id, payload);
                 setWorkspace((prev) =>

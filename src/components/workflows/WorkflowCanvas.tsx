@@ -97,10 +97,46 @@ export function getSourcePortsForNode(node: WorkflowNode): Array<{ handle: strin
       return variants.map((v: any) => ({ handle: String(v.id), label: `${v.label} (${v.weight}%)` }));
     }
     case 'loop':
+    case 'for_each':
       return [
         { handle: 'loop_body', label: 'Loop Body' },
         { handle: 'loop_done', label: 'Done' },
       ];
+    case 'switch': {
+      const cases = Array.isArray(cfg.cases) ? cfg.cases : [];
+      return [
+        ...cases.map((c: any, i: number) => ({
+          handle: String(c.id || c.handle || `case_${i}`),
+          label: String(c.label || c.value || `Case ${i + 1}`),
+        })),
+        { handle: 'default', label: 'Default' },
+      ];
+    }
+    case 'parallel': {
+      const branches = Array.isArray(cfg.branches) && cfg.branches.length > 0
+        ? cfg.branches
+        : [{ id: 'branch_a', label: 'Branch A' }, { id: 'branch_b', label: 'Branch B' }];
+      return [
+        ...branches.map((b: any, i: number) => ({
+          handle: String(b.id || `branch_${i}`),
+          label: String(b.label || `Branch ${i + 1}`),
+        })),
+        { handle: 'join', label: 'Join' },
+      ];
+    }
+    case 'rate_limit':
+      return [
+        { handle: 'default', label: 'Allowed' },
+        { handle: 'rate_limited', label: 'Limited' },
+      ];
+    case 'sub_workflow':
+      return [
+        { handle: 'default', label: 'Next' },
+        { handle: 'error', label: 'On Error' },
+      ];
+    case 'jump_to_goal':
+    case 'return_output':
+      return [];
     case 'wait':
     case 'delay':
       return cfg.waitMode === 'until_condition' || cfg.waitMode === 'until_event'
@@ -133,29 +169,41 @@ function getNodeVisual(kind: WorkflowNode['kind']) {
     case 'condition':
     case 'branch':
       return { icon: GitBranch, color: '#A86A00', badge: 'BRANCH' };
+    case 'switch':
+      return { icon: GitBranch, color: '#A86A00', badge: 'SWITCH' };
     case 'wait':
     case 'delay':
       return { icon: Clock, color: '#2A4FA8', badge: 'WAIT' };
     case 'goal':
-      return { icon: Flag, color: '#1E7B4B', badge: 'GOAL' };
+    case 'jump_to_goal':
+      return { icon: Flag, color: '#1E7B4B', badge: kind === 'goal' ? 'GOAL' : 'JUMP' };
     case 'exit':
       return { icon: LogOut, color: '#76728A', badge: 'EXIT' };
     case 'end':
-      return { icon: Square, color: '#4B4A60', badge: 'END' };
+    case 'return_output':
+      return { icon: Square, color: '#4B4A60', badge: kind === 'end' ? 'END' : 'RETURN' };
     case 'stop_on_reply':
       return { icon: ShieldAlert, color: '#C8321E', badge: 'STOP' };
     case 'split_traffic':
     case 'ab_test':
-      return { icon: Split, color: '#2A4FA8', badge: 'SPLIT' };
+    case 'parallel':
+    case 'join':
+      return { icon: Split, color: '#2A4FA8', badge: kind === 'parallel' ? 'PARALLEL' : kind === 'join' ? 'JOIN' : 'SPLIT' };
     case 'loop':
-      return { icon: Repeat, color: '#4B4A60', badge: 'LOOP' };
+    case 'for_each':
+      return { icon: Repeat, color: '#4B4A60', badge: kind === 'for_each' ? 'FOR EACH' : 'LOOP' };
+    case 'transform':
+      return { icon: Activity, color: '#2A4FA8', badge: 'TRANSFORM' };
+    case 'sub_workflow':
+      return { icon: Play, color: '#1C1B2E', badge: 'SUB-FLOW' };
     case 'business_hours':
       return { icon: Timer, color: '#1C1B2E', badge: 'HOURS' };
     case 'http_request':
       return { icon: Globe, color: '#E8432E', badge: 'HTTP' };
+    case 'rate_limit':
     case 'error_handler':
     case 'retry':
-      return { icon: Activity, color: '#C8321E', badge: 'GUARD' };
+      return { icon: Activity, color: '#C8321E', badge: kind === 'rate_limit' ? 'LIMIT' : kind === 'retry' ? 'RETRY' : 'GUARD' };
     default:
       return { icon: Play, color: '#1E7B4B', badge: 'ACTION' };
   }

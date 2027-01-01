@@ -238,10 +238,21 @@ export function getContextualVariables(params: {
     { path: 'workflow.trigger.event', token: '{{workflow.trigger.event}}', label: 'Trigger Event', group: 'Workflow', type: 'string' },
     { path: 'workflow.trigger.source', token: '{{workflow.trigger.source}}', label: 'Trigger Source', group: 'Workflow', type: 'string' },
     { path: 'workflow.now', token: '{{workflow.now}}', label: 'Current Timestamp', group: 'Workflow', type: 'date' },
+    { path: 'loop.item', token: '{{loop.item}}', label: 'Current Loop Item', group: 'Loop', type: 'object' },
+    { path: 'loop.index', token: '{{loop.index}}', label: 'Current Loop Index', group: 'Loop', type: 'number' },
+    { path: 'loop.total', token: '{{loop.total}}', label: 'Loop Total Items', group: 'Loop', type: 'number' },
+    { path: 'trigger.payload.driveFileId', token: '{{trigger.payload.driveFileId}}', label: 'Google Drive File ID', group: 'Google Drive', type: 'string' },
+    { path: 'trigger.payload.fileName', token: '{{trigger.payload.fileName}}', label: 'Drive File Name', group: 'Google Drive', type: 'string' },
+    { path: 'trigger.payload.mimeType', token: '{{trigger.payload.mimeType}}', label: 'Drive MIME Type', group: 'Google Drive', type: 'string' },
+    { path: 'trigger.payload.folderId', token: '{{trigger.payload.folderId}}', label: 'Drive Folder ID', group: 'Google Drive', type: 'string' },
+    { path: 'trigger.payload.webViewLink', token: '{{trigger.payload.webViewLink}}', label: 'Drive Web View Link', group: 'Google Drive', type: 'string' },
+    { path: 'trigger.payload.tag', token: '{{trigger.payload.tag}}', label: 'Changed Tag Name', group: 'Tags', type: 'string' },
   ];
 
-  // Dynamic tenant custom fields
-  const customFields = (params.store.customFields || []).filter((cf) => cf.tenantId === params.tenantId);
+  // Dynamic tenant custom fields (exclude archived fields from new workflow pickers; legacy workflows still resolve stored keys at runtime)
+  const customFields = (params.store.customFields || []).filter(
+    (cf) => cf.tenantId === params.tenantId && cf.status !== 'archived'
+  );
   for (const cf of customFields) {
     const safeKey = String(cf.key || cf.id).replace(/[^a-zA-Z0-9_]/g, '_');
     fields.push({

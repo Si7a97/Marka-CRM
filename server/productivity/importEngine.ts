@@ -472,7 +472,9 @@ export function startBackgroundImportJob(params: {
     updateImportJob(job);
 
     const store = params.storeGetter();
-    const defaultPipeline = store.pipelines.find((p) => p.tenantId === params.tenantId);
+    const defaultPipeline =
+      store.pipelines.find((p) => p.tenantId === params.tenantId && p.status !== 'archived') ||
+      store.pipelines.find((p) => p.tenantId === params.tenantId);
 
     for (let i = 0; i < params.rows.length; i++) {
       if (job.cancelRequested) {

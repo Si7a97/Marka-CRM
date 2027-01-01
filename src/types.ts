@@ -52,12 +52,18 @@ export type SenderType = 'contact' | 'agent' | 'ai' | 'system';
 
 export type CustomFieldType =
   | 'text'
+  | 'long_text'
   | 'number'
+  | 'currency'
   | 'date'
+  | 'datetime'
   | 'dropdown'
   | 'multi_select'
   | 'checkbox'
-  | 'url';
+  | 'radio'
+  | 'url'
+  | 'email'
+  | 'phone';
 
 export interface Tenant {
   id: string;
@@ -429,7 +435,48 @@ export interface CustomField {
   name: string;
   key: string;
   fieldType: CustomFieldType;
+  description?: string;
+  group?: string;
+  order?: number;
+  status?: 'active' | 'archived';
+  archivedAt?: string;
+  isSystem?: boolean;
+  required?: boolean;
   options?: string[];
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface CustomFieldWorkflowRef {
+  workflowId: string;
+  workflowName: string;
+  status: string;
+  nodeLabels: string[];
+}
+
+export interface CustomFieldDependencies {
+  fieldId: string;
+  fieldKey: string;
+  isSystem: boolean;
+  affectedRecordsCount: number;
+  activeWorkflowRefs: CustomFieldWorkflowRef[];
+  inactiveWorkflowRefs: CustomFieldWorkflowRef[];
+  savedViewRefs: Array<{ id: string; name: string }>;
+  bookingPageRefs: Array<{ id: string; name: string }>;
+  canArchive: boolean;
+  canHardDelete: boolean;
+  blockingReasons: string[];
+}
+
+export interface CustomFieldTypeConversionPreview {
+  fieldId: string;
+  fromType: CustomFieldType;
+  toType: CustomFieldType;
+  totalValues: number;
+  convertibleCount: number;
+  unconvertibleCount: number;
+  isLossless: boolean;
+  sampleUnconvertible: Array<{ recordId: string; recordName: string; value: string }>;
 }
 
 export interface Contact {
@@ -709,13 +756,60 @@ export interface PipelineStage {
   name: string;
   position: number;
   probability: number;
+  description?: string;
+  color?: string;
+  status?: 'active' | 'archived';
+  archivedAt?: string;
 }
 
 export interface Pipeline {
   id: string;
   tenantId: string;
   name: string;
+  description?: string;
+  order?: number;
+  status?: 'active' | 'archived';
+  archivedAt?: string;
+  isDefault?: boolean;
+  settings?: {
+    allowEmptyDeals?: boolean;
+    currency?: string;
+  };
   stages: PipelineStage[];
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface PipelineWorkflowRef {
+  workflowId: string;
+  workflowName: string;
+  status: string;
+  matchedIds: string[];
+}
+
+export interface PipelineDependencies {
+  pipelineId: string;
+  dealsCount: number;
+  stageCount: number;
+  activeStageCount: number;
+  dealsByStage: Record<string, number>;
+  activeWorkflowRefs: PipelineWorkflowRef[];
+  inactiveWorkflowRefs: PipelineWorkflowRef[];
+  savedViewRefs: Array<{ id: string; name: string }>;
+  canArchive: boolean;
+  canHardDelete: boolean;
+  blockingReasons: string[];
+}
+
+export interface StageDependencies {
+  pipelineId: string;
+  stageId: string;
+  dealsCount: number;
+  activeWorkflowRefs: PipelineWorkflowRef[];
+  inactiveWorkflowRefs: PipelineWorkflowRef[];
+  canArchive: boolean;
+  canHardDelete: boolean;
+  blockingReasons: string[];
 }
 
 export interface Opportunity {
@@ -780,6 +874,14 @@ export type WorkflowNodeKind =
   | 'http_request'
   | 'error_handler'
   | 'retry'
+  | 'switch'
+  | 'for_each'
+  | 'parallel'
+  | 'join'
+  | 'transform'
+  | 'jump_to_goal'
+  | 'sub_workflow'
+  | 'return_output'
   | 'end';
 
 export type WorkflowRuleOperator =
@@ -886,8 +988,39 @@ export interface Workflow {
   runsSuccess: number;
   runsFailed: number;
   lastRunAt?: string;
+  folderId?: string | null;
   createdAt: string;
   updatedAt?: string;
+}
+
+export interface WorkflowFolder {
+  id: string;
+  tenantId: string;
+  name: string;
+  description?: string;
+  color?: string;
+  icon?: string;
+  parentId?: string | null;
+  order?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WorkflowSubWorkflowRef {
+  workflowId: string;
+  workflowName: string;
+  status: Workflow['status'];
+  nodeLabels: string[];
+}
+
+export interface WorkflowDependencies {
+  workflowId: string;
+  activeSubWorkflowRefs: WorkflowSubWorkflowRef[];
+  inactiveSubWorkflowRefs: WorkflowSubWorkflowRef[];
+  executionsCount: number;
+  waitingExecutionsCount: number;
+  canDelete: boolean;
+  blockingReasons: string[];
 }
 
 export type WorkflowActionAvailability =
@@ -918,8 +1051,10 @@ export type WorkflowActionCategory =
   | 'Facebook Messenger'
   | 'Instagram'
   | 'TikTok'
+  | 'Social'
   | 'CRM'
   | 'Contacts'
+  | 'Tags'
   | 'Conversations & Inbox'
   | 'Messages & Communication'
   | 'Opportunities & Pipelines'
@@ -927,8 +1062,12 @@ export type WorkflowActionCategory =
   | 'Appointments & Calendar'
   | 'Products, Orders & Payments'
   | 'Knowledge Base & AI'
+  | 'Storage'
+  | 'Google Drive'
   | 'Google Workspace'
+  | 'Notifications'
   | 'Webhook & HTTP'
+  | 'System'
   | 'GHL Integration';
 
 export interface WorkflowActionFieldSpec {
@@ -1061,10 +1200,57 @@ export interface DurableWorkflowExecution {
   retryCount: number;
   error?: string;
   finalOutcome?: string;
+  depth?: number;
+  visitedWorkflowIds?: string[];
+  parentExecutionId?: string;
+  output?: Record<string, unknown>;
+  deadLettered?: boolean;
+  deadLetterReason?: string;
+  failedNodeId?: string;
+  replayedFromNodeId?: string;
+  replayedFromExecutionId?: string;
+  timedOut?: boolean;
+  loopItem?: unknown;
   startedAt: string;
   updatedAt: string;
   completedAt?: string;
   durationMs: number;
+}
+
+export type WorkflowCapabilityStatus =
+  | 'supported'
+  | 'requires_integration'
+  | 'requires_permission'
+  | 'requires_plan'
+  | 'temporarily_unavailable'
+  | 'unsupported_by_provider';
+
+export interface WorkflowCapabilityEntry {
+  id: string;
+  kind: 'event' | 'action' | 'logic';
+  displayName: string;
+  category: string;
+  description: string;
+  status: WorkflowCapabilityStatus;
+  reason?: string;
+  requiredPermissions?: string[];
+  requiredIntegration?: string;
+  executable: boolean;
+}
+
+export interface WorkflowExplainReport {
+  workflowId: string;
+  workflowName: string;
+  version: number;
+  publishedVersion?: number;
+  status: string;
+  enrollmentMode: 'OR' | 'AND';
+  triggers: Array<{ id: string; eventType: string; label: string; summary: string }>;
+  steps: Array<{ id: string; kind: WorkflowNodeKind; label: string; summary: string; branches?: string[] }>;
+  integrationsUsed: string[];
+  safeguards: string[];
+  warnings: string[];
+  summaryText: string;
 }
 
 export interface WorkflowValidationIssue {
@@ -1300,6 +1486,12 @@ export type EventConditionOperator =
   | 'is_not_empty'
   | 'array_contains'
   | 'array_not_contains'
+  | 'has_tag'
+  | 'not_has_tag'
+  | 'has_any_tag'
+  | 'has_all_tags'
+  | 'has_none_of_tags'
+  | 'tag_count'
   | 'before'
   | 'after'
   | 'older_than_minutes'
@@ -1317,13 +1509,21 @@ export type TriggerLibraryCategory =
   | 'Messages'
   | 'Conversations'
   | 'Contacts'
+  | 'Tags'
   | 'WhatsApp'
   | 'Groups'
   | 'Sales & Opportunities'
   | 'Appointments'
   | 'Tasks'
   | 'Orders & Payments'
+  | 'Storage'
+  | 'Google Drive'
   | 'Google Workspace'
+  | 'Forms'
+  | 'AI'
+  | 'Notifications'
+  | 'Integrations'
+  | 'System'
   | 'GoHighLevel'
   | 'Meta'
   | 'Custom Events'
@@ -1698,6 +1898,9 @@ export interface SocialMediaAttachment {
 
 export type SocialContentStatus =
   | 'draft'
+  | 'pending_approval'
+  | 'approved'
+  | 'rejected'
   | 'scheduled'
   | 'publishing'
   | 'published'
@@ -1759,6 +1962,16 @@ export interface SocialContentItemRecord {
   youtubeThumbnailDriveOwnerUserId?: string;
   createdBy: string;
   createdByUserId?: string;
+  approval?: {
+    status: 'pending' | 'approved' | 'rejected';
+    requestedBy?: string;
+    requestedAt?: string;
+    approverUserId?: string;
+    reviewedBy?: string;
+    reviewedByUserId?: string;
+    reviewedAt?: string;
+    note?: string;
+  };
   createdAt: string;
   updatedAt: string;
   lastRunAt?: string;
@@ -3226,7 +3439,8 @@ export type TeamNotificationType =
   | 'booking_assigned'
   | 'opportunity_won'
   | 'invoice_overdue'
-  | 'payment_received';
+  | 'payment_received'
+  | 'automation_alert';
 
 export interface TeamNotification {
   id: string;

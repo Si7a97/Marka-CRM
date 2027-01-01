@@ -41,6 +41,65 @@ import {
 
 const mediaStorage = createMediaStorage();
 
+export interface DriveAutomationFilter {
+  watchedFolderIds?: string[];
+  allowedMimeTypes?: string[];
+  filenameContains?: string;
+}
+
+export interface DriveAutomationEvent {
+  tenantId: string;
+  eventName:
+    | 'drive.file_created'
+    | 'drive.file_changed'
+    | 'drive.file_moved'
+    | 'drive.file_trashed'
+    | 'drive.folder_changed';
+  idempotencyKey: string;
+  payload: Record<string, unknown>;
+}
+
+export type DriveAutomationEventListener = (ev: DriveAutomationEvent) => void;
+const driveAutomationListeners = new Set<DriveAutomationEventListener>();
+
+export function registerDriveAutomationEventListener(listener: DriveAutomationEventListener): () => void {
+  driveAutomationListeners.add(listener);
+  return () => {
+    driveAutomationListeners.delete(listener);
+  };
+}
+
+function emitDriveAutomationEvent(ev: DriveAutomationEvent): void {
+  for (const listener of Array.from(driveAutomationListeners)) {
+    try {
+      listener(ev);
+    } catch (err) {
+      console.warn('[DriveSyncWorker] automation listener error:', err instanceof Error ? err.message : err);
+    }
+  }
+}
+
+export function matchesDriveAutomationFilter(
+  item: { name?: string; mimeType?: string; parents?: string[] },
+  filter: DriveAutomationFilter
+): boolean {
+  const watched = (filter.watchedFolderIds || []).map((x) => x.trim()).filter(Boolean);
+  if (watched.length > 0) {
+    const parents = item.parents || [];
+    if (!parents.some((p) => watched.includes(p))) return false;
+  }
+  const mimes = (filter.allowedMimeTypes || []).map((x) => x.trim().toLowerCase()).filter(Boolean);
+  if (mimes.length > 0) {
+    const mime = String(item.mimeType || '').toLowerCase();
+    if (!mimes.some((m) => mime === m || mime.startsWith(m))) return false;
+  }
+  if (filter.filenameContains && filter.filenameContains.trim()) {
+    const needle = filter.filenameContains.trim().toLowerCase();
+    if (!String(item.name || '').toLowerCase().includes(needle)) return false;
+  }
+  return true;
+}
+
 export async function readStorageFileBuffer(file: StorageFileRecord): Promise<Buffer | null> {
   if (!file.storageKey) return null;
   if (isPostgresConfigured()) {
@@ -294,6 +353,7 @@ export async function syncDriveChangesForTenant(params: {
       return { ok: true, imported: 0, updated: 0, conflicts: 0, trashed: 0 };
     }
 
+    const changedFolderCounts = new Map<string, number>();
     for (const ch of delta.changes) {
       const existing = getFileByDriveId(tenantId, ch.fileId);
       if (ch.removed || ch.file?.trashed) {
@@ -304,6 +364,15 @@ export async function syncDriveChangesForTenant(params: {
           saveFile(existing);
           trashed += 1;
         }
+        emitDriveAutomationEvent({
+          tenantId,
+          eventName: 'drive.file_trashed',
+          idempotencyKey: `drive_trash:${tenantId}:${ch.fileId}:${delta.newStartPageToken || ''}`,
+          payload: {
+            driveFileId: ch.fileId,
+            fileName: ch.file?.name || existing?.name,
+          },
+        });
         continue;
       }
       const item = ch.file;
@@ -317,7 +386,56 @@ export async function syncDriveChangesForTenant(params: {
           ef.updatedAt = item.modifiedTime || new Date().toISOString();
           saveFolder(ef);
         }
+        emitDriveAutomationEvent({
+          tenantId,
+          eventName: 'drive.folder_changed',
+          idempotencyKey: `drive_fld:${tenantId}:${item.id}:${item.modifiedTime || delta.newStartPageToken || ''}`,
+          payload: {
+            folderId: item.id,
+            folderName: item.name,
+            changeCount: 1,
+          },
+        });
         continue;
+      }
+
+      // Emit reference-only Drive automation events for watched changes (never copies binaries for automation)
+      const prevParentId = existing?.driveParentId;
+      const nextParentId = item.parents?.[0];
+      const refPayload = {
+        driveFileId: item.id,
+        fileName: item.name,
+        mimeType: item.mimeType,
+        folderId: nextParentId,
+        parents: item.parents || [],
+        sizeBytes: item.size ? Number(item.size) : undefined,
+        webViewLink: item.webViewLink,
+        modifiedTime: item.modifiedTime,
+      };
+      if (!existing) {
+        emitDriveAutomationEvent({
+          tenantId,
+          eventName: 'drive.file_created',
+          idempotencyKey: `drive_new:${tenantId}:${item.id}:${item.modifiedTime || ''}`,
+          payload: refPayload,
+        });
+      } else if (prevParentId && nextParentId && prevParentId !== nextParentId) {
+        emitDriveAutomationEvent({
+          tenantId,
+          eventName: 'drive.file_moved',
+          idempotencyKey: `drive_move:${tenantId}:${item.id}:${nextParentId}:${item.modifiedTime || ''}`,
+          payload: { ...refPayload, fromFolderId: prevParentId },
+        });
+      } else if (!existing.driveModifiedTime || existing.driveModifiedTime !== item.modifiedTime) {
+        emitDriveAutomationEvent({
+          tenantId,
+          eventName: 'drive.file_changed',
+          idempotencyKey: `drive_chg:${tenantId}:${item.id}:${item.modifiedTime || ''}`,
+          payload: refPayload,
+        });
+      }
+      if (nextParentId) {
+        changedFolderCounts.set(nextParentId, (changedFolderCounts.get(nextParentId) || 0) + 1);
       }
 
       // Only pull files matching our root folder or already linked in MARKA
@@ -419,6 +537,15 @@ export async function syncDriveChangesForTenant(params: {
         });
         imported += 1;
       }
+    }
+
+    for (const [folderId, changeCount] of changedFolderCounts.entries()) {
+      emitDriveAutomationEvent({
+        tenantId,
+        eventName: 'drive.folder_changed',
+        idempotencyKey: `drive_fld_batch:${tenantId}:${folderId}:${delta.newStartPageToken || ''}`,
+        payload: { folderId, changeCount },
+      });
     }
 
     saveDriveSyncConfig(tenantId, {

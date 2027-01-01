@@ -13,6 +13,18 @@ import {
   isUsingPostgres,
   saveStore,
 } from './store.ts';
+import {
+  analyzeCustomFieldDependencies,
+  convertCustomFieldValue,
+  isProtectedCustomField,
+  previewCustomFieldTypeConversion,
+  SUPPORTED_CUSTOM_FIELD_TYPES,
+} from './crm/customFieldService.ts';
+import {
+  analyzePipelineDependencies,
+  analyzeStageDependencies,
+  migratePipelineDeals,
+} from './crm/pipelineService.ts';
 import { createStoreBackup, listStoreBackups, verifyStoreBackup } from './backup.ts';
 import {
   checkPostgresHealth,
@@ -95,7 +107,11 @@ import { processDueReminders } from './calendar/calendarReminderEngine.ts';
 import { startCalendarSyncWorker } from './calendar/calendarSyncWorker.ts';
 import { flushStorageStore, hydrateStorageStore } from './storage/storageStore.ts';
 import { registerStorageRoutes } from './storage/storageRoutes.ts';
-import { startStorageDriveSyncWorker } from './storage/driveSyncWorker.ts';
+import {
+  registerDriveAutomationEventListener,
+  startStorageDriveSyncWorker,
+  syncDriveChangesForTenant,
+} from './storage/driveSyncWorker.ts';
 import {
   deleteStructuredDataset,
   flushStructuredKBStore,
@@ -208,6 +224,7 @@ import {
   recordTenantAIEventReceived,
 } from './ai/aiPersistenceQueue.ts';
 import {
+  buildCapabilityCatalog,
   enrichWorkflowActionsForTenant,
   executeWorkflowAction,
   listWorkflowActions,
@@ -215,21 +232,34 @@ import {
 } from './workflows/actionRegistry.ts';
 import { getContextualVariables } from './workflows/variableEngine.ts';
 import {
+  analyzeWorkflowDependencies,
+  assignWorkflowToFolder,
+  clearWorkflowFolderAssignment,
+  createWorkflowFolder,
+  decorateWorkflowWithFolder,
+  decorateWorkflowsWithFolders,
+  deleteWorkflowFolder,
+  findWorkflowFolder,
   getDurableExecution,
   getWorkflowGraph,
   hydrateWorkflowV2Store,
+  listDeadLetterExecutions,
   listDurableExecutions,
   listMigrationBackups,
+  listWorkflowFolders,
   listWorkflowVersions,
   publishWorkflowVersion,
   restoreWorkflowVersionAsDraft,
   saveWorkflowGraphDraft,
+  updateWorkflowFolder,
 } from './workflows/workflowStore.ts';
 import { validateWorkflowGraph } from './workflows/graphValidator.ts';
 import {
   cancelWorkflowExecution,
+  explainWorkflowGraph,
   notifyWaitingWorkflowsOfEvent,
   pauseWorkflowExecution,
+  replayWorkflowExecution,
   resumeDueWorkflowExecutions,
   resumeWorkflowExecution,
   startWorkflowGraphExecution,
@@ -881,7 +911,26 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       },
     });
 
-    // Durable Google Drive background synchronization worker
+    // Durable Google Drive background synchronization worker + Drive-to-Social automation event bridge
+    registerDriveAutomationEventListener((ev) => {
+      if (!isStoreReady()) return;
+      try {
+        publishEvent(
+          storeGetter(),
+          {
+            eventName: ev.eventName,
+            tenantId: ev.tenantId,
+            idempotencyKey: ev.idempotencyKey,
+            source: 'google_drive',
+            origin: 'external',
+            payload: ev.payload,
+          },
+          { saveStore: storeSaver }
+        );
+      } catch (err) {
+        console.warn('[DriveAutomation] publishEvent failed:', err instanceof Error ? err.message : err);
+      }
+    });
     const driveWorker = startStorageDriveSyncWorker({ isStoreReady });
 
     // Background overdue invoice & task sweep (every 10 minutes)
@@ -5723,7 +5772,9 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
         ? store.opportunities.filter((o) => o.tenantId === tenantId)
         : [],
       tasks: store.tasks.filter((t) => t.tenantId === tenantId),
-      workflows: canSeeWorkflows ? store.workflows.filter((w) => w.tenantId === tenantId) : [],
+      workflows: canSeeWorkflows
+        ? decorateWorkflowsWithFolders(store.workflows.filter((w) => w.tenantId === tenantId))
+        : [],
       executions: canSeeWorkflows
         ? store.executions
             .filter((e) => e.tenantId === tenantId)
@@ -6340,17 +6391,48 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       }
     }
     if (body.leadStatus !== undefined) contact.leadStatus = body.leadStatus;
-    if (body.assignedUserId !== undefined) contact.assignedUserId = body.assignedUserId || undefined;
-    if (Array.isArray(body.tags)) {
-      const prevTags = new Set(contact.tags || []);
-      const addedTags = body.tags.filter((tg) => !prevTags.has(tg));
-      const removedTags = (contact.tags || []).filter((tg) => !body.tags!.includes(tg));
-      contact.tags = body.tags;
-      const conv = store.conversations.find((cv) => cv.tenantId === tenantId && cv.contactId === contact.id);
-      if (conv) conv.tags = [...body.tags];
-      for (const addedTag of addedTags) {
+    if (body.assignedUserId !== undefined) {
+      const prevAssigned = contact.assignedUserId;
+      const nextAssigned = body.assignedUserId || undefined;
+      contact.assignedUserId = nextAssigned;
+      if (prevAssigned !== nextAssigned) {
         publishEvent(store, {
-          eventName: 'contact.tag_added',
+          eventName: 'contact.assigned',
+          tenantId,
+          source: 'crm',
+          origin: 'employee',
+          payload: {
+            contactId: contact.id,
+            contactName: contact.name,
+            previousAssignedUserId: prevAssigned,
+            assignedUserId: nextAssigned,
+            assignedUser: nextAssigned,
+          },
+        });
+      }
+    }
+    if (Array.isArray(body.tags)) {
+      const previousTags = [...(contact.tags || [])];
+      const dedupedNext: string[] = [];
+      const seenLower = new Set<string>();
+      for (const raw of body.tags) {
+        const clean = String(raw || '').trim();
+        if (!clean) continue;
+        const k = clean.toLowerCase();
+        if (seenLower.has(k)) continue;
+        seenLower.add(k);
+        dedupedNext.push(clean);
+      }
+      const prevLower = new Set(previousTags.map((tg) => tg.toLowerCase()));
+      const nextLower = new Set(dedupedNext.map((tg) => tg.toLowerCase()));
+      const addedTags = dedupedNext.filter((tg) => !prevLower.has(tg.toLowerCase()));
+      const removedTags = previousTags.filter((tg) => !nextLower.has(tg.toLowerCase()));
+      contact.tags = dedupedNext;
+      const conv = store.conversations.find((cv) => cv.tenantId === tenantId && cv.contactId === contact.id);
+      if (conv) conv.tags = [...dedupedNext];
+      if (addedTags.length > 0 || removedTags.length > 0) {
+        publishEvent(store, {
+          eventName: 'tag.changed',
           tenantId,
           source: 'crm',
           origin: 'employee',
@@ -6358,28 +6440,66 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
             contactId: contact.id,
             contactName: contact.name,
             contactPhone: contact.phone,
+            previousTags,
             tags: contact.tags,
-            addedTag,
+            addedTags,
+            removedTags,
           },
         });
       }
+      for (const addedTag of addedTags) {
+        const payload = {
+          contactId: contact.id,
+          contactName: contact.name,
+          contactPhone: contact.phone,
+          previousTags,
+          tags: contact.tags,
+          tag: addedTag,
+          addedTag,
+        };
+        publishEvent(store, { eventName: 'contact.tag_added', tenantId, source: 'crm', origin: 'employee', payload });
+        publishEvent(store, { eventName: 'tag.added', tenantId, source: 'crm', origin: 'employee', payload });
+        publishEvent(store, { eventName: 'tag.specific_added', tenantId, source: 'crm', origin: 'employee', payload });
+      }
       for (const removedTag of removedTags) {
-        publishEvent(store, {
-          eventName: 'contact.tag_removed',
-          tenantId,
-          source: 'crm',
-          origin: 'employee',
-          payload: {
-            contactId: contact.id,
-            contactName: contact.name,
-            tags: contact.tags,
-            addedTag: removedTag,
-          },
-        });
+        const payload = {
+          contactId: contact.id,
+          contactName: contact.name,
+          previousTags,
+          tags: contact.tags,
+          tag: removedTag,
+          removedTag,
+          addedTag: removedTag, // preserved for backward compatibility
+        };
+        publishEvent(store, { eventName: 'contact.tag_removed', tenantId, source: 'crm', origin: 'employee', payload });
+        publishEvent(store, { eventName: 'tag.removed', tenantId, source: 'crm', origin: 'employee', payload });
+        publishEvent(store, { eventName: 'tag.specific_removed', tenantId, source: 'crm', origin: 'employee', payload });
       }
     }
     if (body.customFields && typeof body.customFields === 'object') {
-      contact.customFields = { ...contact.customFields, ...body.customFields };
+      const prevCF = { ...(contact.customFields || {}) };
+      const incomingCF = body.customFields as Record<string, string | number | boolean>;
+      contact.customFields = { ...prevCF, ...incomingCF };
+      for (const [fieldKey, nextVal] of Object.entries(incomingCF)) {
+        const prevVal = (prevCF as Record<string, unknown>)[fieldKey];
+        if (JSON.stringify(prevVal) === JSON.stringify(nextVal)) continue;
+        const basePayload = {
+          contactId: contact.id,
+          contactName: contact.name,
+          fieldKey,
+          previousValue: prevVal,
+          newValue: nextVal,
+          customFields: contact.customFields,
+        };
+        publishEvent(store, { eventName: 'custom_field.changed', tenantId, source: 'crm', origin: 'employee', payload: basePayload });
+        const wasEmpty = prevVal === undefined || prevVal === null || String(prevVal).trim() === '';
+        const isEmpty = nextVal === undefined || nextVal === null || String(nextVal).trim() === '';
+        if (wasEmpty && !isEmpty) {
+          publishEvent(store, { eventName: 'custom_field.populated', tenantId, source: 'crm', origin: 'employee', payload: basePayload });
+        } else if (!wasEmpty && isEmpty) {
+          publishEvent(store, { eventName: 'custom_field.cleared', tenantId, source: 'crm', origin: 'employee', payload: basePayload });
+        }
+      }
     }
     contact.lastActivityAt = new Date().toISOString();
     publishEvent(
@@ -6489,7 +6609,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
         return res.status(400).json({ error: 'No conversation messages found for this contact yet.' });
       }
       const tenantCustomFields = store.customFields.filter(
-        (f) => f.tenantId === tenantId && f.entityType === 'contact'
+        (f) => f.tenantId === tenantId && f.entityType === 'contact' && f.status !== 'archived'
       );
 
       const extracted = await extractContactFieldsFromConversation({
@@ -6636,7 +6756,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       if (useAI && process.env.GEMINI_API_KEY) {
         try {
           const tenantCustomFields = store.customFields.filter(
-            (f) => f.tenantId === tenantId && f.entityType === 'contact'
+            (f) => f.tenantId === tenantId && f.entityType === 'contact' && f.status !== 'archived'
           );
           const convMessages = store.messages.filter((m) => m.tenantId === tenantId && m.conversationId === conv!.id);
           const aiExtracted = await extractContactFieldsFromConversation({
@@ -6674,15 +6794,25 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     const tenantId = req.auth!.tenantId;
     const store = storeGetter();
     const { name, color } = req.body as Partial<Tag>;
-    if (!name?.trim()) return res.status(400).json({ error: 'Tag name is required.' });
+    const cleanName = String(name || '').trim();
+    if (!cleanName) return res.status(400).json({ error: 'Tag name is required.' });
+    const existing = store.tags.find((t) => t.tenantId === tenantId && t.name.toLowerCase() === cleanName.toLowerCase());
+    if (existing) return res.status(200).json({ tag: existing, deduplicated: true });
     const tag: Tag = {
       id: `tag_${Date.now()}`,
       tenantId,
-      name: name.trim(),
+      name: cleanName,
       color: color || '#0f766e',
     };
     store.tags.push(tag);
     storeSaver();
+    publishEvent(store, {
+      eventName: 'tag.created',
+      tenantId,
+      source: 'crm',
+      origin: 'employee',
+      payload: { tagId: tag.id, tagName: tag.name, color: tag.color },
+    });
     res.status(201).json({ tag });
   });
 
@@ -6691,42 +6821,383 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     const store = storeGetter();
     const idx = store.tags.findIndex((t) => t.id === req.params.id && t.tenantId === tenantId);
     if (idx === -1) return res.status(404).json({ error: 'Tag not found.' });
-    store.tags.splice(idx, 1);
+    const [removed] = store.tags.splice(idx, 1);
     storeSaver();
+    publishEvent(store, {
+      eventName: 'tag.deleted',
+      tenantId,
+      source: 'crm',
+      origin: 'employee',
+      payload: { tagId: removed.id, tagName: removed.name },
+    });
     res.json({ deleted: true });
   });
 
-  app.post('/api/v1/custom-fields', requireAuth, requirePermission('settings:manage'), (req, res) => {
-    const tenantId = req.auth!.tenantId;
+  // Unified bulk tag mutation (deduped, tenant-isolated, emits events only on real change)
+  app.post('/api/v1/contacts/bulk-tags', requireAuth, requirePermission('contacts:write'), (req, res) => {
+    const auth = req.auth!;
+    const tenantId = auth.tenantId;
     const store = storeGetter();
-    const { name, fieldType, entityType, options } = req.body as Partial<CustomField>;
+    const { contactIds, mode, tags: inputTags } = req.body as {
+      contactIds?: string[];
+      mode?: 'add' | 'remove' | 'replace' | 'clear';
+      tags?: string[];
+    };
+    if (!Array.isArray(contactIds) || contactIds.length === 0) {
+      return res.status(400).json({ error: 'contactIds array is required.' });
+    }
+    const cleanMode = mode || 'add';
+    const dedupe = (list: string[]) => {
+      const seen = new Set<string>();
+      const out: string[] = [];
+      for (const raw of list) {
+        const clean = String(raw || '').trim();
+        if (!clean) continue;
+        const k = clean.toLowerCase();
+        if (seen.has(k)) continue;
+        seen.add(k);
+        out.push(clean);
+      }
+      return out;
+    };
+    const requested = dedupe(Array.isArray(inputTags) ? inputTags : []);
+    const requestedLower = new Set(requested.map((t) => t.toLowerCase()));
+    let updatedCount = 0;
+    const nowIso = new Date().toISOString();
+
+    for (const cid of contactIds) {
+      const contact = store.contacts.find((c) => c.id === cid && c.tenantId === tenantId);
+      if (!contact) continue;
+      const prev = dedupe(contact.tags || []);
+      let next = prev;
+      if (cleanMode === 'add') next = dedupe([...prev, ...requested]);
+      else if (cleanMode === 'remove') next = prev.filter((t) => !requestedLower.has(t.toLowerCase()));
+      else if (cleanMode === 'replace') next = requested;
+      else if (cleanMode === 'clear') next = [];
+
+      const prevLower = new Set(prev.map((t) => t.toLowerCase()));
+      const nextLower = new Set(next.map((t) => t.toLowerCase()));
+      const added = next.filter((t) => !prevLower.has(t.toLowerCase()));
+      const removed = prev.filter((t) => !nextLower.has(t.toLowerCase()));
+      if (added.length === 0 && removed.length === 0) continue;
+
+      contact.tags = next;
+      contact.lastActivityAt = nowIso;
+      updatedCount += 1;
+
+      const base = {
+        contactId: contact.id,
+        contactName: contact.name,
+        previousTags: prev,
+        tags: next,
+        addedTags: added,
+        removedTags: removed,
+      };
+      publishEvent(store, { eventName: 'tag.changed', tenantId, source: 'crm', origin: 'employee', payload: base });
+      for (const tag of added) {
+        publishEvent(store, { eventName: 'contact.tag_added', tenantId, source: 'crm', origin: 'employee', payload: { ...base, tag, addedTag: tag } });
+        publishEvent(store, { eventName: 'tag.added', tenantId, source: 'crm', origin: 'employee', payload: { ...base, tag, addedTag: tag } });
+        publishEvent(store, { eventName: 'tag.specific_added', tenantId, source: 'crm', origin: 'employee', payload: { ...base, tag, addedTag: tag } });
+      }
+      for (const tag of removed) {
+        publishEvent(store, { eventName: 'contact.tag_removed', tenantId, source: 'crm', origin: 'employee', payload: { ...base, tag, removedTag: tag } });
+        publishEvent(store, { eventName: 'tag.removed', tenantId, source: 'crm', origin: 'employee', payload: { ...base, tag, removedTag: tag } });
+        publishEvent(store, { eventName: 'tag.specific_removed', tenantId, source: 'crm', origin: 'employee', payload: { ...base, tag, removedTag: tag } });
+      }
+    }
+    if (updatedCount > 0) {
+      auditLogger(tenantId, auth.name, `Bulk tag ${cleanMode} on ${updatedCount} contact(s)`, 'contact', 'bulk');
+      storeSaver();
+    }
+    res.json({ ok: true, updatedCount, mode: cleanMode });
+  });
+
+  app.post('/api/v1/custom-fields', requireAuth, requirePermission('settings:manage'), (req, res) => {
+    const auth = req.auth!;
+    const tenantId = auth.tenantId;
+    const store = storeGetter();
+    const { name, fieldType, entityType, options, description, group, required, order } = req.body as Partial<CustomField>;
     if (!name?.trim()) return res.status(400).json({ error: 'Field name is required.' });
-    const key = name
+    const cleanType = (fieldType || 'text') as CustomField['fieldType'];
+    if (!SUPPORTED_CUSTOM_FIELD_TYPES.includes(cleanType)) {
+      return res.status(400).json({ error: `Unsupported custom field type: ${cleanType}` });
+    }
+    const baseKey = name
       .toLowerCase()
       .replace(/[^a-z0-9\u0600-\u06FF]+/g, '_')
-      .replace(/^_|_$/g, '');
+      .replace(/^_|_$/g, '') || `field_${Date.now()}`;
+    let key = baseKey;
+    let suffix = 2;
+    while (store.customFields.some((f) => f.tenantId === tenantId && f.entityType === (entityType || 'contact') && f.key === key)) {
+      key = `${baseKey}_${suffix++}`;
+    }
+    const nowIso = new Date().toISOString();
+    const tenantCount = store.customFields.filter((f) => f.tenantId === tenantId).length;
     const field: CustomField = {
-      id: `cf_${Date.now()}`,
+      id: `cf_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
       tenantId,
       entityType: entityType || 'contact',
       name: name.trim(),
-      key: key || `field_${Date.now()}`,
-      fieldType: fieldType || 'text',
-      options: Array.isArray(options) ? options.filter(Boolean) : undefined,
+      key,
+      fieldType: cleanType,
+      description: description?.trim() || undefined,
+      group: group?.trim() || undefined,
+      order: typeof order === 'number' ? order : tenantCount,
+      status: 'active',
+      required: Boolean(required),
+      options: Array.isArray(options) ? options.map((o) => String(o).trim()).filter(Boolean) : undefined,
+      createdAt: nowIso,
+      updatedAt: nowIso,
     };
     store.customFields.push(field);
+    auditLogger(tenantId, auth.name, `Created custom field "${field.name}" (${field.key})`, 'custom_field', field.id);
     storeSaver();
     res.status(201).json({ field });
   });
 
-  app.delete('/api/v1/custom-fields/:id', requireAuth, requirePermission('settings:manage'), (req, res) => {
+  app.get('/api/v1/custom-fields/:id/dependencies', requireAuth, requirePermission('settings:manage'), (req, res) => {
     const tenantId = req.auth!.tenantId;
+    const store = storeGetter();
+    const field = store.customFields.find((f) => f.id === req.params.id && f.tenantId === tenantId);
+    if (!field) return res.status(404).json({ error: 'Custom field not found.' });
+    res.json({ dependencies: analyzeCustomFieldDependencies(store, tenantId, field) });
+  });
+
+  app.post('/api/v1/custom-fields/:id/type-conversion-preview', requireAuth, requirePermission('settings:manage'), (req, res) => {
+    const tenantId = req.auth!.tenantId;
+    const store = storeGetter();
+    const field = store.customFields.find((f) => f.id === req.params.id && f.tenantId === tenantId);
+    if (!field) return res.status(404).json({ error: 'Custom field not found.' });
+    const { targetType, options } = req.body as { targetType?: CustomField['fieldType']; options?: string[] };
+    if (!targetType || !SUPPORTED_CUSTOM_FIELD_TYPES.includes(targetType)) {
+      return res.status(400).json({ error: 'Valid targetType is required.' });
+    }
+    res.json({ preview: previewCustomFieldTypeConversion(store, tenantId, field, targetType, options) });
+  });
+
+  app.patch('/api/v1/custom-fields/:id', requireAuth, requirePermission('settings:manage'), (req, res) => {
+    const auth = req.auth!;
+    const tenantId = auth.tenantId;
+    const store = storeGetter();
+    const field = store.customFields.find((f) => f.id === req.params.id && f.tenantId === tenantId);
+    if (!field) return res.status(404).json({ error: 'Custom field not found.' });
+    const body = req.body as Partial<CustomField> & { confirmTypeConversion?: boolean };
+
+    if (body.fieldType && body.fieldType !== field.fieldType) {
+      if (!SUPPORTED_CUSTOM_FIELD_TYPES.includes(body.fieldType)) {
+        return res.status(400).json({ error: `Unsupported field type: ${body.fieldType}` });
+      }
+      if (isProtectedCustomField(field)) {
+        return res.status(403).json({ error: 'Cannot change the type of a protected system field.' });
+      }
+      const nextOptions = Array.isArray(body.options) ? body.options.map((o) => String(o).trim()).filter(Boolean) : field.options;
+      const preview = previewCustomFieldTypeConversion(store, tenantId, field, body.fieldType, nextOptions);
+      if (preview.unconvertibleCount > 0 && !body.confirmTypeConversion) {
+        return res.status(409).json({
+          error: `${preview.unconvertibleCount} existing value(s) cannot be converted cleanly. Review the preview and confirm to proceed.`,
+          requiresConfirmation: true,
+          preview,
+        });
+      }
+      // Convert existing values safely (keep unconvertible values untouched rather than silently wiping)
+      for (const contact of store.contacts) {
+        if (contact.tenantId !== tenantId || !contact.customFields) continue;
+        const raw = contact.customFields[field.key];
+        if (raw === undefined || raw === null || raw === '') continue;
+        const conv = convertCustomFieldValue(raw, body.fieldType, nextOptions);
+        if (conv.ok && conv.value !== null) {
+          contact.customFields[field.key] = conv.value;
+        }
+      }
+      field.fieldType = body.fieldType;
+    }
+
+    if (typeof body.name === 'string' && body.name.trim()) field.name = body.name.trim();
+    if (body.description !== undefined) field.description = body.description?.trim() || undefined;
+    if (body.group !== undefined) field.group = body.group?.trim() || undefined;
+    if (typeof body.order === 'number' && Number.isFinite(body.order)) field.order = body.order;
+    if (typeof body.required === 'boolean') field.required = body.required;
+    if (Array.isArray(body.options)) {
+      field.options = body.options.map((o) => String(o).trim()).filter(Boolean);
+    }
+    field.updatedAt = new Date().toISOString();
+    auditLogger(tenantId, auth.name, `Updated custom field "${field.name}" (${field.key})`, 'custom_field', field.id);
+    storeSaver();
+    res.json({ field });
+  });
+
+  app.post('/api/v1/custom-fields/:id/duplicate', requireAuth, requirePermission('settings:manage'), (req, res) => {
+    const auth = req.auth!;
+    const tenantId = auth.tenantId;
+    const store = storeGetter();
+    const src = store.customFields.find((f) => f.id === req.params.id && f.tenantId === tenantId);
+    if (!src) return res.status(404).json({ error: 'Custom field not found.' });
+    let copyKey = `${src.key}_copy`;
+    let suffix = 2;
+    while (store.customFields.some((f) => f.tenantId === tenantId && f.entityType === src.entityType && f.key === copyKey)) {
+      copyKey = `${src.key}_copy_${suffix++}`;
+    }
+    const nowIso = new Date().toISOString();
+    const copy: CustomField = {
+      ...src,
+      id: `cf_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+      name: `${src.name} (Copy)`,
+      key: copyKey,
+      isSystem: false,
+      status: 'active',
+      archivedAt: undefined,
+      order: store.customFields.filter((f) => f.tenantId === tenantId).length,
+      options: src.options ? [...src.options] : undefined,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    store.customFields.push(copy);
+    auditLogger(tenantId, auth.name, `Duplicated custom field "${src.name}" -> "${copy.name}"`, 'custom_field', copy.id);
+    storeSaver();
+    res.status(201).json({ field: copy });
+  });
+
+  app.post('/api/v1/custom-fields/:id/archive', requireAuth, requirePermission('settings:manage'), (req, res) => {
+    const auth = req.auth!;
+    const tenantId = auth.tenantId;
+    const store = storeGetter();
+    const field = store.customFields.find((f) => f.id === req.params.id && f.tenantId === tenantId);
+    if (!field) return res.status(404).json({ error: 'Custom field not found.' });
+    if (isProtectedCustomField(field)) {
+      return res.status(403).json({ error: 'Protected system fields cannot be archived.' });
+    }
+    const nowIso = new Date().toISOString();
+    field.status = 'archived';
+    field.archivedAt = nowIso;
+    field.updatedAt = nowIso;
+    auditLogger(tenantId, auth.name, `Archived custom field "${field.name}" (${field.key})`, 'custom_field', field.id);
+    storeSaver();
+    res.json({ field });
+  });
+
+  app.post('/api/v1/custom-fields/:id/restore', requireAuth, requirePermission('settings:manage'), (req, res) => {
+    const auth = req.auth!;
+    const tenantId = auth.tenantId;
+    const store = storeGetter();
+    const field = store.customFields.find((f) => f.id === req.params.id && f.tenantId === tenantId);
+    if (!field) return res.status(404).json({ error: 'Custom field not found.' });
+    field.status = 'active';
+    field.archivedAt = undefined;
+    field.updatedAt = new Date().toISOString();
+    auditLogger(tenantId, auth.name, `Restored custom field "${field.name}" (${field.key})`, 'custom_field', field.id);
+    storeSaver();
+    res.json({ field });
+  });
+
+  app.post('/api/v1/custom-fields/reorder', requireAuth, requirePermission('settings:manage'), (req, res) => {
+    const tenantId = req.auth!.tenantId;
+    const store = storeGetter();
+    const { orderedIds } = req.body as { orderedIds?: string[] };
+    if (!Array.isArray(orderedIds)) return res.status(400).json({ error: 'orderedIds array is required.' });
+    orderedIds.forEach((id, idx) => {
+      const f = store.customFields.find((x) => x.id === id && x.tenantId === tenantId);
+      if (f) f.order = idx;
+    });
+    store.customFields.sort((a, b) => {
+      if (a.tenantId !== tenantId && b.tenantId !== tenantId) return 0;
+      if (a.tenantId !== tenantId) return 1;
+      if (b.tenantId !== tenantId) return -1;
+      return (a.order ?? 9999) - (b.order ?? 9999);
+    });
+    storeSaver();
+    res.json({ fields: store.customFields.filter((f) => f.tenantId === tenantId) });
+  });
+
+  app.post('/api/v1/custom-fields/bulk', requireAuth, requirePermission('settings:manage'), (req, res) => {
+    const auth = req.auth!;
+    const tenantId = auth.tenantId;
+    const store = storeGetter();
+    const { ids, action, clearValues } = req.body as {
+      ids?: string[];
+      action?: 'archive' | 'restore' | 'delete';
+      clearValues?: boolean;
+    };
+    if (!Array.isArray(ids) || ids.length === 0 || !action) {
+      return res.status(400).json({ error: 'ids and action (archive|restore|delete) are required.' });
+    }
+    const succeeded: string[] = [];
+    const blocked: Array<{ id: string; name: string; reasons: string[] }> = [];
+    const nowIso = new Date().toISOString();
+
+    for (const id of ids) {
+      const idx = store.customFields.findIndex((f) => f.id === id && f.tenantId === tenantId);
+      if (idx === -1) continue;
+      const field = store.customFields[idx];
+      if (action === 'archive') {
+        if (isProtectedCustomField(field)) {
+          blocked.push({ id, name: field.name, reasons: ['Protected system field'] });
+          continue;
+        }
+        field.status = 'archived';
+        field.archivedAt = nowIso;
+        field.updatedAt = nowIso;
+        succeeded.push(id);
+      } else if (action === 'restore') {
+        field.status = 'active';
+        field.archivedAt = undefined;
+        field.updatedAt = nowIso;
+        succeeded.push(id);
+      } else if (action === 'delete') {
+        const deps = analyzeCustomFieldDependencies(store, tenantId, field);
+        if (!deps.canHardDelete) {
+          blocked.push({ id, name: field.name, reasons: deps.blockingReasons });
+          continue;
+        }
+        if (clearValues === true) {
+          for (const contact of store.contacts) {
+            if (contact.tenantId === tenantId && contact.customFields && Object.prototype.hasOwnProperty.call(contact.customFields, field.key)) {
+              delete contact.customFields[field.key];
+            }
+          }
+        }
+        store.customFields.splice(idx, 1);
+        auditLogger(tenantId, auth.name, `Bulk deleted custom field "${field.name}" (${field.key})`, 'custom_field', field.id);
+        succeeded.push(id);
+      }
+    }
+    if (succeeded.length > 0) storeSaver();
+    res.json({ ok: true, action, succeeded, blocked });
+  });
+
+  app.delete('/api/v1/custom-fields/:id', requireAuth, requirePermission('settings:manage'), (req, res) => {
+    const auth = req.auth!;
+    const tenantId = auth.tenantId;
     const store = storeGetter();
     const idx = store.customFields.findIndex((f) => f.id === req.params.id && f.tenantId === tenantId);
     if (idx === -1) return res.status(404).json({ error: 'Custom field not found.' });
+    const field = store.customFields[idx];
+    const deps = analyzeCustomFieldDependencies(store, tenantId, field);
+    if (!deps.canHardDelete) {
+      return res.status(409).json({
+        error: deps.blockingReasons[0] || 'Custom field cannot be deleted due to active dependencies.',
+        dependencies: deps,
+      });
+    }
+    const clearValues = String(req.query.clearValues ?? req.body?.clearValues ?? 'false') === 'true';
+    let clearedRecords = 0;
+    if (clearValues) {
+      for (const contact of store.contacts) {
+        if (contact.tenantId === tenantId && contact.customFields && Object.prototype.hasOwnProperty.call(contact.customFields, field.key)) {
+          delete contact.customFields[field.key];
+          clearedRecords += 1;
+        }
+      }
+    }
     store.customFields.splice(idx, 1);
+    auditLogger(
+      tenantId,
+      auth.name,
+      `Deleted custom field "${field.name}" (${field.key})${clearValues ? ` and cleared ${clearedRecords} record value(s)` : ' (kept legacy values)'}`,
+      'custom_field',
+      field.id
+    );
     storeSaver();
-    res.json({ deleted: true });
+    res.json({ deleted: true, clearedRecords, fieldKey: field.key });
   });
 
   // ==================== CONVERSATIONS & MESSAGES (PRIVATE/GROUP PERMISSION + TENANT ISOLATION) ====================
@@ -7642,39 +8113,52 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     };
     store.opportunities.unshift(opp);
     auditLogger(tenantId, auth.name, `Created opportunity ${opp.title}`, 'opportunity', opp.id);
-    publishEvent(
-      store,
-      {
-        eventName: 'opportunity.created',
-        tenantId,
-        idempotencyKey: `opp_create:${opp.id}`,
-        source: 'crm',
-        origin: 'employee',
-        payload: {
-          opportunityId: opp.id,
-          title: opp.title,
-          opportunityValue: opp.value,
-          pipelineId: opp.pipelineId,
-          stageId: opp.stageId,
-          status: opp.status,
-          contactId: opp.contactId,
-          assignedUser: opp.assignedUserId,
-        },
-      },
-      { saveStore: storeSaver }
-    );
+    const oppPayload = {
+      opportunityId: opp.id,
+      title: opp.title,
+      opportunityValue: opp.value,
+      pipelineId: opp.pipelineId,
+      stageId: opp.stageId,
+      status: opp.status,
+      contactId: opp.contactId,
+      assignedUser: opp.assignedUserId,
+    };
+    publishEvent(store, { eventName: 'opportunity.created', tenantId, idempotencyKey: `opp_create:${opp.id}`, source: 'crm', origin: 'employee', payload: oppPayload }, { saveStore: storeSaver });
+    publishEvent(store, { eventName: 'sales.deal_created', tenantId, idempotencyKey: `sales_deal_create:${opp.id}`, source: 'crm', origin: 'employee', payload: oppPayload }, { saveStore: storeSaver });
     storeSaver();
     res.status(201).json({ opportunity: opp });
   });
 
   app.patch('/api/v1/opportunities/:id', requireAuth, requirePermission('opportunities:write'), (req, res) => {
-    const tenantId = req.auth!.tenantId;
+    const auth = req.auth!;
+    const tenantId = auth.tenantId;
     const store = storeGetter();
     const opp = store.opportunities.find((o) => o.id === req.params.id && o.tenantId === tenantId);
     if (!opp) return res.status(404).json({ error: 'Opportunity not found.' });
-    const { stageId, status, value, title, assignedUserId, notes } = req.body as Partial<Opportunity>;
+    const { stageId, pipelineId, status, value, title, assignedUserId, notes } = req.body as Partial<Opportunity>;
+    const previousPipeline = opp.pipelineId;
     const previousStage = opp.stageId;
-    if (stageId) opp.stageId = stageId;
+    const previousOwner = opp.assignedUserId;
+    const previousStatus = opp.status;
+
+    if (pipelineId && pipelineId !== opp.pipelineId) {
+      const targetPipe = store.pipelines.find((p) => p.id === pipelineId && p.tenantId === tenantId);
+      if (!targetPipe) return res.status(404).json({ error: 'Target pipeline not found in this workspace.' });
+      opp.pipelineId = targetPipe.id;
+      if (stageId && !targetPipe.stages.some((s) => s.id === stageId)) {
+        return res.status(400).json({ error: 'Stage does not belong to target pipeline.' });
+      }
+      if (!stageId && !targetPipe.stages.some((s) => s.id === opp.stageId)) {
+        opp.stageId = targetPipe.stages.find((s) => s.status !== 'archived')?.id || targetPipe.stages[0]?.id || opp.stageId;
+      }
+    }
+    if (stageId) {
+      const pipe = store.pipelines.find((p) => p.id === opp.pipelineId && p.tenantId === tenantId);
+      if (pipe && !pipe.stages.some((s) => s.id === stageId)) {
+        return res.status(400).json({ error: 'Stage does not belong to selected pipeline.' });
+      }
+      opp.stageId = stageId;
+    }
     if (status) opp.status = status;
     if (value !== undefined) opp.value = Number(value) || 0;
     if (title?.trim()) opp.title = title.trim();
@@ -7682,50 +8166,28 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     if (notes !== undefined) opp.notes = notes;
     opp.updatedAt = new Date().toISOString();
 
-    if (stageId && stageId !== previousStage) {
-      publishEvent(
-        store,
-        {
-          eventName: 'opportunity.stage_changed',
-          tenantId,
-          source: 'crm',
-          origin: 'employee',
-          payload: {
-            opportunityId: opp.id,
-            title: opp.title,
-            opportunityValue: opp.value,
-            pipelineId: opp.pipelineId,
-            previousStageId: previousStage,
-            stageId: opp.stageId,
-            status: opp.status,
-            contactId: opp.contactId,
-            assignedUser: opp.assignedUserId,
-          },
-        },
-        { saveStore: storeSaver }
-      );
+    const basePayload = {
+      opportunityId: opp.id,
+      title: opp.title,
+      opportunityValue: opp.value,
+      pipelineId: opp.pipelineId,
+      previousPipelineId: previousPipeline,
+      previousStageId: previousStage,
+      stageId: opp.stageId,
+      status: opp.status,
+      contactId: opp.contactId,
+      assignedUser: opp.assignedUserId,
+    };
+
+    if ((stageId && stageId !== previousStage) || opp.pipelineId !== previousPipeline) {
+      publishEvent(store, { eventName: 'opportunity.stage_changed', tenantId, source: 'crm', origin: 'employee', payload: basePayload }, { saveStore: storeSaver });
+      publishEvent(store, { eventName: 'sales.stage_changed', tenantId, source: 'crm', origin: 'employee', payload: basePayload }, { saveStore: storeSaver });
     }
-    if (status === 'won') {
-      publishEvent(
-        store,
-        {
-          eventName: 'opportunity.won',
-          tenantId,
-          source: 'crm',
-          origin: 'employee',
-          payload: {
-            opportunityId: opp.id,
-            title: opp.title,
-            opportunityValue: opp.value,
-            pipelineId: opp.pipelineId,
-            stageId: opp.stageId,
-            status: opp.status,
-            contactId: opp.contactId,
-            assignedUser: opp.assignedUserId,
-          },
-        },
-        { saveStore: storeSaver }
-      );
+    if (assignedUserId !== undefined && opp.assignedUserId !== previousOwner) {
+      publishEvent(store, { eventName: 'sales.owner_changed', tenantId, source: 'crm', origin: 'employee', payload: { ...basePayload, previousOwnerId: previousOwner, ownerId: opp.assignedUserId } }, { saveStore: storeSaver });
+    }
+    if (status === 'won' && previousStatus !== 'won') {
+      publishEvent(store, { eventName: 'opportunity.won', tenantId, source: 'crm', origin: 'employee', payload: basePayload }, { saveStore: storeSaver });
     }
 
     storeSaver();
@@ -7757,9 +8219,15 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
         planId: limitCheck.planId,
       });
     }
-    const { name, stages } = req.body as { name?: string; stages?: Array<{ name: string; probability?: number }> };
+    const { name, description, stages, settings } = req.body as {
+      name?: string;
+      description?: string;
+      settings?: { allowEmptyDeals?: boolean; currency?: string };
+      stages?: Array<{ name: string; probability?: number; color?: string; description?: string }>;
+    };
     if (!name?.trim()) return res.status(400).json({ error: 'Pipeline name is required.' });
-    const id = `pipe_${Date.now()}`;
+    const nowIso = new Date().toISOString();
+    const id = `pipe_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`;
     const defaultStages =
       Array.isArray(stages) && stages.length > 0
         ? stages
@@ -7769,28 +8237,253 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
               name: s.name.trim(),
               position: idx,
               probability: Math.max(0, Math.min(100, Number(s.probability ?? 25))),
+              description: s.description?.trim() || undefined,
+              color: s.color || undefined,
+              status: 'active' as const,
             }))
         : [
-            { id: `st_${Date.now()}_0`, name: 'New Lead', position: 0, probability: 15 },
-            { id: `st_${Date.now()}_1`, name: 'Qualified', position: 1, probability: 50 },
-            { id: `st_${Date.now()}_2`, name: 'Won', position: 2, probability: 100 },
+            { id: `st_${Date.now()}_0`, name: 'New Lead', position: 0, probability: 15, status: 'active' as const },
+            { id: `st_${Date.now()}_1`, name: 'Qualified', position: 1, probability: 50, status: 'active' as const },
+            { id: `st_${Date.now()}_2`, name: 'Won', position: 2, probability: 100, status: 'active' as const },
           ];
-    const pipeline = { id, tenantId, name: name.trim(), stages: defaultStages };
+    const pipeline = {
+      id,
+      tenantId,
+      name: name.trim(),
+      description: description?.trim() || undefined,
+      order: store.pipelines.filter((p) => p.tenantId === tenantId).length,
+      status: 'active' as const,
+      settings: settings || undefined,
+      stages: defaultStages,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
     store.pipelines.push(pipeline);
     auditLogger(tenantId, auth.name, `Created pipeline ${pipeline.name}`, 'pipeline', pipeline.id);
     storeSaver();
     res.status(201).json({ pipeline });
   });
 
-  app.patch('/api/v1/pipelines/:id', requireAuth, requirePermission('settings:manage'), (req, res) => {
+  app.get('/api/v1/pipelines/:id/dependencies', requireAuth, requirePermission('settings:manage'), (req, res) => {
     const tenantId = req.auth!.tenantId;
     const store = storeGetter();
     const pipeline = store.pipelines.find((p) => p.id === req.params.id && p.tenantId === tenantId);
     if (!pipeline) return res.status(404).json({ error: 'Pipeline not found.' });
-    const { name } = req.body as { name?: string };
-    if (name?.trim()) pipeline.name = name.trim();
+    res.json({ dependencies: analyzePipelineDependencies(store, tenantId, pipeline) });
+  });
+
+  app.patch('/api/v1/pipelines/:id', requireAuth, requirePermission('settings:manage'), (req, res) => {
+    const auth = req.auth!;
+    const tenantId = auth.tenantId;
+    const store = storeGetter();
+    const pipeline = store.pipelines.find((p) => p.id === req.params.id && p.tenantId === tenantId);
+    if (!pipeline) return res.status(404).json({ error: 'Pipeline not found.' });
+    const { name, description, settings, order, isDefault } = req.body as {
+      name?: string;
+      description?: string;
+      settings?: { allowEmptyDeals?: boolean; currency?: string };
+      order?: number;
+      isDefault?: boolean;
+    };
+    const prevName = pipeline.name;
+    if (name !== undefined && name.trim()) pipeline.name = name.trim();
+    if (description !== undefined) pipeline.description = description?.trim() || undefined;
+    if (settings !== undefined) pipeline.settings = { ...(pipeline.settings || {}), ...settings };
+    if (typeof order === 'number' && Number.isFinite(order)) pipeline.order = order;
+    if (isDefault === true) {
+      for (const p of store.pipelines) {
+        if (p.tenantId === tenantId) p.isDefault = p.id === pipeline.id;
+      }
+    }
+    pipeline.updatedAt = new Date().toISOString();
+    auditLogger(
+      tenantId,
+      auth.name,
+      prevName !== pipeline.name
+        ? `Renamed pipeline "${prevName}" to "${pipeline.name}"`
+        : `Updated pipeline "${pipeline.name}"`,
+      'pipeline',
+      pipeline.id
+    );
     storeSaver();
     res.json({ pipeline });
+  });
+
+  app.post('/api/v1/pipelines/:id/duplicate', requireAuth, requirePermission('settings:manage'), (req, res) => {
+    const auth = req.auth!;
+    const tenantId = auth.tenantId;
+    const store = storeGetter();
+    const limitCheck = canConsumeResource(store, tenantId, 'pipelines');
+    if (!limitCheck.allowed) {
+      return res.status(limitCheck.statusCode).json({ error: limitCheck.message, code: limitCheck.code });
+    }
+    const src = store.pipelines.find((p) => p.id === req.params.id && p.tenantId === tenantId);
+    if (!src) return res.status(404).json({ error: 'Pipeline not found.' });
+    const nowIso = new Date().toISOString();
+    const now = Date.now();
+    const copy = {
+      id: `pipe_${now}_${Math.random().toString(36).slice(2, 5)}`,
+      tenantId,
+      name: `${src.name} (Copy)`,
+      description: src.description,
+      order: store.pipelines.filter((p) => p.tenantId === tenantId).length,
+      status: 'active' as const,
+      settings: src.settings ? { ...src.settings } : undefined,
+      stages: src.stages.map((s, idx) => ({
+        ...s,
+        id: `st_${now}_${idx}_${Math.random().toString(36).slice(2, 4)}`,
+        position: idx,
+        status: 'active' as const,
+        archivedAt: undefined,
+      })),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    store.pipelines.push(copy);
+    auditLogger(tenantId, auth.name, `Duplicated pipeline "${src.name}" -> "${copy.name}"`, 'pipeline', copy.id);
+    storeSaver();
+    res.status(201).json({ pipeline: copy });
+  });
+
+  app.post('/api/v1/pipelines/:id/archive', requireAuth, requirePermission('settings:manage'), (req, res) => {
+    const auth = req.auth!;
+    const tenantId = auth.tenantId;
+    const store = storeGetter();
+    const pipeline = store.pipelines.find((p) => p.id === req.params.id && p.tenantId === tenantId);
+    if (!pipeline) return res.status(404).json({ error: 'Pipeline not found.' });
+    const nowIso = new Date().toISOString();
+    pipeline.status = 'archived';
+    pipeline.archivedAt = nowIso;
+    pipeline.updatedAt = nowIso;
+    auditLogger(tenantId, auth.name, `Archived pipeline "${pipeline.name}"`, 'pipeline', pipeline.id);
+    storeSaver();
+    res.json({ pipeline });
+  });
+
+  app.post('/api/v1/pipelines/:id/restore', requireAuth, requirePermission('settings:manage'), (req, res) => {
+    const auth = req.auth!;
+    const tenantId = auth.tenantId;
+    const store = storeGetter();
+    const pipeline = store.pipelines.find((p) => p.id === req.params.id && p.tenantId === tenantId);
+    if (!pipeline) return res.status(404).json({ error: 'Pipeline not found.' });
+    pipeline.status = 'active';
+    pipeline.archivedAt = undefined;
+    pipeline.updatedAt = new Date().toISOString();
+    auditLogger(tenantId, auth.name, `Restored pipeline "${pipeline.name}"`, 'pipeline', pipeline.id);
+    storeSaver();
+    res.json({ pipeline });
+  });
+
+  app.post('/api/v1/pipelines/reorder', requireAuth, requirePermission('settings:manage'), (req, res) => {
+    const tenantId = req.auth!.tenantId;
+    const store = storeGetter();
+    const { orderedIds } = req.body as { orderedIds?: string[] };
+    if (!Array.isArray(orderedIds)) return res.status(400).json({ error: 'orderedIds array is required.' });
+    orderedIds.forEach((id, idx) => {
+      const p = store.pipelines.find((x) => x.id === id && x.tenantId === tenantId);
+      if (p) p.order = idx;
+    });
+    store.pipelines.sort((a, b) => {
+      if (a.tenantId !== tenantId && b.tenantId !== tenantId) return 0;
+      if (a.tenantId !== tenantId) return 1;
+      if (b.tenantId !== tenantId) return -1;
+      return (a.order ?? 9999) - (b.order ?? 9999);
+    });
+    storeSaver();
+    res.json({ pipelines: store.pipelines.filter((p) => p.tenantId === tenantId) });
+  });
+
+  app.post('/api/v1/pipelines/:id/migrate-deals', requireAuth, requirePermission('settings:manage'), (req, res) => {
+    const auth = req.auth!;
+    const tenantId = auth.tenantId;
+    const store = storeGetter();
+    const pipeline = store.pipelines.find((p) => p.id === req.params.id && p.tenantId === tenantId);
+    if (!pipeline) return res.status(404).json({ error: 'Source pipeline not found.' });
+    const { targetPipelineId, targetStageId, sourceStageId } = req.body as {
+      targetPipelineId?: string;
+      targetStageId?: string;
+      sourceStageId?: string;
+    };
+    if (!targetPipelineId || !targetStageId) {
+      return res.status(400).json({ error: 'targetPipelineId and targetStageId are required.' });
+    }
+    try {
+      const result = migratePipelineDeals(store, tenantId, {
+        fromPipelineId: pipeline.id,
+        toPipelineId: targetPipelineId,
+        toStageId: targetStageId,
+        fromStageId: sourceStageId,
+      });
+      auditLogger(
+        tenantId,
+        auth.name,
+        `Migrated ${result.moved} deal(s) from "${pipeline.name}" to "${result.targetPipeline.name}" (${result.targetStage.name})`,
+        'pipeline',
+        pipeline.id
+      );
+      storeSaver();
+      res.json({ ok: true, moved: result.moved, movedIds: result.movedIds });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Migration failed.' });
+    }
+  });
+
+  app.delete('/api/v1/pipelines/:id', requireAuth, requirePermission('settings:manage'), (req, res) => {
+    const auth = req.auth!;
+    const tenantId = auth.tenantId;
+    const store = storeGetter();
+    const idx = store.pipelines.findIndex((p) => p.id === req.params.id && p.tenantId === tenantId);
+    if (idx === -1) return res.status(404).json({ error: 'Pipeline not found.' });
+    const pipeline = store.pipelines[idx];
+    const migrateToPipelineId = String(req.query.migrateToPipelineId ?? req.body?.migrateToPipelineId ?? '').trim();
+    const migrateToStageId = String(req.query.migrateToStageId ?? req.body?.migrateToStageId ?? '').trim();
+
+    const preDeps = analyzePipelineDependencies(store, tenantId, pipeline);
+    if (preDeps.activeWorkflowRefs.length > 0) {
+      return res.status(409).json({
+        error: `Pipeline is referenced by ${preDeps.activeWorkflowRefs.length} active workflow(s). Archive it or update those workflows first.`,
+        dependencies: preDeps,
+      });
+    }
+
+    let migratedDeals = 0;
+    if (preDeps.dealsCount > 0) {
+      if (!migrateToPipelineId || !migrateToStageId) {
+        return res.status(409).json({
+          error: `Pipeline contains ${preDeps.dealsCount} deal(s). Choose a destination pipeline and stage to migrate them before deletion, or archive instead.`,
+          dependencies: preDeps,
+        });
+      }
+      if (migrateToPipelineId === pipeline.id) {
+        return res.status(400).json({ error: 'Destination pipeline must be different from the deleted pipeline.' });
+      }
+      try {
+        const resMig = migratePipelineDeals(store, tenantId, {
+          fromPipelineId: pipeline.id,
+          toPipelineId: migrateToPipelineId,
+          toStageId: migrateToStageId,
+        });
+        migratedDeals = resMig.moved;
+      } catch (err) {
+        return res.status(400).json({ error: err instanceof Error ? err.message : 'Deal migration failed.' });
+      }
+    }
+
+    const wasDefault = Boolean(pipeline.isDefault);
+    store.pipelines.splice(idx, 1);
+    if (wasDefault) {
+      const nextActive = store.pipelines.find((p) => p.tenantId === tenantId && p.status !== 'archived');
+      if (nextActive) nextActive.isDefault = true;
+    }
+    auditLogger(
+      tenantId,
+      auth.name,
+      `Deleted pipeline "${pipeline.name}"${migratedDeals > 0 ? ` after migrating ${migratedDeals} deal(s)` : ''}`,
+      'pipeline',
+      pipeline.id
+    );
+    storeSaver();
+    res.json({ deleted: true, migratedDeals });
   });
 
   app.post('/api/v1/pipelines/:id/stages', requireAuth, requirePermission('settings:manage'), (req, res) => {
@@ -7799,10 +8492,12 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     const store = storeGetter();
     const pipeline = store.pipelines.find((p) => p.id === req.params.id && p.tenantId === tenantId);
     if (!pipeline) return res.status(404).json({ error: 'Pipeline not found.' });
-    const { name, probability, position } = req.body as {
+    const { name, probability, position, color, description } = req.body as {
       name?: string;
       probability?: number;
       position?: number;
+      color?: string;
+      description?: string;
     };
     if (!name?.trim()) return res.status(400).json({ error: 'Stage name is required.' });
     const stage = {
@@ -7810,6 +8505,9 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       name: name.trim(),
       position: pipeline.stages.length,
       probability: Math.max(0, Math.min(100, Number(probability ?? 50))),
+      color: color || undefined,
+      description: description?.trim() || undefined,
+      status: 'active' as const,
     };
     if (typeof position === 'number' && position >= 0 && position < pipeline.stages.length) {
       pipeline.stages.splice(position, 0, stage);
@@ -7819,29 +8517,62 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     pipeline.stages.forEach((s, idx) => {
       s.position = idx;
     });
+    pipeline.updatedAt = new Date().toISOString();
     auditLogger(tenantId, auth.name, `Added stage "${stage.name}" to ${pipeline.name}`, 'pipeline', pipeline.id);
     storeSaver();
     res.status(201).json({ pipeline, stage });
   });
 
-  app.patch('/api/v1/pipelines/:id/stages/:stageId', requireAuth, requirePermission('settings:manage'), (req, res) => {
+  app.get('/api/v1/pipelines/:id/stages/:stageId/dependencies', requireAuth, requirePermission('settings:manage'), (req, res) => {
     const tenantId = req.auth!.tenantId;
+    const store = storeGetter();
+    const pipeline = store.pipelines.find((p) => p.id === req.params.id && p.tenantId === tenantId);
+    if (!pipeline) return res.status(404).json({ error: 'Pipeline not found.' });
+    const stage = pipeline.stages.find((s) => s.id === req.params.stageId);
+    if (!stage) return res.status(404).json({ error: 'Stage not found.' });
+    res.json({ dependencies: analyzeStageDependencies(store, tenantId, pipeline, stage) });
+  });
+
+  app.patch('/api/v1/pipelines/:id/stages/:stageId', requireAuth, requirePermission('settings:manage'), (req, res) => {
+    const auth = req.auth!;
+    const tenantId = auth.tenantId;
     const store = storeGetter();
     const pipeline = store.pipelines.find((p) => p.id === req.params.id && p.tenantId === tenantId);
     if (!pipeline) return res.status(404).json({ error: 'Pipeline not found.' });
     const idx = pipeline.stages.findIndex((s) => s.id === req.params.stageId);
     if (idx === -1) return res.status(404).json({ error: 'Stage not found.' });
-    const { name, probability, direction } = req.body as {
+    const { name, probability, direction, position, color, description, status } = req.body as {
       name?: string;
       probability?: number;
       direction?: 'up' | 'down';
+      position?: number;
+      color?: string;
+      description?: string;
+      status?: 'active' | 'archived';
     };
     const stage = pipeline.stages[idx];
+    const prevName = stage.name;
     if (name?.trim()) stage.name = name.trim();
+    if (description !== undefined) stage.description = description?.trim() || undefined;
+    if (color !== undefined) stage.color = color || undefined;
     if (probability !== undefined && !Number.isNaN(Number(probability))) {
       stage.probability = Math.max(0, Math.min(100, Number(probability)));
     }
-    if (direction === 'up' && idx > 0) {
+    if (status === 'archived' && stage.status !== 'archived') {
+      const deps = analyzeStageDependencies(store, tenantId, pipeline, stage);
+      if (!deps.canArchive) {
+        return res.status(400).json({ error: 'A pipeline must keep at least one active stage.' });
+      }
+      stage.status = 'archived';
+      stage.archivedAt = new Date().toISOString();
+    } else if (status === 'active') {
+      stage.status = 'active';
+      stage.archivedAt = undefined;
+    }
+    if (typeof position === 'number' && Number.isInteger(position) && position >= 0 && position < pipeline.stages.length && position !== idx) {
+      const [moved] = pipeline.stages.splice(idx, 1);
+      pipeline.stages.splice(position, 0, moved);
+    } else if (direction === 'up' && idx > 0) {
       const tmp = pipeline.stages[idx - 1];
       pipeline.stages[idx - 1] = stage;
       pipeline.stages[idx] = tmp;
@@ -7853,6 +8584,10 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     pipeline.stages.forEach((s, i) => {
       s.position = i;
     });
+    pipeline.updatedAt = new Date().toISOString();
+    if (prevName !== stage.name) {
+      auditLogger(tenantId, auth.name, `Renamed stage "${prevName}" to "${stage.name}" in ${pipeline.name}`, 'pipeline', pipeline.id);
+    }
     storeSaver();
     res.json({ pipeline, stage });
   });
@@ -7863,24 +8598,57 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     const store = storeGetter();
     const pipeline = store.pipelines.find((p) => p.id === req.params.id && p.tenantId === tenantId);
     if (!pipeline) return res.status(404).json({ error: 'Pipeline not found.' });
-    if (pipeline.stages.length <= 1) {
-      return res.status(400).json({ error: 'A pipeline must keep at least one stage.' });
-    }
     const idx = pipeline.stages.findIndex((s) => s.id === req.params.stageId);
     if (idx === -1) return res.status(404).json({ error: 'Stage not found.' });
-    const [removed] = pipeline.stages.splice(idx, 1);
+    const stage = pipeline.stages[idx];
+    const deps = analyzeStageDependencies(store, tenantId, pipeline, stage);
+    if (deps.activeWorkflowRefs.length > 0) {
+      return res.status(409).json({
+        error: `Stage is referenced by ${deps.activeWorkflowRefs.length} active workflow(s). Archive it or update those workflows first.`,
+        dependencies: deps,
+      });
+    }
+    const activeRemaining = pipeline.stages.filter((s) => s.id !== stage.id && s.status !== 'archived');
+    if (activeRemaining.length === 0) {
+      return res.status(400).json({ error: 'A pipeline must keep at least one active stage.' });
+    }
+    const requestedTarget = String(req.query.migrateToStageId ?? req.body?.migrateToStageId ?? '').trim();
+    if (deps.dealsCount > 0 && !requestedTarget) {
+      return res.status(409).json({
+        error: `Stage contains ${deps.dealsCount} deal(s). Choose a target stage to migrate them before deletion, or archive instead.`,
+        dependencies: deps,
+      });
+    }
+    const fallbackStage = requestedTarget
+      ? pipeline.stages.find((s) => s.id === requestedTarget && s.id !== stage.id && s.status !== 'archived')
+      : activeRemaining[0];
+    if (!fallbackStage) {
+      return res.status(400).json({ error: 'Valid non-archived target stage is required.' });
+    }
+    let migratedDeals = 0;
+    if (deps.dealsCount > 0) {
+      const mig = migratePipelineDeals(store, tenantId, {
+        fromPipelineId: pipeline.id,
+        toPipelineId: pipeline.id,
+        fromStageId: stage.id,
+        toStageId: fallbackStage.id,
+      });
+      migratedDeals = mig.moved;
+    }
+    pipeline.stages.splice(idx, 1);
     pipeline.stages.forEach((s, i) => {
       s.position = i;
     });
-    const fallbackStageId = pipeline.stages[0].id;
-    for (const opp of store.opportunities) {
-      if (opp.tenantId === tenantId && opp.pipelineId === pipeline.id && opp.stageId === removed.id) {
-        opp.stageId = fallbackStageId;
-      }
-    }
-    auditLogger(tenantId, auth.name, `Deleted stage "${removed.name}" from ${pipeline.name}`, 'pipeline', pipeline.id);
+    pipeline.updatedAt = new Date().toISOString();
+    auditLogger(
+      tenantId,
+      auth.name,
+      `Deleted stage "${stage.name}" from ${pipeline.name}${migratedDeals > 0 ? ` (migrated ${migratedDeals} deal(s) to "${fallbackStage.name}")` : ''}`,
+      'pipeline',
+      pipeline.id
+    );
     storeSaver();
-    res.json({ pipeline, fallbackStageId });
+    res.json({ pipeline, fallbackStageId: fallbackStage.id, migratedDeals });
   });
 
   // ==================== WORKFLOWS (RBAC + TENANT ISOLATION) ====================
@@ -7957,12 +8725,101 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     errorFallbackAction: 'notify_admin' as const,
   };
 
+  // ==================== WORKFLOW FOLDERS (TENANT-ISOLATED ORGANIZATION) ====================
+
+  app.get('/api/v1/workflow-folders', requireAuth, requirePermission('workflows:read'), (req, res) => {
+    const tenantId = req.auth!.tenantId;
+    res.json({ folders: listWorkflowFolders(tenantId) });
+  });
+
+  app.post('/api/v1/workflow-folders', requireAuth, requirePermission('workflows:manage'), (req, res) => {
+    const auth = req.auth!;
+    const tenantId = auth.tenantId;
+    const body = req.body as {
+      name?: string;
+      description?: string;
+      color?: string;
+      icon?: string;
+      parentId?: string | null;
+    };
+    try {
+      const folder = createWorkflowFolder(tenantId, {
+        name: String(body.name || ''),
+        description: body.description,
+        color: body.color,
+        icon: body.icon,
+        parentId: body.parentId ?? null,
+      });
+      auditLogger(tenantId, auth.name, `Created workflow folder "${folder.name}"`, 'workflow_folder', folder.id);
+      res.status(201).json({ folder });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to create folder.' });
+    }
+  });
+
+  app.patch('/api/v1/workflow-folders/:folderId', requireAuth, requirePermission('workflows:manage'), (req, res) => {
+    const auth = req.auth!;
+    const tenantId = auth.tenantId;
+    const folderId = String(req.params.folderId || '');
+    const existing = findWorkflowFolder(tenantId, folderId);
+    if (!existing) return res.status(404).json({ error: 'Folder not found.' });
+    const prevName = existing.name;
+    const body = req.body as {
+      name?: string;
+      description?: string | null;
+      color?: string | null;
+      icon?: string | null;
+      parentId?: string | null;
+      order?: number;
+    };
+    try {
+      const folder = updateWorkflowFolder(tenantId, folderId, body);
+      auditLogger(
+        tenantId,
+        auth.name,
+        prevName !== folder.name
+          ? `Renamed workflow folder "${prevName}" to "${folder.name}"`
+          : `Updated workflow folder "${folder.name}"`,
+        'workflow_folder',
+        folder.id
+      );
+      res.json({ folder });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to update folder.' });
+    }
+  });
+
+  app.delete('/api/v1/workflow-folders/:folderId', requireAuth, requirePermission('workflows:manage'), (req, res) => {
+    const auth = req.auth!;
+    const tenantId = auth.tenantId;
+    const store = storeGetter();
+    const folderId = String(req.params.folderId || '');
+    try {
+      const result = deleteWorkflowFolder(tenantId, folderId, store.workflows);
+      auditLogger(
+        tenantId,
+        auth.name,
+        `Deleted workflow folder "${result.folderName}" (moved ${result.movedWorkflowsCount} workflow(s) to General)`,
+        'workflow_folder',
+        folderId
+      );
+      storeSaver();
+      res.json(result);
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : 'Folder not found.' });
+    }
+  });
+
   app.post('/api/v1/workflows', requireAuth, requirePermission('workflows:manage'), (req, res) => {
     const auth = req.auth!;
     const tenantId = auth.tenantId;
     const store = storeGetter();
     const body = req.body as Partial<Workflow>;
     if (!body.name?.trim()) return res.status(400).json({ error: 'Workflow name is required.' });
+    const requestedFolderId = body.folderId ? String(body.folderId).trim() : null;
+    if (requestedFolderId && !findWorkflowFolder(tenantId, requestedFolderId)) {
+      return res.status(400).json({ error: 'Selected folder was not found in this workspace.' });
+    }
     const desiredStatus = body.status === 'active' ? 'active' : 'draft';
     if (desiredStatus === 'active') {
       const wfCheck = canConsumeResource(store, tenantId, 'activeWorkflows');
@@ -7985,6 +8842,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       status: desiredStatus,
       version: 1,
       triggerType: body.triggerType || 'Private Message Received',
+      folderId: requestedFolderId,
       settings: { ...DEFAULT_WORKFLOW_SETTINGS, ...(body.settings || {}) },
       nodes:
         body.nodes && body.nodes.length > 0
@@ -8028,17 +8886,103 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       createdAt: new Date().toISOString(),
     };
     store.workflows.unshift(wf);
+    if (requestedFolderId) {
+      assignWorkflowToFolder(tenantId, wf, requestedFolderId);
+    }
     auditLogger(tenantId, auth.name, `Created workflow ${wf.name}`, 'workflow', wf.id);
     storeSaver();
-    res.status(201).json({ workflow: wf });
+    res.status(201).json({ workflow: decorateWorkflowWithFolder(wf) });
   });
 
-  app.patch('/api/v1/workflows/:id', requireAuth, requirePermission('workflows:manage'), (req, res) => {
+  app.patch('/api/v1/workflows/:id/rename', requireAuth, requirePermission('workflows:manage'), (req, res) => {
+    const auth = req.auth!;
+    const tenantId = auth.tenantId;
+    const store = storeGetter();
+    const wf = store.workflows.find((w) => w.id === req.params.id && w.tenantId === tenantId);
+    if (!wf) return res.status(404).json({ error: 'Workflow not found.' });
+    const nextName = String(req.body?.name || '').trim();
+    if (!nextName) return res.status(400).json({ error: 'Workflow name is required.' });
+    const prevName = wf.name;
+    if (prevName !== nextName) {
+      // Strictly updates name and updatedAt ONLY — ID, version, publishedVersion, triggers, nodes, graph, and executions remain untouched.
+      wf.name = nextName;
+      wf.updatedAt = new Date().toISOString();
+      auditLogger(tenantId, auth.name, `Renamed workflow "${prevName}" to "${nextName}"`, 'workflow', wf.id);
+      storeSaver();
+    }
+    res.json({ workflow: decorateWorkflowWithFolder(wf) });
+  });
+
+  app.post('/api/v1/workflows/:id/move', requireAuth, requirePermission('workflows:manage'), (req, res) => {
+    const auth = req.auth!;
+    const tenantId = auth.tenantId;
+    const store = storeGetter();
+    const wf = store.workflows.find((w) => w.id === req.params.id && w.tenantId === tenantId);
+    if (!wf) return res.status(404).json({ error: 'Workflow not found.' });
+    const folderId = req.body?.folderId ? String(req.body.folderId).trim() : null;
+    try {
+      const assignedId = assignWorkflowToFolder(tenantId, wf, folderId);
+      const folderName = assignedId ? findWorkflowFolder(tenantId, assignedId)?.name || assignedId : 'General';
+      auditLogger(tenantId, auth.name, `Moved workflow "${wf.name}" to folder "${folderName}"`, 'workflow', wf.id);
+      storeSaver();
+      res.json({ workflow: decorateWorkflowWithFolder(wf), folderId: assignedId });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to move workflow.' });
+    }
+  });
+
+  app.post('/api/v1/workflows/:id/archive', requireAuth, requirePermission('workflows:manage'), (req, res) => {
+    const auth = req.auth!;
+    const tenantId = auth.tenantId;
+    const store = storeGetter();
+    const wf = store.workflows.find((w) => w.id === req.params.id && w.tenantId === tenantId);
+    if (!wf) return res.status(404).json({ error: 'Workflow not found.' });
+    if (wf.status !== 'archived') {
+      wf.status = 'archived';
+      wf.updatedAt = new Date().toISOString();
+      auditLogger(tenantId, auth.name, `Archived workflow "${wf.name}"`, 'workflow', wf.id);
+      storeSaver();
+    }
+    res.json({ workflow: decorateWorkflowWithFolder(wf) });
+  });
+
+  app.post('/api/v1/workflows/:id/restore', requireAuth, requirePermission('workflows:manage'), (req, res) => {
+    const auth = req.auth!;
+    const tenantId = auth.tenantId;
+    const store = storeGetter();
+    const wf = store.workflows.find((w) => w.id === req.params.id && w.tenantId === tenantId);
+    if (!wf) return res.status(404).json({ error: 'Workflow not found.' });
+    if (wf.status === 'archived') {
+      wf.status = 'paused';
+      wf.updatedAt = new Date().toISOString();
+      auditLogger(tenantId, auth.name, `Restored workflow "${wf.name}" (paused)`, 'workflow', wf.id);
+      storeSaver();
+    }
+    res.json({ workflow: decorateWorkflowWithFolder(wf) });
+  });
+
+  app.get('/api/v1/workflows/:id/dependencies', requireAuth, requirePermission('workflows:read'), (req, res) => {
     const tenantId = req.auth!.tenantId;
     const store = storeGetter();
     const wf = store.workflows.find((w) => w.id === req.params.id && w.tenantId === tenantId);
     if (!wf) return res.status(404).json({ error: 'Workflow not found.' });
+    res.json({ dependencies: analyzeWorkflowDependencies(store, tenantId, wf) });
+  });
+
+  app.patch('/api/v1/workflows/:id', requireAuth, requirePermission('workflows:manage'), (req, res) => {
+    const auth = req.auth!;
+    const tenantId = auth.tenantId;
+    const store = storeGetter();
+    const wf = store.workflows.find((w) => w.id === req.params.id && w.tenantId === tenantId);
+    if (!wf) return res.status(404).json({ error: 'Workflow not found.' });
     const body = req.body as Partial<Workflow>;
+    if (body.folderId !== undefined) {
+      const requestedFolderId = body.folderId ? String(body.folderId).trim() : null;
+      if (requestedFolderId && !findWorkflowFolder(tenantId, requestedFolderId)) {
+        return res.status(400).json({ error: 'Target folder not found in this workspace.' });
+      }
+      assignWorkflowToFolder(tenantId, wf, requestedFolderId);
+    }
     if (body.status === 'active' && wf.status !== 'active') {
       const wfCheck = canConsumeResource(store, tenantId, 'activeWorkflows');
       if (!wfCheck.allowed) {
@@ -8053,6 +8997,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       }
     }
     let bumped = false;
+    const prevName = wf.name;
     if (body.status) wf.status = body.status;
     if (body.name?.trim()) wf.name = body.name.trim();
     if (body.description !== undefined) wf.description = body.description;
@@ -8070,8 +9015,12 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       bumped = true;
     }
     if (bumped) wf.version += 1;
+    wf.updatedAt = new Date().toISOString();
+    if (prevName !== wf.name) {
+      auditLogger(tenantId, auth.name, `Renamed workflow "${prevName}" to "${wf.name}"`, 'workflow', wf.id);
+    }
     storeSaver();
-    res.json({ workflow: wf });
+    res.json({ workflow: decorateWorkflowWithFolder(wf) });
   });
 
   app.post('/api/v1/workflows/:id/duplicate', requireAuth, requirePermission('workflows:manage'), (req, res) => {
@@ -8080,12 +9029,15 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     const store = storeGetter();
     const source = store.workflows.find((w) => w.id === req.params.id && w.tenantId === tenantId);
     if (!source) return res.status(404).json({ error: 'Workflow not found.' });
+    const sourceFolderId = decorateWorkflowWithFolder(source).folderId ?? null;
     const copy: Workflow = {
       ...JSON.parse(JSON.stringify(source)),
       id: `wf_${Date.now()}`,
       name: `${source.name} (Copy)`,
       status: 'draft',
       version: 1,
+      publishedVersion: undefined,
+      folderId: sourceFolderId,
       runsTotal: 0,
       runsSuccess: 0,
       runsFailed: 0,
@@ -8093,9 +9045,12 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       createdAt: new Date().toISOString(),
     };
     store.workflows.unshift(copy);
+    if (sourceFolderId) {
+      assignWorkflowToFolder(tenantId, copy, sourceFolderId);
+    }
     auditLogger(tenantId, auth.name, `Duplicated workflow ${source.name}`, 'workflow', copy.id);
     storeSaver();
-    res.status(201).json({ workflow: copy });
+    res.status(201).json({ workflow: decorateWorkflowWithFolder(copy) });
   });
 
   app.delete('/api/v1/workflows/:id', requireAuth, requirePermission('workflows:manage'), (req, res) => {
@@ -8104,10 +9059,19 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     const store = storeGetter();
     const idx = store.workflows.findIndex((w) => w.id === req.params.id && w.tenantId === tenantId);
     if (idx === -1) return res.status(404).json({ error: 'Workflow not found.' });
+    const targetWf = store.workflows[idx];
+    const deps = analyzeWorkflowDependencies(store, tenantId, targetWf);
+    if (!deps.canDelete) {
+      return res.status(409).json({
+        error: deps.blockingReasons[0] || 'Workflow cannot be deleted because it has active dependencies.',
+        dependencies: deps,
+      });
+    }
     const [removed] = store.workflows.splice(idx, 1);
-    auditLogger(tenantId, auth.name, `Deleted workflow ${removed.name}`, 'workflow', removed.id);
+    clearWorkflowFolderAssignment(removed.id);
+    auditLogger(tenantId, auth.name, `Deleted workflow "${removed.name}"`, 'workflow', removed.id);
     storeSaver();
-    res.json({ deleted: true });
+    res.json({ deleted: true, workflowId: removed.id });
   });
 
   app.post('/api/v1/workflows/:id/test-run', requireAuth, requirePermission('workflows:manage'), (req, res) => {
@@ -8157,7 +9121,95 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     res.json({ workflow: wf, execution });
   });
 
-  // ==================== GHL-CLASS WORKFLOW GRAPH ENGINE v2 ====================
+  // Google Drive Watch Push Notifications webhook (triggers immediate incremental Changes API sync; polling stays as fallback)
+  app.post('/api/v1/drive/watch/webhook', async (req, res) => {
+    const channelToken = String(req.headers['x-goog-channel-token'] || '');
+    const resourceState = String(req.headers['x-goog-resource-state'] || '');
+    const expectedSecret = process.env.GOOGLE_DRIVE_WEBHOOK_SECRET;
+    if (expectedSecret && channelToken !== expectedSecret) {
+      return res.status(401).json({ error: 'Invalid Drive watch channel token.' });
+    }
+    if (resourceState === 'sync') {
+      return res.status(200).json({ ok: true, state: 'sync' });
+    }
+    const tenantId = typeof req.query.tenantId === 'string' && req.query.tenantId.trim()
+      ? req.query.tenantId.trim()
+      : channelToken.startsWith('tenant:')
+        ? channelToken.slice(7).split(':')[0]
+        : '';
+    if (!tenantId) {
+      return res.status(202).json({ ok: true, ignored: 'missing_tenant' });
+    }
+    try {
+      const result = await syncDriveChangesForTenant({ tenantId });
+      res.status(200).json({ ok: result.ok, imported: result.imported, updated: result.updated, trashed: result.trashed });
+    } catch (err) {
+      res.status(200).json({ ok: false, error: err instanceof Error ? err.message : 'sync_error' });
+    }
+  });
+
+  // ==================== GHL-CLASS WORKFLOW GRAPH ENGINE v2 (AUTOMATION 2.0) ====================
+
+  app.get('/api/v1/workflows/v2/capabilities', requireAuth, requirePermission('workflows:read'), (req, res) => {
+    const auth = req.auth!;
+    const store = storeGetter();
+    const evList = listRegisteredEvents({ tenantId: auth.tenantId, includeUnavailable: true });
+    const capabilities = buildCapabilityCatalog({
+      store,
+      tenantId: auth.tenantId,
+      permissions: auth.permissions,
+      events: evList.events,
+    });
+    res.json({ capabilities });
+  });
+
+  app.get('/api/v1/workflows/v2/dlq', requireAuth, requirePermission('workflows:read'), (req, res) => {
+    const auth = req.auth!;
+    const limit = Math.min(200, Math.max(1, Number(req.query.limit || 100)));
+    res.json({ executions: listDeadLetterExecutions(auth.tenantId, limit) });
+  });
+
+  app.post('/api/v1/workflows/v2/executions/:execId/replay', requireAuth, requirePermission('workflows:manage'), async (req, res) => {
+    const auth = req.auth!;
+    const store = storeGetter();
+    const { fromNodeId } = (req.body || {}) as { fromNodeId?: string };
+    try {
+      const exec = await replayWorkflowExecution(
+        req.params.execId,
+        {
+          store,
+          tenantId: auth.tenantId,
+          userPermissions: auth.permissions,
+          saveStore: storeSaver,
+          auditLogger,
+          outgoingDispatcher,
+          onEmitDomainEvent: (eventName, payload, idempotencyKey) => {
+            publishEvent(store, {
+              eventName,
+              tenantId: auth.tenantId,
+              idempotencyKey,
+              source: 'crm',
+              origin: 'workflow',
+              actor: { type: 'automation' },
+              payload,
+            }, { saveStore: storeSaver });
+          },
+        },
+        { fromNodeId }
+      );
+      if (!exec) return res.status(404).json({ error: 'Execution or target node not found.' });
+      res.json({ execution: exec });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to replay execution.' });
+    }
+  });
+
+  app.get('/api/v1/workflows/v2/:id/explain', requireAuth, requirePermission('workflows:read'), (req, res) => {
+    const auth = req.auth!;
+    const wf = storeGetter().workflows.find((w) => w.id === req.params.id && w.tenantId === auth.tenantId);
+    if (!wf) return res.status(404).json({ error: 'Workflow not found.' });
+    res.json({ report: explainWorkflowGraph(wf) });
+  });
 
   app.get('/api/v1/workflows/v2/accounts', requireAuth, requirePermission('workflows:read'), (req, res) => {
     const auth = req.auth!;
