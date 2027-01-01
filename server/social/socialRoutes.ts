@@ -2757,20 +2757,39 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     ...EXT_TO_SOCIAL_MIME,
   };
 
-  const resolvePublicBaseOrigin = (): string | null => {
-    const raw = (process.env.PUBLIC_APP_URL || process.env.APP_URL || '').trim().replace(/\/+$/, '');
-    if (!raw) return null;
-    return isValidPublicHttpsUrl(raw) ? raw : null;
+  const extractSafeRequestOrigin = (req: Request): string | undefined => {
+    const rawHost = String(req.headers['x-forwarded-host'] || req.get('host') || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    if (!rawHost || !/^[a-z0-9.-]+(:\d{1,5})?$/.test(rawHost)) return undefined;
+    const rawProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    if (rawProto !== 'https') return undefined;
+    const candidate = `https://${rawHost}`;
+    if (!isValidPublicHttpsUrl(candidate) || isPrivateOrLocalHost(candidate)) return undefined;
+    return candidate;
   };
 
-  const resolveAbsoluteMediaUrlForProvider = (url: string): string => {
+  const resolvePublicBaseOrigin = (fallbackOrigin?: string): string | null => {
+    const raw = (process.env.PUBLIC_APP_URL || process.env.APP_URL || '').trim().replace(/\/+$/, '');
+    if (raw && isValidPublicHttpsUrl(raw)) return raw;
+    if (fallbackOrigin && isValidPublicHttpsUrl(fallbackOrigin) && !isPrivateOrLocalHost(fallbackOrigin)) {
+      return fallbackOrigin.replace(/\/+$/, '');
+    }
+    return null;
+  };
+
+  const resolveAbsoluteMediaUrlForProvider = (url: string, fallbackOrigin?: string): string => {
     if (!url) return url;
     if (
       url.startsWith('/api/v1/social/media/') ||
       url.startsWith('/api/v1/storage/signed/') ||
       url.startsWith('/api/v1/drive/publish-stream/')
     ) {
-      const origin = resolvePublicBaseOrigin();
+      const origin = resolvePublicBaseOrigin(fallbackOrigin);
       if (!origin) {
         throw new Error(
           'This platform requires a public HTTPS PUBLIC_APP_URL / APP_URL so it can pull media securely. Configure PUBLIC_APP_URL in your deployment environment or provide a public HTTPS media URL.'
@@ -4082,11 +4101,19 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     }
   };
 
-  const buildSignedTempMediaUrl = (tenantId: string, storageKey: string): string => {
+  const buildSignedTempMediaUrl = (tenantId: string, storageKey: string, fallbackOrigin?: string): string => {
     const exp = Math.floor(Date.now() / 1000) + 2 * 60 * 60; // 2 hours for Meta crawler
     const sig = signSocialMediaUrl(tenantId, storageKey, exp);
     const relativePath = `/api/v1/social/media/${encodeURIComponent(tenantId)}/${encodeURIComponent(storageKey)}?exp=${exp}&sig=${sig}`;
-    return resolveAbsoluteMediaUrlForProvider(relativePath);
+    return resolveAbsoluteMediaUrlForProvider(relativePath, fallbackOrigin);
+  };
+
+  const summarizeFailedTargetsError = (item?: SocialContentItemRecord): string | undefined => {
+    if (!item || item.status !== 'failed') return undefined;
+    const parts = item.targets
+      .filter((t) => t.status === 'failed' && t.error)
+      .map((t) => `${t.accountName} (${PLATFORM_LABELS[t.platform] || t.platform}): ${t.error}`);
+    return parts.length > 0 ? parts.join(' | ') : 'Publishing failed on all selected accounts.';
   };
 
   const createLocalFileChunkReader = (filePath: string) => {
@@ -4276,7 +4303,8 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     target: SocialPublishTarget,
     account: SocialAccountRecord,
     headerAccessToken?: string,
-    runTempKeys: string[] = []
+    runTempKeys: string[] = [],
+    fallbackOrigin?: string
   ): Promise<{ id: string; permalink?: string }> => {
     if (account.enabled === false) {
       throw new Error('Account is disabled in Social Media Settings. Re-enable it before publishing.');
@@ -4308,9 +4336,9 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
           platformLabel,
           mediaLabel: 'image',
         });
-        return resolveAbsoluteMediaUrlForProvider(driveRef.publishStreamPath);
+        return resolveAbsoluteMediaUrlForProvider(driveRef.publishStreamPath, fallbackOrigin);
       }
-      return resolveAbsoluteMediaUrlForProvider(att.url);
+      return resolveAbsoluteMediaUrlForProvider(att.url, fallbackOrigin);
     };
 
     if (account.platform === 'facebook') {
@@ -4464,7 +4492,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
             platformLabel: 'Instagram',
             mediaLabel: 'video',
           });
-          resolvedVideo = resolveAbsoluteMediaUrlForProvider(driveVideo.publishStreamPath);
+          resolvedVideo = resolveAbsoluteMediaUrlForProvider(driveVideo.publishStreamPath, fallbackOrigin);
         } else {
           const src = await materializeAttachmentToTempFile({
             item,
@@ -4483,7 +4511,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
             maxBytes: Math.min(TEMP_SOCIAL_MEDIA_MAX_BYTES, PLATFORM_MEDIA_LIMITS.instagram.videoMaxBytes!),
           });
           if (norm.converted) trackNormTempKey(runTempKeys, norm.storageKey);
-          resolvedVideo = buildSignedTempMediaUrl(item.tenantId, norm.storageKey);
+          resolvedVideo = buildSignedTempMediaUrl(item.tenantId, norm.storageKey, fallbackOrigin);
         }
       }
 
@@ -4508,7 +4536,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
           maxBytes: PLATFORM_MEDIA_LIMITS.instagram.imageMaxBytes,
         });
         trackNormTempKey(runTempKeys, norm.storageKey);
-        resolvedImage = buildSignedTempMediaUrl(item.tenantId, norm.storageKey);
+        resolvedImage = buildSignedTempMediaUrl(item.tenantId, norm.storageKey, fallbackOrigin);
       }
 
       if (isInstagramLoginAccount(account)) {
@@ -4789,7 +4817,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
             maxBytes: PLATFORM_MEDIA_LIMITS.tiktok.imageMaxBytes,
           });
           trackNormTempKey(runTempKeys, norm.storageKey);
-          resolvedImages.push(buildSignedTempMediaUrl(item.tenantId, norm.storageKey));
+          resolvedImages.push(buildSignedTempMediaUrl(item.tenantId, norm.storageKey, fallbackOrigin));
         } else {
           resolvedImages.push(
             await resolveImageUrlForPlatform(img, 'TikTok', PLATFORM_MEDIA_LIMITS.tiktok.imageMaxBytes!)
@@ -4815,7 +4843,8 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
   const executeContentItem = async (
     itemId: string,
     mode: 'initial' | 'retry_failed',
-    headerAccessToken?: string
+    headerAccessToken?: string,
+    fallbackOrigin?: string
   ): Promise<SocialContentItemRecord | undefined> => {
     if (runningContentIds.has(itemId)) {
       return findContentItemById(itemId);
@@ -4869,7 +4898,7 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
         }
 
         try {
-          const result = await publishSingleTarget(item, target, account, headerAccessToken, runTempKeys);
+          const result = await publishSingleTarget(item, target, account, headerAccessToken, runTempKeys, fallbackOrigin);
           target.status = 'published';
           target.externalPostId = result.id;
           target.permalink = result.permalink;
@@ -5220,10 +5249,15 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
 
     if (action === 'publish_now') {
       const headerAccessToken = req.header('x-google-access-token')?.trim() || undefined;
-      const completed = await executeContentItem(item.id, 'initial', headerAccessToken);
+      const fallbackOrigin = extractSafeRequestOrigin(req);
+      const completed = await executeContentItem(item.id, 'initial', headerAccessToken, fallbackOrigin);
+      const failedError = summarizeFailedTargetsError(completed);
       return res
         .status(completed?.status === 'failed' ? 400 : 201)
-        .json({ item: decorateContentItemForClient(completed || item) });
+        .json({
+          ...(failedError ? { error: failedError } : {}),
+          item: decorateContentItemForClient(completed || item),
+        });
     }
     return res.status(201).json({ item: decorateContentItemForClient(item) });
   });
@@ -5386,10 +5420,15 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     }
     try {
       const headerAccessToken = req.header('x-google-access-token')?.trim() || undefined;
-      const completed = await executeContentItem(item.id, 'initial', headerAccessToken);
+      const fallbackOrigin = extractSafeRequestOrigin(req);
+      const completed = await executeContentItem(item.id, 'initial', headerAccessToken, fallbackOrigin);
+      const failedError = summarizeFailedTargetsError(completed);
       return res
         .status(completed?.status === 'failed' ? 400 : 200)
-        .json({ item: decorateContentItemForClient(completed || item) });
+        .json({
+          ...(failedError ? { error: failedError } : {}),
+          item: decorateContentItemForClient(completed || item),
+        });
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to publish social content.' });
     }
@@ -5406,10 +5445,15 @@ export function registerSocialRoutes(app: Express, deps: SocialRouteDeps): void 
     }
     try {
       const headerAccessToken = req.header('x-google-access-token')?.trim() || undefined;
-      const completed = await executeContentItem(item.id, 'retry_failed', headerAccessToken);
+      const fallbackOrigin = extractSafeRequestOrigin(req);
+      const completed = await executeContentItem(item.id, 'retry_failed', headerAccessToken, fallbackOrigin);
+      const failedError = summarizeFailedTargetsError(completed);
       return res
         .status(completed?.status === 'failed' ? 400 : 200)
-        .json({ item: decorateContentItemForClient(completed || item) });
+        .json({
+          ...(failedError ? { error: failedError } : {}),
+          item: decorateContentItemForClient(completed || item),
+        });
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to retry social content.' });
     }

@@ -44,7 +44,15 @@ async function socialRequest<T>(path: string, options: RequestInit = {}): Promis
   const res = await fetch(`/api/v1${path}`, { ...options, credentials: 'same-origin', headers });
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   if (!res.ok) {
-    const err = new Error(String(data.error || `Request failed (${res.status})`)) as Error & {
+    let fallbackErr = '';
+    const itemObj = data.item as { targets?: Array<{ accountName?: string; platform?: string; status?: string; error?: string }> } | undefined;
+    if (!data.error && itemObj && Array.isArray(itemObj.targets)) {
+      fallbackErr = itemObj.targets
+        .filter((t) => t.status === 'failed' && t.error)
+        .map((t) => `${t.accountName || t.platform || 'Account'}: ${t.error}`)
+        .join(' | ');
+    }
+    const err = new Error(String(data.error || fallbackErr || `Request failed (${res.status})`)) as Error & {
       status?: number;
       missingConfig?: string[];
     };

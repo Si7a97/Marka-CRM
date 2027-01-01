@@ -407,6 +407,30 @@ export async function normalizeImageForPlatform(params: {
     }
   }
 
+  // Last-resort passthrough: if host lacks both ImageMagick and ffmpeg, pass through an already-valid JPEG within size limits
+  try {
+    const stat = fs.statSync(inputPath);
+    if (stat.size > 0 && stat.size <= maxBytes) {
+      const fd = fs.openSync(inputPath, 'r');
+      const sig = Buffer.alloc(3);
+      fs.readSync(fd, sig, 0, 3, 0);
+      fs.closeSync(fd);
+      const isJpeg = sig[0] === 0xff && sig[1] === 0xd8 && sig[2] === 0xff;
+      if (isJpeg) {
+        fs.copyFileSync(inputPath, outputPath);
+        return {
+          storageKey,
+          filePath: outputPath,
+          mimeType: 'image/jpeg',
+          sizeBytes: stat.size,
+          converted: false,
+        };
+      }
+    }
+  } catch {
+    // fall through to throw real error
+  }
+
   throw new Error(
     `Failed to prepare image for ${platform}: ${lastErr instanceof Error ? lastErr.message : 'unsupported or corrupted image file.'}`
   );
