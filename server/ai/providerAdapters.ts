@@ -97,6 +97,7 @@ export interface ChatCompletionResponse {
   tokenUsage?: {
     promptTokens?: number;
     completionTokens?: number;
+    thoughtTokens?: number;
     totalTokens?: number;
   };
   latencyMs: number;
@@ -1219,8 +1220,12 @@ async function runGeminiCompletion(
     generationConfig.max_output_tokens = req.maxOutputTokens;
   }
   if (isGeminiNextGenThinkingModel(req.model)) {
+    const lowerModel = String(req.model || '').trim().toLowerCase();
+    const supportsMinimalThinking = /^gemini-(?:helium|3\.5-flash-lite)(?:[.-]|$)/.test(lowerModel);
     generationConfig.thinking_level =
-      req.fastMode && (!req.tools || req.tools.length === 0) ? 'minimal' : 'low';
+      supportsMinimalThinking && req.fastMode && (!req.tools || req.tools.length === 0)
+        ? 'minimal'
+        : 'low';
   }
 
   const interactionPayload: Record<string, any> = {
@@ -1252,6 +1257,7 @@ async function runGeminiCompletion(
 
     const toolCalls: ChatToolCall[] = [];
     let text = String(interaction?.output_text || '').trim();
+    const fallbackTextChunks: string[] = [];
 
     // Support both modern `interaction.steps` and legacy `interaction.outputs`
     if (Array.isArray(interaction?.steps)) {
@@ -1271,7 +1277,7 @@ async function runGeminiCompletion(
                 arguments: safeParseArgs(item.arguments ?? item.args),
               });
             } else if (!text && item?.type === 'text' && item.text) {
-              text = String(item.text).trim();
+              fallbackTextChunks.push(String(item.text));
             }
           }
         }
@@ -1287,23 +1293,52 @@ async function runGeminiCompletion(
             arguments: safeParseArgs(out.arguments ?? out.args),
           });
         } else if (!text && out?.type === 'text' && out.text) {
-          text = String(out.text).trim();
+          fallbackTextChunks.push(String(out.text));
         }
       }
     }
 
+    if (!text && fallbackTextChunks.length > 0) {
+      text = fallbackTextChunks.join('').trim();
+    }
+
     if (text && req.onDelta) req.onDelta(text);
 
+    // `@google/genai` Interactions API reports `total_input_tokens`, `total_output_tokens`,
+    // `total_thought_tokens`, and `total_tokens` (not `input_tokens` / `output_tokens`).
     const usage = interaction?.usage || {};
+    const promptTokens =
+      typeof usage.total_input_tokens === 'number'
+        ? usage.total_input_tokens
+        : typeof usage.input_tokens === 'number'
+          ? usage.input_tokens
+          : undefined;
+    const completionTokens =
+      typeof usage.total_output_tokens === 'number'
+        ? usage.total_output_tokens
+        : typeof usage.output_tokens === 'number'
+          ? usage.output_tokens
+          : undefined;
+    const thoughtTokens =
+      typeof usage.total_thought_tokens === 'number' ? usage.total_thought_tokens : undefined;
+    const computedTotal = (promptTokens || 0) + (completionTokens || 0) + (thoughtTokens || 0);
+    const totalTokens =
+      typeof usage.total_tokens === 'number'
+        ? usage.total_tokens
+        : computedTotal > 0
+          ? computedTotal
+          : undefined;
+
     return {
       text,
       toolCalls,
       tokenUsage:
-        usage.total_tokens || usage.input_tokens || usage.output_tokens
+        totalTokens || promptTokens || completionTokens || thoughtTokens
           ? {
-              promptTokens: usage.input_tokens,
-              completionTokens: usage.output_tokens,
-              totalTokens: usage.total_tokens,
+              promptTokens,
+              completionTokens,
+              thoughtTokens,
+              totalTokens,
             }
           : undefined,
       latencyMs: Date.now() - started,

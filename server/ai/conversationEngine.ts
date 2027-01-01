@@ -595,7 +595,7 @@ export async function runConversationAIPipeline(
   let shouldHandoff = false;
   let usedFallback = false;
   let totalGenMs = 0;
-  let tokenTotals = { promptTokens: 0, completionTokens: 0, totalTokens: 0 };
+  let tokenTotals = { promptTokens: 0, completionTokens: 0, thoughtTokens: 0, totalTokens: 0 };
   let activeProviderName = resolvedPrimary?.provider.name || 'Test Provider';
   let activeProviderId = resolvedPrimary?.provider.id;
   let activeModel = targetModel;
@@ -659,6 +659,7 @@ export async function runConversationAIPipeline(
       if (resp.tokenUsage) {
         tokenTotals.promptTokens += resp.tokenUsage.promptTokens || 0;
         tokenTotals.completionTokens += resp.tokenUsage.completionTokens || 0;
+        tokenTotals.thoughtTokens += resp.tokenUsage.thoughtTokens || 0;
         tokenTotals.totalTokens += resp.tokenUsage.totalTokens || 0;
       }
 
@@ -758,6 +759,9 @@ export async function runConversationAIPipeline(
 
     params.saveStore();
 
+    const wasCancelled = Boolean(dispatchedOut?.cancelled);
+    const hasDispatchFailure = !wasCancelled && Boolean(dispatchedOut?.deliveryError);
+
     const log: AIExecutionLogRecord = {
       id: `ailog_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
       tenantId: params.tenantId,
@@ -775,10 +779,16 @@ export async function runConversationAIPipeline(
       kbSources: kbResult.sources,
       actionsRequested,
       actionsExecuted,
-      replyPreview: finalReply.slice(0, 260),
+      replyPreview: finalReply.trim().slice(0, 260) || undefined,
       generationDurationMs: totalGenMs,
       totalDurationMs: Date.now() - totalStart,
-      tokenUsage: tokenTotals.totalTokens > 0 ? tokenTotals : undefined,
+      tokenUsage:
+        tokenTotals.totalTokens > 0 ||
+        tokenTotals.promptTokens > 0 ||
+        tokenTotals.completionTokens > 0 ||
+        tokenTotals.thoughtTokens > 0
+          ? tokenTotals
+          : undefined,
       usedFallback,
       channel: channel as AIExecutionLogRecord['channel'],
       groupId: isGroup ? params.conversation?.externalChatId : undefined,
@@ -787,15 +797,21 @@ export async function runConversationAIPipeline(
       senderJid: params.currentMessageMeta?.senderJid,
       senderName: params.currentMessageMeta?.senderName,
       qualifiedForAI: isGroup ? groupQualified : true,
-      outgoingStatus: dispatchedOut?.deliveryError
-        ? 'failed'
-        : dispatchedOut?.cancelled
-          ? 'cancelled'
+      outgoingStatus: wasCancelled
+        ? 'cancelled'
+        : hasDispatchFailure
+          ? 'failed'
           : dispatchedOut?.messageId
             ? 'queued_or_sent'
             : undefined,
-      status: dispatchedOut?.deliveryError ? 'failed' : shouldHandoff ? 'handed_off' : 'completed',
-      errorCategory: dispatchedOut?.deliveryError ? 'dispatch_error' : undefined,
+      status: wasCancelled
+        ? 'skipped'
+        : hasDispatchFailure
+          ? 'failed'
+          : shouldHandoff
+            ? 'handed_off'
+            : 'completed',
+      errorCategory: hasDispatchFailure ? 'dispatch_error' : undefined,
       errorMessage: dispatchedOut?.deliveryError,
       createdAt: new Date().toISOString(),
     };
@@ -814,7 +830,13 @@ export async function runConversationAIPipeline(
         activePolicy: agent.groupPolicy,
         qualified: groupQualified,
         qualificationReason: groupQualificationReason,
-        aiStatus: dispatchedOut?.deliveryError ? 'failed' : shouldHandoff ? 'handed_off' : 'completed',
+        aiStatus: wasCancelled
+          ? 'skipped'
+          : hasDispatchFailure
+            ? 'failed'
+            : shouldHandoff
+              ? 'handed_off'
+              : 'completed',
         model: activeModel,
         kbRetrievalStatus: kbResult.status,
         actionsExecuted: actionsExecuted.map((a) => ({
@@ -825,7 +847,7 @@ export async function runConversationAIPipeline(
         outgoingStatus: log.outgoingStatus,
         quotedSent: Boolean(params.quotedTarget && dispatchedOut?.messageId),
         processingLatencyMs: Date.now() - totalStart,
-        failureReason: dispatchedOut?.deliveryError,
+        failureReason: hasDispatchFailure ? dispatchedOut?.deliveryError : undefined,
       });
     }
 
@@ -844,6 +866,8 @@ export async function runConversationAIPipeline(
       kbSources: kbResult.sources,
       actionsExecuted,
       dispatched: dispatchedOut,
+      skipped: wasCancelled ? true : undefined,
+      skipReason: wasCancelled ? dispatchedOut?.deliveryError || 'cancelled_by_dispatcher' : undefined,
     };
   } catch (err) {
     if (dedupeKey) {

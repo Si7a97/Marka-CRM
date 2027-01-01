@@ -444,7 +444,8 @@ export function AIExecutionLogsTab({
                       <div>Conversation: {log.conversationId || 'sandbox'}</div>
                       <div>
                         Tokens: {log.tokenUsage?.totalTokens ?? '—'} (in {log.tokenUsage?.promptTokens ?? '—'} / out{' '}
-                        {log.tokenUsage?.completionTokens ?? '—'})
+                        {log.tokenUsage?.completionTokens ?? '—'}
+                        {log.tokenUsage?.thoughtTokens ? ` / thought ${log.tokenUsage.thoughtTokens}` : ''})
                       </div>
                       <div>Gen time: {log.generationDurationMs}ms</div>
                       <div>Total time: {log.totalDurationMs}ms</div>
@@ -454,7 +455,21 @@ export function AIExecutionLogsTab({
                       {log.outgoingStatus && <div>Outgoing: {log.outgoingStatus}</div>}
                     </div>
 
-                    {log.replyPreview && (
+                    {log.errorMessage && (
+                      <div
+                        className="p-2.5 rounded-lg border text-[11px] leading-relaxed"
+                        style={{
+                          backgroundColor: 'var(--ar-surface)',
+                          borderColor: log.status === 'failed' ? 'var(--ar-danger)' : 'var(--ar-border)',
+                          color: log.status === 'failed' ? 'var(--ar-danger)' : 'var(--ar-text-secondary)',
+                        }}
+                      >
+                        {log.status === 'failed' ? (isAr ? 'الخطأ: ' : 'Error: ') : isAr ? 'سبب الإلغاء: ' : 'Reason: '}
+                        {log.errorMessage}
+                      </div>
+                    )}
+
+                    {log.replyPreview?.trim() && (
                       <div>
                         <div className="text-[11px] font-medium mb-1" style={{ color: 'var(--ar-text-muted)' }}>
                           {isAr ? 'معاينة الرد' : 'Reply Preview'}
@@ -489,12 +504,6 @@ export function AIExecutionLogsTab({
                             </div>
                           ))}
                         </div>
-                      </div>
-                    )}
-
-                    {log.errorMessage && (
-                      <div className="text-[11px]" style={{ color: 'var(--ar-danger)' }}>
-                        Error: {log.errorMessage}
                       </div>
                     )}
                   </div>

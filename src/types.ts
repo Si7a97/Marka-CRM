@@ -2059,6 +2059,7 @@ export interface AIExecutionLogRecord {
   tokenUsage?: {
     promptTokens?: number;
     completionTokens?: number;
+    thoughtTokens?: number;
     totalTokens?: number;
   };
   usedFallback?: boolean;
