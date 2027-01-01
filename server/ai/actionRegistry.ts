@@ -32,6 +32,8 @@ export interface AIActionContext {
   saveStore: () => void;
   auditLogger: (tenantId: string, actor: string, action: string, entityType: string, entityId: string) => void;
   outgoingDispatcher?: OutgoingDispatcher;
+  /** When true, conversation.transfer_human defers flipping aiStatus to 'human_handover' until the AI handover reply is dispatched. */
+  deferHandoverStatus?: boolean;
 }
 
 export interface AIActionHandlerResult {
@@ -418,8 +420,13 @@ const REGISTRY: InternalAIAction[] = [
       if (!ctx.conversation) return { ok: false, error: 'No active conversation.' };
       const reason = String(args.reason || 'Escalated by AI handover rule').trim();
       const now = new Date().toISOString();
-      // 1. Source of truth: aiStatus = 'human_handover' (stops automatic AI replies)
-      setConversationAIStatus(ctx.conversation, 'human_handover');
+      // 1. Source of truth: aiStatus = 'human_handover' (stops automatic AI replies).
+      // When invoked mid-turn from conversationEngine with a reply pending dispatch, defer
+      // flipping aiStatus until after the handover message is enqueued/sent so the AI does
+      // not cancel its own handover message.
+      if (!ctx.deferHandoverStatus) {
+        setConversationAIStatus(ctx.conversation, 'human_handover');
+      }
       // 2. Preserve reason in conversation record
       ctx.conversation.lastHandoverReason = reason;
       ctx.conversation.lastHandoverAt = now;
@@ -458,7 +465,7 @@ const REGISTRY: InternalAIAction[] = [
         payload: {
           conversationId: ctx.conversation.id,
           conversation: ctx.conversation,
-          aiStatus: 'human_handover',
+          aiStatus: ctx.deferHandoverStatus ? ctx.conversation.aiStatus : 'human_handover',
           reason,
         },
       });
@@ -496,7 +503,16 @@ const REGISTRY: InternalAIAction[] = [
       } catch {
         // non-blocking
       }
-      return { ok: true, data: { conversationId: ctx.conversation.id, aiStatus: 'human_handover', tag: 'human_handover', reason } };
+      return {
+        ok: true,
+        data: {
+          conversationId: ctx.conversation.id,
+          aiStatus: 'human_handover',
+          handoverDeferred: Boolean(ctx.deferHandoverStatus),
+          tag: 'human_handover',
+          reason,
+        },
+      };
     },
   },
   {

@@ -689,6 +689,7 @@ export async function runConversationAIPipeline(
             saveStore: params.saveStore,
             auditLogger: params.auditLogger,
             outgoingDispatcher: params.outgoingDispatcher,
+            deferHandoverStatus: Boolean(params.dispatchReply && params.conversation && params.outgoingDispatcher),
           },
           { idempotencyKey: params.idempotencyKey ? `${params.idempotencyKey}:${tc.id}` : undefined }
         );
@@ -726,6 +727,8 @@ export async function runConversationAIPipeline(
     agent.totalRuns += 1;
     let dispatchedOut: RunConversationAIResult['dispatched'];
 
+    const shouldStopAfterHandover = shouldHandoff && Boolean(agentCfg.stopAfterHandover);
+
     if (params.dispatchReply && params.conversation && params.outgoingDispatcher && finalReply.trim()) {
       const qTarget = params.quotedTarget;
       const dispatchRes = await params.outgoingDispatcher.enqueueAndWait({
@@ -746,15 +749,16 @@ export async function runConversationAIPipeline(
         triggerInboundMessageId: isGroup
           ? params.currentMessageMeta?.externalMessageId || params.conversation.lastInboundMessageId
           : params.conversation.lastInboundMessageId,
+        completeHandoverAfterSend: shouldStopAfterHandover,
       });
       dispatchedOut = {
         messageId: dispatchRes.message.id,
         cancelled: dispatchRes.cancelled,
         deliveryError: dispatchRes.deliveryError,
       };
-      if (shouldHandoff && agentCfg.stopAfterHandover) {
-        setConversationAIStatus(params.conversation, 'human_handover');
-      }
+    } else if (shouldStopAfterHandover && params.conversation) {
+      // No outgoing handover message will be sent — apply human_handover immediately.
+      setConversationAIStatus(params.conversation, 'human_handover');
     }
 
     params.saveStore();
@@ -872,6 +876,10 @@ export async function runConversationAIPipeline(
   } catch (err) {
     if (dedupeKey) {
       processedInboundEventIds.delete(dedupeKey);
+    }
+    if (shouldHandoff && agentCfg.stopAfterHandover && params.conversation) {
+      setConversationAIStatus(params.conversation, 'human_handover');
+      params.saveStore();
     }
     const norm = err as NormalizedAIError;
     const category: AIErrorCategory = norm?.category || 'unknown_error';

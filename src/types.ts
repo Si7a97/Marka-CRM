@@ -526,6 +526,7 @@ export interface OutgoingQueueEntry {
   externalMessageId?: string;
   expectedInboundSequence?: number;
   triggerInboundMessageId?: string;
+  completeHandoverAfterSend?: boolean;
   aiConfidence?: number;
   detectedIntent?: string;
   lastError?: string;

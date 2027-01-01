@@ -40,6 +40,7 @@ export interface EnqueueOutgoingInput {
   workflowExecutionId?: string;
   expectedInboundSequence?: number;
   triggerInboundMessageId?: string;
+  completeHandoverAfterSend?: boolean;
   aiConfidence?: number;
   detectedIntent?: string;
   maxAttempts?: number;
@@ -559,6 +560,27 @@ export function createOutgoingDispatcher(deps: OutgoingDispatcherDeps) {
     retryTimers.set(entry.id, timer);
   }
 
+  function finalizeDeferredHandover(store: AppStoreData, conv: Conversation, entry: OutgoingQueueEntry): void {
+    if (!entry.completeHandoverAfterSend) return;
+    if (conv.aiStatus === 'human_handover') return;
+    setConversationAIStatus(conv, 'human_handover');
+    try {
+      publishRealtimeEvent({
+        tenantId: entry.tenantId,
+        type: 'conversation.updated',
+        payload: {
+          conversationId: conv.id,
+          conversation: conv,
+          aiStatus: 'human_handover',
+          reason: conv.lastHandoverReason || 'handover_message_settled',
+        },
+      });
+    } catch {
+      // best-effort realtime update
+    }
+    void store;
+  }
+
   async function processEntry(entry: OutgoingQueueEntry): Promise<void> {
     const store = storeGetter();
     const conv = store.conversations.find((c) => c.tenantId === entry.tenantId && c.id === entry.conversationId);
@@ -572,6 +594,7 @@ export function createOutgoingDispatcher(deps: OutgoingDispatcherDeps) {
     const aiCheck = checkAIValidity(store, conv, entry);
     if (!aiCheck.valid) {
       markEntryCancelled(store, entry, aiCheck.reason, aiCheck.detail, 'ai_guard_cancelled');
+      finalizeDeferredHandover(store, conv, entry);
       storeSaver();
       return;
     }
@@ -620,6 +643,7 @@ export function createOutgoingDispatcher(deps: OutgoingDispatcherDeps) {
       entry.lastError =
         'WhatsApp socket is not connected. Reconnect or link the company WhatsApp session before sending.';
       appendQueueEvent(entry, 'failed', entry.lastError, now);
+      finalizeDeferredHandover(store, conv, entry);
       syncMessageFromEntry(store, entry);
       storeSaver();
       logger('warn', 'message_pre_send_disconnected', {
@@ -653,6 +677,7 @@ export function createOutgoingDispatcher(deps: OutgoingDispatcherDeps) {
     const preWriteAICheck = checkAIValidity(store, conv, entry);
     if (!preWriteAICheck.valid) {
       markEntryCancelled(store, entry, preWriteAICheck.reason, preWriteAICheck.detail, 'ai_guard_cancelled');
+      finalizeDeferredHandover(store, conv, entry);
       storeSaver();
       return;
     }
@@ -709,6 +734,7 @@ export function createOutgoingDispatcher(deps: OutgoingDispatcherDeps) {
         session.messagesToday += 1;
       }
 
+      finalizeDeferredHandover(store, conv, entry);
       storeSaver();
       logger('info', 'message_sent', {
         tenantId: entry.tenantId,
@@ -734,6 +760,7 @@ export function createOutgoingDispatcher(deps: OutgoingDispatcherDeps) {
         sendRes.error ||
         'Delivery outcome unknown (connection interrupted during write). Not retried automatically to prevent duplicate messages.';
       appendQueueEvent(entry, 'failed', `Uncertain delivery outcome: ${entry.lastError}`, finishedAt);
+      finalizeDeferredHandover(store, conv, entry);
       syncMessageFromEntry(store, entry);
       storeSaver();
       logger('warn', 'message_uncertain_outcome', {
@@ -779,6 +806,7 @@ export function createOutgoingDispatcher(deps: OutgoingDispatcherDeps) {
       entry.nextRetryAt = undefined;
       entry.lastError = `${sendRes.error || 'Send failed'} (max retries ${entry.maxAttempts} reached)`;
       appendQueueEvent(entry, 'failed', entry.lastError, finishedAt);
+      finalizeDeferredHandover(store, conv, entry);
       syncMessageFromEntry(store, entry);
       storeSaver();
       logger('error', 'message_failed_retries_exhausted', {
@@ -799,6 +827,7 @@ export function createOutgoingDispatcher(deps: OutgoingDispatcherDeps) {
     entry.nextRetryAt = undefined;
     entry.lastError = sendRes.error || 'WhatsApp rejected the outgoing message.';
     appendQueueEvent(entry, 'failed', entry.lastError, finishedAt);
+    finalizeDeferredHandover(store, conv, entry);
     syncMessageFromEntry(store, entry);
     storeSaver();
     logger('error', 'message_definitive_failure', {
@@ -975,6 +1004,7 @@ export function createOutgoingDispatcher(deps: OutgoingDispatcherDeps) {
       uncertainOutcome: false,
       expectedInboundSequence: input.expectedInboundSequence ?? conv.inboundSequence ?? 0,
       triggerInboundMessageId: input.triggerInboundMessageId,
+      completeHandoverAfterSend: input.completeHandoverAfterSend,
       aiConfidence: input.aiConfidence,
       detectedIntent: input.detectedIntent,
       queuedAt: now,
@@ -992,6 +1022,7 @@ export function createOutgoingDispatcher(deps: OutgoingDispatcherDeps) {
         entry.media.processingState = 'failed';
         entry.media.errorReason = aiCheck.detail;
       }
+      finalizeDeferredHandover(store, conv, entry);
       appendQueueEvent(entry, 'cancelled', aiCheck.detail, now);
     }
 
