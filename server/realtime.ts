@@ -13,6 +13,7 @@
 export type RealtimeEventType =
   | 'message.created'
   | 'message.status'
+  | 'message.updated'
   | 'conversation.updated'
   | 'notification.handover'
   | 'notification.created'

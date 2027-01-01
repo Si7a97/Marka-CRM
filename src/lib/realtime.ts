@@ -16,6 +16,7 @@ export interface RealtimeEnvelope {
   type:
     | 'message.created'
     | 'message.status'
+    | 'message.updated'
     | 'conversation.updated'
     | 'notification.handover'
     | 'notification.created'
@@ -32,6 +33,7 @@ const handlers = new Set<RealtimeHandler>();
 const NAMED_EVENTS = [
   'message.created',
   'message.status',
+  'message.updated',
   'conversation.updated',
   'notification.handover',
   'notification.created',

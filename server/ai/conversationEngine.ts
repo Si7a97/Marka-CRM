@@ -9,6 +9,7 @@ import type {
   Conversation,
   GroupReplyQuoteTarget,
   Message,
+  MessageMedia,
   MessageType,
 } from '../../src/types.ts';
 import {
@@ -35,9 +36,18 @@ import {
 } from './groupLiveReply.ts';
 import {
   executeChatCompletion,
+  type ChatMediaPart,
   type ChatMessageInput,
   type NormalizedAIError,
 } from './providerAdapters.ts';
+import {
+  MAX_AI_MEDIA_BYTES,
+  inferOpenAIAudioFormat,
+  isSupportedAudioMime,
+  isSupportedImageMime,
+  normalizeMediaMime,
+  transcribeAudioBufferWithGemini,
+} from './mediaHelper.ts';
 
 export interface RunConversationAIParams {
   store: AppStoreData;
@@ -78,6 +88,12 @@ export interface RunConversationAIParams {
   bypassPolicyCheck?: boolean;
   /** Optional abort signal propagated from outer queue/request timeout guards. */
   signal?: AbortSignal;
+  /** Optional resolver for loading incoming WhatsApp/CRM image and audio buffers. */
+  mediaResolver?: (tenantId: string, media: MessageMedia) => Promise<Buffer | null> | Buffer | null;
+  /** Optional direct base64 attachments (used by the persistent AI side chat sandbox). */
+  inputMedia?: ChatMediaPart[];
+  /** Optional hook fired when an incoming voice note gets transcribed and saved. */
+  onMessageUpdated?: (message: Message) => void;
   // Injectable completion runner for unit tests
   completionOverride?: typeof executeChatCompletion;
 }
@@ -138,6 +154,10 @@ function buildPrioritySystemPrompt(params: {
   groupPolicy?: AIAgent['groupPolicy'];
   handoffRulesList?: string[];
   customActions?: Array<{ name: string; description?: string; triggerCondition?: string; instructions?: string; actionType?: string }>;
+  hasMedia?: boolean;
+  hasImages?: boolean;
+  hasAudio?: boolean;
+  hasVoiceTranscript?: boolean;
 }): string {
   const parts: string[] = [];
   // Priority 1: System Prompt (Identity, tone, behavior, rules, fallback)
@@ -212,6 +232,21 @@ function buildPrioritySystemPrompt(params: {
     parts.push(`=== PRIORITY 3: CONTACT CRM CONTEXT ===\n${details.join('\n')}`);
   }
 
+  if (params.hasMedia || params.hasVoiceTranscript) {
+    const mediaDirectives: string[] = [];
+    if (params.hasImages) {
+      mediaDirectives.push(
+        '- The customer attached image(s). Inspect visible details carefully (products, models, prices/labels, screenshots, receipts, errors, handwritten notes, Arabic/English text) and answer directly based on what you actually see. Never guess unreadable details.'
+      );
+    }
+    if (params.hasAudio || params.hasVoiceTranscript) {
+      mediaDirectives.push(
+        '- The customer sent a voice note / audio message. Respond directly and naturally to what they asked or said in the audio (matching their language/dialect) without claiming you cannot hear voice notes.'
+      );
+    }
+    parts.push(`=== MULTIMODAL MEDIA UNDERSTANDING ===\n${mediaDirectives.join('\n')}`);
+  }
+
   if (params.hasTools) {
     parts.push(
       `=== AUTHORIZED ACTIONS ===\nOnly invoke a tool when the customer's request truly requires an operational CRM action (e.g., tagging, creating an opportunity, escalating to a human, creating a follow-up task).`
@@ -230,11 +265,18 @@ function buildConversationMessages(
   // Keep recent history lean (12 turns, max 1200 chars each) for lower token latency
   const recent = history.slice(-12);
   for (const m of recent) {
-    const trimmed = m.content?.trim();
-    if (!trimmed) continue;
+    let text = m.content?.trim() || '';
+    if (m.transcription?.trim()) {
+      text = `[Voice note]: ${m.transcription.trim()}${text && !/^\[(?:voice|audio)\b/i.test(text) ? `\n${text}` : ''}`;
+    } else if (!text && m.messageType === 'image') {
+      text = `[Image${m.media?.caption ? `: ${m.media.caption}` : ''}]`;
+    } else if (!text && (m.messageType === 'voice' || m.messageType === 'audio')) {
+      text = '[Voice note]';
+    }
+    if (!text) continue;
     out.push({
       role: m.senderType === 'contact' ? 'user' : 'assistant',
-      content: trimmed.length > 1200 ? `${trimmed.slice(0, 1200)}…` : trimmed,
+      content: text.length > 1200 ? `${text.slice(0, 1200)}…` : text,
     });
   }
   // Append override if not already the last message (preserved in full)
@@ -451,6 +493,204 @@ export async function runConversationAIPipeline(
     }
   }
 
+  // Resolve provider credentials early (encrypted at rest; never exposed) so audio transcription can reuse the tenant's Gemini key.
+  const resolvedPrimary = resolveProviderCredentials(params.tenantId, agentCfg.providerId || agent.providerId);
+  if (!resolvedPrimary && !params.completionOverride) {
+    const failLog: AIExecutionLogRecord = {
+      id: `ailog_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      tenantId: params.tenantId,
+      businessName: tenant?.name,
+      agentId: agent.id,
+      agentName: agent.name,
+      contactId: contact?.id,
+      contactName: contact?.name || params.conversation?.subject,
+      conversationId: params.conversation?.id,
+      incomingMessage: latestMessage,
+      model: agentCfg.model || agent.model || 'unconfigured',
+      kbRetrievalStatus: 'empty_kb',
+      kbSources: [],
+      actionsRequested: [],
+      actionsExecuted: [],
+      generationDurationMs: 0,
+      totalDurationMs: Date.now() - totalStart,
+      errorCategory: 'auth_error',
+      errorMessage: 'No active AI provider with valid credentials is configured for this tenant.',
+      status: 'failed',
+      createdAt: new Date().toISOString(),
+    };
+    recordAIExecutionLog(failLog);
+    return {
+      log: failLog,
+      reply: '',
+      shouldHandoff: false,
+      kbSources: [],
+      actionsExecuted: [],
+    };
+  }
+
+  // Gather multimodal media (images & voice notes) from direct input or recent customer messages
+  const attachedMedia: ChatMediaPart[] = [];
+  if (Array.isArray(params.inputMedia) && params.inputMedia.length > 0) {
+    for (const part of params.inputMedia.slice(0, 4)) {
+      if (!part?.dataBase64) continue;
+      const normMime = normalizeMediaMime(part.mimeType);
+      if (part.type === 'image' && isSupportedImageMime(normMime)) {
+        attachedMedia.push({ ...part, mimeType: normMime });
+      } else if (part.type === 'audio' && isSupportedAudioMime(normMime)) {
+        attachedMedia.push({ ...part, mimeType: normMime });
+      }
+    }
+  }
+
+  const geminiKeyForTranscription =
+    resolvedPrimary?.credentials.adapterType === 'google_gemini'
+      ? resolvedPrimary.credentials.apiKey
+      : process.env.GEMINI_API_KEY;
+  const adapterType = resolvedPrimary?.credentials.adapterType;
+
+  let effectiveLatestMessage = latestMessage;
+  let hasVoiceTranscript = Boolean(params.currentMessageMeta?.transcription?.trim());
+
+  // Transcribe any direct audio attachment (e.g., from AI side chat) if provider needs text fallback or message is placeholder
+  if (attachedMedia.some((m) => m.type === 'audio') && geminiKeyForTranscription) {
+    const firstAudio = attachedMedia.find((m) => m.type === 'audio');
+    if (
+      firstAudio &&
+      (!adapterType ||
+        adapterType !== 'google_gemini' ||
+        /^\[(?:voice|audio)\b/i.test(effectiveLatestMessage.trim()) ||
+        !effectiveLatestMessage.trim())
+    ) {
+      const transcript = await transcribeAudioBufferWithGemini({
+        buffer: Buffer.from(firstAudio.dataBase64, 'base64'),
+        mimeType: firstAudio.mimeType,
+        apiKey: geminiKeyForTranscription,
+        signal: params.signal,
+      });
+      if (transcript) {
+        hasVoiceTranscript = true;
+        effectiveLatestMessage =
+          effectiveLatestMessage.trim() && !/^\[(?:voice|audio)\b/i.test(effectiveLatestMessage.trim())
+            ? `[Voice note]: ${transcript}\n${effectiveLatestMessage.trim()}`
+            : `[Voice note]: ${transcript}`;
+      }
+    }
+  }
+
+  // Resolve incoming WhatsApp / CRM image & audio buffers from store.messages
+  if (params.mediaResolver && history.length > 0 && attachedMedia.length < 4) {
+    const curExtId = params.currentMessageMeta?.externalMessageId;
+    let triggerIdx = curExtId
+      ? history.findIndex((m) => m.externalMessageId === curExtId)
+      : -1;
+    if (triggerIdx === -1) {
+      for (let i = history.length - 1; i >= 0; i--) {
+        if (history[i].senderType === 'contact') {
+          triggerIdx = i;
+          break;
+        }
+      }
+    }
+
+    const candidateMessages: Message[] = [];
+    if (triggerIdx !== -1) {
+      const triggerMsg = history[triggerIdx];
+      candidateMessages.push(triggerMsg);
+      // If the customer just sent an image and immediately typed a follow-up ("دي بكام؟"), include that image too.
+      if (!isGroup && triggerMsg.messageType === 'text') {
+        for (let i = triggerIdx - 1; i >= Math.max(0, triggerIdx - 2); i--) {
+          const prev = history[i];
+          if (prev.senderType !== 'contact') break;
+          if (prev.media && (prev.messageType === 'image' || isSupportedImageMime(prev.media.mimeType))) {
+            candidateMessages.unshift(prev);
+            break;
+          }
+        }
+      }
+    }
+
+    const triggerMsg = triggerIdx !== -1 ? history[triggerIdx] : undefined;
+    for (const msg of candidateMessages) {
+      if (attachedMedia.length >= 4) break;
+      const msgMedia = msg.media;
+      const isImage = Boolean(msgMedia && (msg.messageType === 'image' || isSupportedImageMime(msgMedia.mimeType)));
+      const isAudio = Boolean(msgMedia && (msg.messageType === 'voice' || msg.messageType === 'audio' || isSupportedAudioMime(msgMedia.mimeType)));
+      if (!isImage && !isAudio) continue;
+      if (msgMedia?.status === 'expired' || msgMedia?.status === 'failed') continue;
+
+      try {
+        const buf = await params.mediaResolver(params.tenantId, msgMedia!);
+        if (!buf || buf.length === 0 || buf.length > MAX_AI_MEDIA_BYTES) continue;
+        const normMime = normalizeMediaMime(msgMedia!.mimeType || (isImage ? 'image/jpeg' : 'audio/ogg'));
+
+        if (isImage && isSupportedImageMime(normMime)) {
+          attachedMedia.push({
+            type: 'image',
+            mimeType: normMime,
+            dataBase64: buf.toString('base64'),
+            fileName: msgMedia!.fileName,
+          });
+          if (
+            msg === triggerMsg &&
+            msgMedia!.caption?.trim() &&
+            (!effectiveLatestMessage.trim() || /^\[image\b/i.test(effectiveLatestMessage.trim()))
+          ) {
+            effectiveLatestMessage = msgMedia!.caption.trim();
+          }
+        } else if (isAudio && isSupportedAudioMime(normMime)) {
+          let transcript = msg.transcription?.trim() || params.currentMessageMeta?.transcription?.trim() || '';
+          if (!transcript && geminiKeyForTranscription) {
+            const generated = await transcribeAudioBufferWithGemini({
+              buffer: buf,
+              mimeType: normMime,
+              apiKey: geminiKeyForTranscription,
+              signal: params.signal,
+            });
+            if (generated) {
+              transcript = generated;
+              msg.transcription = generated;
+              params.saveStore();
+              params.onMessageUpdated?.(msg);
+            }
+          }
+          if (transcript) {
+            hasVoiceTranscript = true;
+            if (msg === triggerMsg) {
+              const caption =
+                msg.content?.trim() && !/^\[(?:voice|audio)\b/i.test(msg.content.trim())
+                  ? msg.content.trim()
+                  : '';
+              effectiveLatestMessage = caption ? `[Voice note]: ${transcript}\n${caption}` : `[Voice note]: ${transcript}`;
+            }
+          }
+
+          // Pass raw audio directly to providers that natively hear it (Gemini, or OpenAI for wav/mp3)
+          const providerSupportsNativeAudio =
+            !adapterType ||
+            adapterType === 'google_gemini' ||
+            (adapterType === 'openai_compatible' && Boolean(inferOpenAIAudioFormat(normMime)));
+          if (providerSupportsNativeAudio) {
+            attachedMedia.push({
+              type: 'audio',
+              mimeType: normMime,
+              dataBase64: buf.toString('base64'),
+              fileName: msgMedia!.fileName,
+              durationSeconds: msgMedia!.durationSeconds,
+            });
+          }
+        }
+      } catch (err) {
+        console.warn('[ConversationEngine] Failed resolving media for AI turn:', err instanceof Error ? err.message : err);
+      }
+    }
+  }
+
+  const hasImages = attachedMedia.some((m) => m.type === 'image');
+  const hasAudio = attachedMedia.some((m) => m.type === 'audio');
+  const hasAnyMedia = hasImages || hasAudio;
+  const kbQueryText =
+    effectiveLatestMessage.replace(/^\[(?:Voice note|Image|Audio)\]:?\s*/i, '').trim() || effectiveLatestMessage;
+
   // Priority 2: Fast, tenant-isolated KB retrieval (documents + structured Excel/CSV catalogs)
   let kbResult: {
     status: 'skipped_casual' | 'hit' | 'no_match' | 'empty_kb';
@@ -461,16 +701,16 @@ export async function runConversationAIPipeline(
   try {
     const docKb = retrieveKnowledgeContext({
       tenantId: params.tenantId,
-      query: latestMessage,
+      query: kbQueryText,
       docs: params.store.knowledgeDocs,
       authorizedDocIds: agentCfg.knowledgeDocIds,
       maxChunks: 4,
     });
-    const structuredKb = isCasualMessage(latestMessage)
+    const structuredKb = isCasualMessage(kbQueryText)
       ? { matched: false, records: [], contextText: '', sources: [], totalCatalogCount: 0 }
       : queryStructuredKnowledge({
           tenantId: params.tenantId,
-          query: latestMessage,
+          query: kbQueryText,
           agentId: agent.id,
           authorizedDocIds: agentCfg.knowledgeDocIds,
           maxResults: 8,
@@ -499,41 +739,6 @@ export async function runConversationAIPipeline(
     }
   } catch {
     kbResult = { status: 'empty_kb', contextText: '', sources: [], chunks: [] };
-  }
-
-  // Resolve provider credentials (encrypted at rest; never exposed)
-  const resolvedPrimary = resolveProviderCredentials(params.tenantId, agentCfg.providerId || agent.providerId);
-  if (!resolvedPrimary && !params.completionOverride) {
-    const failLog: AIExecutionLogRecord = {
-      id: `ailog_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
-      tenantId: params.tenantId,
-      businessName: tenant?.name,
-      agentId: agent.id,
-      agentName: agent.name,
-      contactId: contact?.id,
-      contactName: contact?.name || params.conversation?.subject,
-      conversationId: params.conversation?.id,
-      incomingMessage: latestMessage,
-      model: agentCfg.model || agent.model || 'unconfigured',
-      kbRetrievalStatus: kbResult.status,
-      kbSources: kbResult.sources,
-      actionsRequested: [],
-      actionsExecuted: [],
-      generationDurationMs: 0,
-      totalDurationMs: Date.now() - totalStart,
-      errorCategory: 'auth_error',
-      errorMessage: 'No active AI provider with valid credentials is configured for this tenant.',
-      status: 'failed',
-      createdAt: new Date().toISOString(),
-    };
-    recordAIExecutionLog(failLog);
-    return {
-      log: failLog,
-      reply: '',
-      shouldHandoff: false,
-      kbSources: kbResult.sources,
-      actionsExecuted: [],
-    };
   }
 
   const hasHandoverRules =
@@ -565,6 +770,10 @@ export async function runConversationAIPipeline(
     groupPolicy: agent.groupPolicy,
     handoffRulesList: agentCfg.handoffRulesList,
     customActions: activeCustomActions,
+    hasMedia: hasAnyMedia,
+    hasImages,
+    hasAudio,
+    hasVoiceTranscript,
   });
 
   const modelMessages: ChatMessageInput[] = groupBuilt
@@ -580,9 +789,35 @@ export async function runConversationAIPipeline(
           : []),
         ...(groupBuilt.latestUserTurn
           ? [{ role: 'user' as const, content: `Respond naturally to this latest group message:\n${groupBuilt.latestUserTurn}` }]
-          : [{ role: 'user' as const, content: latestMessage }]),
+          : [{ role: 'user' as const, content: effectiveLatestMessage }]),
       ]
-    : buildConversationMessages(systemPrompt, history, latestMessage);
+    : buildConversationMessages(systemPrompt, history, effectiveLatestMessage);
+
+  // Attach image/audio parts directly onto the final user turn
+  if (attachedMedia.length > 0) {
+    let lastUserIdx = -1;
+    for (let i = modelMessages.length - 1; i >= 0; i--) {
+      if (modelMessages[i].role === 'user') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    if (lastUserIdx !== -1) {
+      modelMessages[lastUserIdx] = {
+        ...modelMessages[lastUserIdx],
+        media: attachedMedia,
+      };
+    } else {
+      modelMessages.push({
+        role: 'user',
+        content:
+          effectiveLatestMessage ||
+          (hasImages ? 'Analyze the attached image.' : 'Listen and reply to this voice note.'),
+        media: attachedMedia,
+      });
+    }
+  }
+
   const targetModel =
     agentCfg.model ||
     resolvedPrimary?.provider.defaultModel ||
@@ -601,9 +836,9 @@ export async function runConversationAIPipeline(
   let activeModel = targetModel;
   let finalReply = '';
 
-  const casualTurn = isCasualMessage(latestMessage);
+  const casualTurn = !hasAnyMedia && isCasualMessage(kbQueryText);
   const allowToolsOnMessage = tools.length > 0 && !casualTurn;
-  const fastMode = casualTurn || (!kbResult.contextText && !allowToolsOnMessage);
+  const fastMode = !hasAnyMedia && (casualTurn || (!kbResult.contextText && !allowToolsOnMessage));
 
   const callModelWithExplicitFallback = async (msgs: ChatMessageInput[], withTools: boolean) => {
     // Leave timeout open and temperature completely automatic per the model provider's native default.
@@ -775,7 +1010,7 @@ export async function runConversationAIPipeline(
       contactId: contact?.id,
       contactName: contact?.name || params.conversation?.subject,
       conversationId: params.conversation?.id,
-      incomingMessage: latestMessage,
+      incomingMessage: effectiveLatestMessage,
       providerId: activeProviderId,
       providerName: activeProviderName,
       model: activeModel,
@@ -898,7 +1133,7 @@ export async function runConversationAIPipeline(
       contactId: contact?.id,
       contactName: contact?.name || params.conversation?.subject,
       conversationId: params.conversation?.id,
-      incomingMessage: latestMessage,
+      incomingMessage: effectiveLatestMessage,
       providerId: activeProviderId,
       providerName: activeProviderName,
       model: activeModel,

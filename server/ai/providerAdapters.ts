@@ -12,6 +12,12 @@ import {
   isChatModelCandidate,
   sanitizeApiKey,
 } from '../../src/lib/aiModelPricing.ts';
+import {
+  inferOpenAIAudioFormat,
+  isSupportedAudioMime,
+  isSupportedImageMime,
+  normalizeMediaMime,
+} from './mediaHelper.ts';
 
 export const DEFAULT_MAX_RETRY_ATTEMPTS = 4;
 
@@ -51,12 +57,21 @@ export interface ChatToolCall {
   arguments: Record<string, unknown>;
 }
 
+export interface ChatMediaPart {
+  type: 'image' | 'audio';
+  mimeType: string;
+  dataBase64: string;
+  fileName?: string;
+  durationSeconds?: number;
+}
+
 export interface ChatMessageInput {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
   name?: string;
   toolCallId?: string;
   toolCalls?: ChatToolCall[];
+  media?: ChatMediaPart[];
 }
 
 export interface ProviderCredentials {
@@ -1119,7 +1134,28 @@ async function runGeminiGenerateContentCompletion(
       }
       if (parts.length > 0) contents.push({ role: 'model', parts });
     } else {
-      contents.push({ role: 'user', parts: [{ text: m.content || 'Hello' }] });
+      const parts: Array<Record<string, unknown>> = [];
+      if (Array.isArray(m.media) && m.media.length > 0) {
+        for (const item of m.media) {
+          const normMime = normalizeMediaMime(item.mimeType);
+          const canSend =
+            item.type === 'image' ? isSupportedImageMime(normMime) : isSupportedAudioMime(normMime);
+          if (canSend && item.dataBase64) {
+            parts.push({
+              inlineData: {
+                mimeType: normMime,
+                data: item.dataBase64,
+              },
+            });
+          }
+        }
+      }
+      if (m.content?.trim()) {
+        parts.push({ text: m.content });
+      } else if (parts.length === 0) {
+        parts.push({ text: 'Hello' });
+      }
+      contents.push({ role: 'user', parts });
     }
   }
   if (contents.length === 0) {
@@ -1206,13 +1242,50 @@ async function runGeminiCompletion(
     .join('\n\n');
 
   const convoMessages = req.messages.filter((m) => m.role !== 'system');
-  const promptInput = convoMessages
+  const hasMedia = convoMessages.some((m) => Array.isArray(m.media) && m.media.length > 0);
+  const promptText = convoMessages
     .map((m) => {
       if (m.role === 'tool') return `[Tool Result ${m.name || ''}]\n${m.content}`;
       if (m.role === 'assistant') return `Assistant: ${m.content}`;
       return `Customer: ${m.content}`;
     })
     .join('\n\n');
+
+  let interactionInput: string | Array<Record<string, any>> = promptText || 'Hello';
+  if (hasMedia) {
+    const blocks: Array<Record<string, any>> = [];
+    for (const m of convoMessages) {
+      const rolePrefix =
+        m.role === 'tool'
+          ? `[Tool Result ${m.name || ''}]\n`
+          : m.role === 'assistant'
+            ? 'Assistant: '
+            : 'Customer: ';
+      if (Array.isArray(m.media) && m.media.length > 0) {
+        for (const item of m.media) {
+          const normMime = normalizeMediaMime(item.mimeType);
+          const canSend =
+            item.type === 'image' ? isSupportedImageMime(normMime) : isSupportedAudioMime(normMime);
+          if (canSend && item.dataBase64) {
+            blocks.push({
+              type: item.type,
+              mime_type: normMime,
+              data: item.dataBase64,
+            });
+          }
+        }
+      }
+      if (m.content?.trim()) {
+        blocks.push({
+          type: 'text',
+          text: `${rolePrefix}${m.content}`,
+        });
+      }
+    }
+    if (blocks.length > 0) {
+      interactionInput = blocks;
+    }
+  }
 
   // Leave temperature completely untouched so each provider/model uses its own automatic native default.
   const generationConfig: Record<string, any> = {};
@@ -1231,7 +1304,7 @@ async function runGeminiCompletion(
   const interactionPayload: Record<string, any> = {
     model: req.model,
     system_instruction: systemText || undefined,
-    input: promptInput || 'Hello',
+    input: interactionInput,
     store: false,
     ...(Object.keys(generationConfig).length > 0 ? { generation_config: generationConfig } : {}),
   };
@@ -1393,7 +1466,27 @@ async function runAnthropicCompletion(
         ],
       });
     } else {
-      messages.push({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content });
+      const imageParts = (m.media || [])
+        .filter((item) => item.type === 'image' && isSupportedImageMime(item.mimeType) && item.dataBase64)
+        .map((item) => ({
+          type: 'image',
+          source: {
+            type: 'base64',
+            media_type: normalizeMediaMime(item.mimeType),
+            data: item.dataBase64,
+          },
+        }));
+      if (imageParts.length > 0) {
+        messages.push({
+          role: m.role === 'assistant' ? 'assistant' : 'user',
+          content: [
+            ...imageParts,
+            ...(m.content?.trim() ? [{ type: 'text', text: m.content }] : []),
+          ],
+        });
+      } else {
+        messages.push({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content });
+      }
     }
   }
 
@@ -1506,6 +1599,30 @@ async function runOpenAICompatibleCompletion(
           function: { name: tc.name, arguments: JSON.stringify(tc.arguments) },
         })),
       };
+    }
+    if (m.role === 'user' && Array.isArray(m.media) && m.media.length > 0) {
+      const parts: Array<Record<string, any>> = [];
+      for (const item of m.media) {
+        const normMime = normalizeMediaMime(item.mimeType);
+        if (item.type === 'image' && isSupportedImageMime(normMime) && item.dataBase64) {
+          parts.push({
+            type: 'image_url',
+            image_url: { url: `data:${normMime};base64,${item.dataBase64}` },
+          });
+        } else if (item.type === 'audio' && item.dataBase64) {
+          const fmt = inferOpenAIAudioFormat(normMime);
+          if (fmt) {
+            parts.push({
+              type: 'input_audio',
+              input_audio: { data: item.dataBase64, format: fmt },
+            });
+          }
+        }
+      }
+      if (parts.length > 0) {
+        if (m.content?.trim()) parts.push({ type: 'text', text: m.content });
+        return { role: m.role, content: parts };
+      }
     }
     return { role: m.role, content: m.content };
   });

@@ -793,7 +793,14 @@ export const api = {
     tenantId: string,
     agentId: string,
     message: string,
-    history?: Array<{ role: 'user' | 'assistant'; content: string }>
+    history?: Array<{ role: 'user' | 'assistant'; content: string }>,
+    attachments?: Array<{
+      type: 'image' | 'audio';
+      mimeType: string;
+      dataBase64: string;
+      fileName?: string;
+      durationSeconds?: number;
+    }>
   ) =>
     request<{
       reply: string;
@@ -805,9 +812,14 @@ export const api = {
       latencyMs?: number;
       model?: string;
       providerName?: string;
+      incomingMessage?: string;
     }>(`/ai/agents/${agentId}/test`, tenantId, {
       method: 'POST',
-      body: JSON.stringify({ message, history }),
+      body: JSON.stringify({
+        message,
+        history,
+        ...(attachments && attachments.length > 0 ? { attachments } : {}),
+      }),
     }),
 
   // Rebuilt GHL-style AI Engine (v2)

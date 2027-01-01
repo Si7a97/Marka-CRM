@@ -473,23 +473,44 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     outgoingDispatcher.onSessionOpen(tenantId);
   });
 
-  if (wa.registerMediaBufferResolver) {
-    wa.registerMediaBufferResolver(async (tenantId, media) => {
-      const store = storeGetter();
-      const asset = (store.mediaAssets || []).find(
-        (a) => a.id === media.id && a.tenantId === tenantId
-      );
-      if (usePostgresMedia) {
-        try {
-          const blob = await getMediaBlobFromPostgres(tenantId, media.id);
-          if (blob && blob.buffer.length > 0) return blob.buffer;
-        } catch (err) {
-          console.error('[MediaBufferResolver] PostgreSQL read failed:', err);
-        }
+  const resolveTenantMediaBuffer = async (
+    tenantId: string,
+    media: MessageMedia
+  ): Promise<Buffer | null> => {
+    const store = storeGetter();
+    const asset = (store.mediaAssets || []).find(
+      (a) => a.id === media.id && a.tenantId === tenantId
+    );
+    if (usePostgresMedia) {
+      try {
+        const blob = await getMediaBlobFromPostgres(tenantId, media.id);
+        if (blob && blob.buffer.length > 0) return blob.buffer;
+      } catch (err) {
+        console.error('[MediaBufferResolver] PostgreSQL read failed:', err);
       }
-      if (!asset) return null;
-      return mediaStorage.readBuffer(asset);
-    });
+    }
+    if (!asset) return null;
+    return mediaStorage.readBuffer(asset);
+  };
+
+  const publishMessageTranscriptionUpdated = (msg: Message) => {
+    try {
+      publishRealtimeEvent({
+        tenantId: msg.tenantId,
+        type: 'message.updated',
+        payload: {
+          messageId: msg.id,
+          conversationId: msg.conversationId,
+          transcription: msg.transcription,
+        },
+      });
+    } catch {
+      // best-effort realtime update
+    }
+  };
+
+  if (wa.registerMediaBufferResolver) {
+    wa.registerMediaBufferResolver(resolveTenantMediaBuffer);
   }
 
   async function persistMediaAsset(input: {
@@ -598,6 +619,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       req.path === '/api/v1/drive/uploads/relay' ||
       req.path === '/api/v1/social/media/upload' ||
       req.path === '/api/v1/users/me/avatar' ||
+      /^\/api\/v1\/ai\/agents\/[^/]+\/test$/.test(req.path) ||
       /^\/api\/v1\/social\/accounts\/[^/]+\/youtube\/upload$/.test(req.path)
     ) {
       return next();
@@ -669,6 +691,8 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
             saveStore: storeSaver,
             auditLogger,
             outgoingDispatcher,
+            mediaResolver: resolveTenantMediaBuffer,
+            onMessageUpdated: publishMessageTranscriptionUpdated,
           });
           return {
             outgoingMessageId: aiRes.dispatched?.messageId,
@@ -803,6 +827,8 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
             saveStore: storeSaver,
             auditLogger,
             outgoingDispatcher,
+            mediaResolver: resolveTenantMediaBuffer,
+            onMessageUpdated: publishMessageTranscriptionUpdated,
           });
           return {
             reply: aiRes.reply,
@@ -2258,6 +2284,8 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
                         saveStore: storeSaver,
                         auditLogger,
                         outgoingDispatcher,
+                        mediaResolver: resolveTenantMediaBuffer,
+                        onMessageUpdated: publishMessageTranscriptionUpdated,
                       });
                       return {
                         reply: aiRes.reply,
@@ -9077,6 +9105,8 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
               saveStore: storeSaver,
               auditLogger,
               outgoingDispatcher,
+              mediaResolver: resolveTenantMediaBuffer,
+              onMessageUpdated: publishMessageTranscriptionUpdated,
             });
             return {
               reply: aiRes.reply,
@@ -9252,6 +9282,8 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
         saveStore: storeSaver,
         auditLogger,
         outgoingDispatcher,
+        mediaResolver: resolveTenantMediaBuffer,
+        onMessageUpdated: publishMessageTranscriptionUpdated,
       });
 
       if (run.log.status === 'failed') {
@@ -9303,7 +9335,12 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     }
   });
 
-  app.post('/api/v1/ai/agents/:id/test', requireAuth, requirePermission('ai:manage'), async (req, res) => {
+  app.post(
+    '/api/v1/ai/agents/:id/test',
+    express.json({ limit: '25mb' }),
+    requireAuth,
+    requirePermission('ai:manage'),
+    async (req, res) => {
     try {
       // Leave test request & response open so slow models are never cut off mid-reply.
       req.setTimeout?.(0);
@@ -9313,11 +9350,55 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
       const store = storeGetter();
       const agent = store.aiAgents.find((a) => a.id === req.params.id && a.tenantId === tenantId);
       if (!agent) return res.status(404).json({ error: 'AI Agent not found.' });
-      const { message, history } = req.body as {
+      const { message, history, attachments } = req.body as {
         message?: string;
         history?: Array<{ role?: string; content?: string }>;
+        attachments?: Array<{
+          type?: string;
+          mimeType?: string;
+          dataBase64?: string;
+          fileName?: string;
+          durationSeconds?: number;
+        }>;
       };
-      if (!message?.trim()) return res.status(400).json({ error: 'Test message is required.' });
+
+      const inputMedia = Array.isArray(attachments)
+        ? attachments
+            .filter(
+              (a) =>
+                a &&
+                (a.type === 'image' || a.type === 'audio') &&
+                typeof a.mimeType === 'string' &&
+                typeof a.dataBase64 === 'string' &&
+                a.dataBase64.trim().length > 0
+            )
+            .slice(0, 4)
+            .map((a) => {
+              const raw = a.dataBase64!.trim();
+              const idx = raw.indexOf(';base64,');
+              const dataBase64 = raw.startsWith('data:') && idx !== -1 ? raw.slice(idx + 8) : raw;
+              return {
+                type: a.type as 'image' | 'audio',
+                mimeType: a.mimeType!.split(';')[0].trim().toLowerCase(),
+                dataBase64,
+                fileName: typeof a.fileName === 'string' ? a.fileName.slice(0, 120) : undefined,
+                durationSeconds:
+                  typeof a.durationSeconds === 'number' && Number.isFinite(a.durationSeconds)
+                    ? a.durationSeconds
+                    : undefined,
+              };
+            })
+        : [];
+
+      const effectiveText =
+        message?.trim() ||
+        (inputMedia.some((m) => m.type === 'image')
+          ? 'Analyze this image and help the customer.'
+          : inputMedia.some((m) => m.type === 'audio')
+            ? '[Voice note]'
+            : '');
+
+      if (!effectiveText) return res.status(400).json({ error: 'Test message or attachment is required.' });
 
       const nowIso = new Date().toISOString();
       const sandboxHistory: Message[] | undefined = Array.isArray(history)
@@ -9343,7 +9424,8 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
         tenantId,
         agent,
         messages: sandboxHistory,
-        userMessageOverride: message.trim(),
+        userMessageOverride: effectiveText,
+        inputMedia: inputMedia.length > 0 ? inputMedia : undefined,
         dispatchReply: false,
         userPermissions: auth.permissions,
         saveStore: storeSaver,
@@ -9363,6 +9445,7 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
         latencyMs: run.log.totalDurationMs,
         model: run.log.model,
         providerName: run.log.providerName,
+        incomingMessage: run.log.incomingMessage,
       });
     } catch (err) {
       handleAIError(res, err);
@@ -9410,6 +9493,8 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
         saveStore: storeSaver,
         auditLogger,
         outgoingDispatcher,
+        mediaResolver: resolveTenantMediaBuffer,
+        onMessageUpdated: publishMessageTranscriptionUpdated,
       });
 
       if (run.log.status === 'failed') {
