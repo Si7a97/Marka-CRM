@@ -219,6 +219,7 @@ export function SettingsPage({
 }: SettingsPageProps) {
   const isAr = lang === 'ar';
   const isPlatformScope = currentUser?.platformScope === 'platform';
+  const isRootOwner = Boolean(isPlatformScope && currentUser?.actorRole === 'owner');
   const isOwnerTier = Boolean(
     isPlatformScope && (currentUser?.actorRole === 'owner' || currentUser?.actorRole === 'owner_admin')
   );
@@ -545,7 +546,7 @@ export function SettingsPage({
   const modalSelectedPipeline = modalPipelines.find((p) => p.id === mPipelineId) || modalPipelines[0];
 
   const refreshArchives = async () => {
-    if (!isOwnerTier) return;
+    if (!isRootOwner) return;
     setArchivesLoading(true);
     try {
       const res = await api.listTenantArchives();
@@ -558,11 +559,11 @@ export function SettingsPage({
   };
 
   useEffect(() => {
-    if (tab === 'platform' && isOwnerTier) {
+    if (tab === 'platform' && isRootOwner) {
       refreshArchives();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab, isOwnerTier]);
+  }, [tab, isRootOwner]);
 
   const formatBytes = (bytes: number) => {
     if (bytes < 1024) return `${bytes} B`;
@@ -2133,7 +2134,7 @@ export function SettingsPage({
                         : isAr ? 'تبديل' : 'Switch Tenant'}
                     </button>
 
-                    {isOwnerTier && (
+                    {isRootOwner && (
                       <>
                         <button
                           type="button"
@@ -2233,7 +2234,7 @@ export function SettingsPage({
             </form>
           </div>
 
-          {isOwnerTier && (
+          {isRootOwner && (
             <div className="ar-surface rounded-xl p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
@@ -2854,7 +2855,7 @@ export function SettingsPage({
         </div>
       )}
 
-      {deleteTenantModal && isOwnerTier && (
+      {deleteTenantModal && isRootOwner && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50"
           onClick={() => !deletingTenant && setDeleteTenantModal(null)}

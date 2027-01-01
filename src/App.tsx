@@ -2013,6 +2013,21 @@ export default function App() {
                   );
                 }
               }}
+              onBusinessDeleted={async (deletedTenantId, nextTenantId) => {
+                setWorkspace((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        tenants: prev.tenants.filter((t) => t.id !== deletedTenantId),
+                      }
+                    : prev
+                );
+                if (deletedTenantId === tenantId) {
+                  await handleSelectTenant(nextTenantId);
+                } else {
+                  await loadData(tenantId);
+                }
+              }}
               onToast={showToast}
             />
           )}

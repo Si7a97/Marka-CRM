@@ -4566,23 +4566,24 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
 
   const requireRootOwner = (req: express.Request, res: express.Response, next: express.NextFunction) => {
     const auth = req.auth;
-    if (!auth || auth.platformScope !== 'platform' || (auth.actorRole !== 'owner' && auth.actorRole !== 'owner_admin')) {
+    if (
+      !auth ||
+      auth.platformScope !== 'platform' ||
+      auth.actorRole !== 'owner' ||
+      auth.role !== 'Owner' ||
+      !authService.isRootOwnerUserId(auth.id)
+    ) {
       return res.status(403).json({
-        error: 'Only the Owner or Owner Admin can archive or delete business profiles.',
+        error: 'Only the Root Owner can archive or delete business profiles.',
       });
     }
     return next();
   };
 
-  app.get('/api/v1/tenants/archives', requireAuth, requireRootOwner, async (req, res) => {
+  app.get('/api/v1/tenants/archives', requireAuth, requireRootOwner, async (_req, res) => {
     try {
-      const auth = req.auth!;
       const usePg = !deps.getStore && isUsingPostgres();
-      const allArchives = await listTenantArchives(usePg);
-      const archives =
-        auth.actorRole === 'owner'
-          ? allArchives
-          : allArchives.filter((a) => authService.canAccessTenant(auth, a.tenantId));
+      const archives = await listTenantArchives(usePg);
       return res.json({ archives });
     } catch (err) {
       console.error('[TenantArchive] List failed:', err);
@@ -4592,15 +4593,11 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
 
   app.get('/api/v1/tenants/archives/:archiveId/download', requireAuth, requireRootOwner, async (req, res) => {
     try {
-      const auth = req.auth!;
       const archiveId = String(req.params.archiveId || '').trim();
       const usePg = !deps.getStore && isUsingPostgres();
       const loaded = await loadTenantArchivePayload(archiveId, usePg);
       if (!loaded) {
         return res.status(404).json({ error: 'Business archive not found.' });
-      }
-      if (auth.actorRole !== 'owner' && !authService.canAccessTenant(auth, loaded.metadata.tenantId)) {
-        return res.status(403).json({ error: 'Forbidden: you do not have access to this business archive.' });
       }
       const fileName = sanitizeArchiveFilename(loaded.metadata.tenantSlug, loaded.metadata.createdAt);
       const serialized = JSON.stringify(loaded.payload, null, 2);
@@ -4617,19 +4614,8 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
 
   app.delete('/api/v1/tenants/archives/:archiveId', requireAuth, requireRootOwner, async (req, res) => {
     try {
-      const auth = req.auth!;
       const archiveId = String(req.params.archiveId || '').trim();
       const usePg = !deps.getStore && isUsingPostgres();
-      if (auth.actorRole !== 'owner') {
-        const allArchives = await listTenantArchives(usePg);
-        const target = allArchives.find((a) => a.id === archiveId);
-        if (!target) {
-          return res.status(404).json({ error: 'Business archive not found.' });
-        }
-        if (!authService.canAccessTenant(auth, target.tenantId)) {
-          return res.status(403).json({ error: 'Forbidden: you do not have access to this business archive.' });
-        }
-      }
       const deleted = await deleteTenantArchive(archiveId, usePg);
       if (!deleted) {
         return res.status(404).json({ error: 'Business archive not found.' });
@@ -4645,9 +4631,6 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     try {
       const auth = req.auth!;
       const targetId = String(req.params.id || '').trim();
-      if (auth.actorRole !== 'owner' && !authService.canAccessTenant(auth, targetId)) {
-        return res.status(403).json({ error: 'Forbidden: you do not have access to this business profile.' });
-      }
       const store = storeGetter();
       const target = store.tenants.find((t) => t.id === targetId);
       if (!target) {
@@ -4676,9 +4659,6 @@ export function createCrmApp(deps: CreateAppDeps = {}): {
     try {
       const auth = req.auth!;
       const targetId = String(req.params.id || '').trim();
-      if (auth.actorRole !== 'owner' && !authService.canAccessTenant(auth, targetId)) {
-        return res.status(403).json({ error: 'Forbidden: you do not have access to this business profile.' });
-      }
       const store = storeGetter();
       const target = store.tenants.find((t) => t.id === targetId);
       if (!target) {

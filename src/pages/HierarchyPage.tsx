@@ -21,6 +21,7 @@ import type {
 } from '../types.ts';
 import { canRemoveAccountAdmin } from '../lib/hierarchyCatalog.ts';
 import { getPlanActionLimit } from '../lib/aiCatalog.ts';
+import { api } from '../lib/api.ts';
 import type { Lang } from '../lib/i18n.ts';
 import { PlatformSubscriptionsPanel } from '../components/PlatformSubscriptionsPanel.tsx';
 
@@ -59,6 +60,7 @@ interface HierarchyPageProps {
       };
     }
   ) => Promise<void>;
+  onBusinessDeleted?: (deletedTenantId: string, nextTenantId: string) => Promise<void>;
   onToast: (msg: string, tone?: 'ok' | 'err') => void;
   initialTab?: 'owner' | 'businesses' | 'subscriptions';
   onReloadWorkspace?: () => Promise<void>;
@@ -79,6 +81,7 @@ export function HierarchyPage({
   onOpenBusinessBuild,
   onOpenBusinessTeam,
   onCreateBusiness,
+  onBusinessDeleted,
   onToast,
   initialTab,
   onReloadWorkspace,
@@ -125,6 +128,9 @@ export function HierarchyPage({
   const [bizAdminName, setBizAdminName] = useState('');
   const [bizAdminEmail, setBizAdminEmail] = useState('');
   const [bizAdminPassword, setBizAdminPassword] = useState('');
+  const [deleteTarget, setDeleteTarget] = useState<Tenant | null>(null);
+  const [archiveBeforeDelete, setArchiveBeforeDelete] = useState(true);
+  const [deletingBiz, setDeletingBiz] = useState(false);
 
   const ownerAdmins = accountAdmins.filter((a) => a.scopeType === 'owner');
 
@@ -780,6 +786,34 @@ export function HierarchyPage({
                       <UserCheck className="w-3.5 h-3.5" />
                       <span>{isAr ? 'إدارة فريق الشركة' : 'Manage Team & Users'}</span>
                     </button>
+                    {isRootOwner && (
+                      <button
+                        type="button"
+                        disabled={tenants.length <= 1}
+                        onClick={() => {
+                          setArchiveBeforeDelete(true);
+                          setDeleteTarget(biz);
+                        }}
+                        title={
+                          tenants.length <= 1
+                            ? isAr
+                              ? 'لا يمكن حذف آخر شركة متبقية'
+                              : 'Cannot delete the last remaining business'
+                            : isAr
+                              ? 'حذف الشركة بالكامل (للمالك الرئيسي فقط)'
+                              : 'Delete business (Root Owner only)'
+                        }
+                        className="ms-auto inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md text-xs font-medium border cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                        style={{
+                          borderColor: 'var(--ar-danger)',
+                          color: 'var(--ar-danger)',
+                          backgroundColor: 'var(--ar-danger-soft)',
+                        }}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>{isAr ? 'حذف' : 'Delete'}</span>
+                      </button>
+                    )}
                   </div>
                 </div>
               );
@@ -796,6 +830,115 @@ export function HierarchyPage({
           onToast={onToast}
           onReloadWorkspace={onReloadWorkspace}
         />
+      )}
+
+      {/* Root Owner-only Delete Business Confirmation Modal */}
+      {deleteTarget && isRootOwner && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50"
+          onClick={() => !deletingBiz && setDeleteTarget(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="ar-surface w-full max-w-md rounded-2xl p-6 space-y-4 border shadow-xl"
+            style={{ borderColor: 'var(--ar-danger)' }}
+          >
+            <div className="flex items-start gap-3">
+              <div
+                className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0"
+                style={{ backgroundColor: 'var(--ar-danger-soft)', color: 'var(--ar-danger)' }}
+              >
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="font-display text-base font-semibold" style={{ color: 'var(--ar-text)' }}>
+                  {isAr ? 'حذف الشركة بالكامل' : 'Delete Business'}
+                </h3>
+                <p className="text-xs mt-1 leading-relaxed" style={{ color: 'var(--ar-text-muted)' }}>
+                  {isAr
+                    ? `أنت على وشك حذف "${deleteTarget.name}" وجميع بياناتها المرتبطة بالكامل. هذه الصلاحية متاحة لك كمالك رئيسي فقط.`
+                    : `You are about to permanently delete "${deleteTarget.name}" and all of its isolated workspace data. Only the Root Owner can perform this action.`}
+                </p>
+              </div>
+            </div>
+
+            <label
+              className="flex items-start gap-2.5 p-3 rounded-lg border cursor-pointer"
+              style={{ borderColor: 'var(--ar-border)' }}
+            >
+              <input
+                type="checkbox"
+                checked={archiveBeforeDelete}
+                onChange={(e) => setArchiveBeforeDelete(e.target.checked)}
+                className="mt-0.5 w-4 h-4 rounded"
+              />
+              <span className="text-xs leading-relaxed" style={{ color: 'var(--ar-text)' }}>
+                {isAr
+                  ? 'حفظ نسخة أرشيف كاملة من بيانات هذه الشركة على السيرفر قبل الحذف (موصى به).'
+                  : 'Save a full server archive of this business before deleting (recommended).'}
+              </span>
+            </label>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                disabled={deletingBiz}
+                onClick={() => setDeleteTarget(null)}
+                className="ar-btn-secondary px-4 py-2 rounded-lg text-xs font-medium cursor-pointer"
+              >
+                {isAr ? 'إلغاء' : 'Cancel'}
+              </button>
+              <button
+                type="button"
+                disabled={deletingBiz}
+                onClick={async () => {
+                  setDeletingBiz(true);
+                  try {
+                    const res = await api.deleteTenant(deleteTarget.id, archiveBeforeDelete);
+                    const deletedName = deleteTarget.name;
+                    const deletedId = deleteTarget.id;
+                    setDeleteTarget(null);
+                    onToast(
+                      res.archive
+                        ? isAr
+                          ? `تم حذف "${deletedName}" وحفظ نسخة كاملة على السيرفر.`
+                          : `Deleted "${deletedName}" and saved a full server archive.`
+                        : isAr
+                          ? `تم حذف "${deletedName}".`
+                          : `Deleted "${deletedName}".`
+                    );
+                    if (onBusinessDeleted) {
+                      await onBusinessDeleted(deletedId, res.nextTenantId);
+                    } else if (onReloadWorkspace) {
+                      await onReloadWorkspace();
+                    }
+                  } catch (err) {
+                    onToast(
+                      err instanceof Error
+                        ? err.message
+                        : isAr
+                          ? 'فشل حذف الشركة.'
+                          : 'Failed to delete business.',
+                      'err'
+                    );
+                  } finally {
+                    setDeletingBiz(false);
+                  }
+                }}
+                className="px-4 py-2 rounded-lg text-xs font-medium text-white cursor-pointer disabled:opacity-50"
+                style={{ backgroundColor: 'var(--ar-danger)' }}
+              >
+                {deletingBiz
+                  ? isAr
+                    ? 'جاري الحذف...'
+                    : 'Deleting...'
+                  : isAr
+                    ? 'تأكيد الحذف النهائي'
+                    : 'Confirm Delete'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );
